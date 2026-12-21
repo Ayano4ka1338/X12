@@ -748,6 +748,30 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
     }
     struct x11_client *keyboard_owner = event->kind == X12_KEYBOARD_KEY ?
         window->owner->server->keyboard_grab_owner : NULL;
+    if (event->kind == X12_KEYBOARD_KEY && !keyboard_owner) {
+        double sx, sy;
+        struct wlr_scene_node *hit = wlr_scene_node_at(&view->server->scene->tree.node,
+            view->server->cursor->x, view->server->cursor->y, &sx, &sy);
+        struct x11_window *target = window;
+        for (struct wlr_scene_tree *tree = hit ? hit->parent : NULL; tree; tree = tree->node.parent) {
+            struct x12_window *candidate = tree->node.data;
+            if (candidate && candidate->input == window_input) {
+                struct x11_window *child = wl_container_of(candidate, child, view);
+                if (window_descends_from(child, window))
+                    target = child;
+                break;
+            }
+        }
+        for (; target != window; target = target->parent) {
+            bool selected = false;
+            for (unsigned i = 0; i < X11_MAX_CLIENTS; ++i)
+                selected |= (target->events[i] & mask) != 0;
+            if (selected)
+                break;
+        }
+        window = target;
+        view = &target->view;
+    }
     struct x11_client *client;
     wl_list_for_each(client, &window->owner->server->clients, link) {
         if (keyboard_owner && client != keyboard_owner)
@@ -774,10 +798,10 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
         uint32_t event_window = grabbed_keyboard && window->owner->server->keyboard_grab_window ?
             window->owner->server->keyboard_grab_window : to_root ? X11_ROOT : window->id;
         put32(client, out + 12, event_window);
-        put16(client, out + 20, (uint16_t)event_coordinate(to_root ? x : x - window_x));
-        put16(client, out + 22, (uint16_t)event_coordinate(to_root ? y : y - window_y));
-        put16(client, out + 24, (uint16_t)event_coordinate(x - window_x));
-        put16(client, out + 26, (uint16_t)event_coordinate(y - window_y));
+        put16(client, out + 20, (uint16_t)event_coordinate(x));
+        put16(client, out + 22, (uint16_t)event_coordinate(y));
+        put16(client, out + 24, (uint16_t)event_coordinate(event_window == X11_ROOT ? x : x - window_x));
+        put16(client, out + 26, (uint16_t)event_coordinate(event_window == X11_ROOT ? y : y - window_y));
         put16(client, out + 28, state);
         out[30] = 1;
     }
@@ -1393,7 +1417,7 @@ static bool apply_gc_values(struct x11_client *client, uint8_t opcode,
                             struct x11_gc *gc, uint32_t mask, size_t offset, size_t size)
 {
     const uint32_t supported = GCFunction | GCPlaneMask | GCForeground | GCBackground |
-                               GCFont | GCGraphicsExposures | GCFillStyle | GCStipple | GCTile | GCLineWidth;
+                               GCFont | GCGraphicsExposures | GCFillStyle | GCStipple | GCTile | GCLineWidth | GCClipMask;
     if (mask & ~((UINT32_C(1) << (GCLastBit + 1)) - 1)) {
         request_error(client, opcode, BadValue, mask);
         return false;
@@ -1430,6 +1454,12 @@ static bool apply_gc_values(struct x11_client *client, uint8_t opcode,
             change.fill_style = value;
             break;
         case GCLineWidth: change.line_width = (uint16_t)value; break;
+        case GCClipMask:
+            if (value != None) {
+                request_error(client, opcode, BadImplementation, value);
+                return false;
+            }
+            break;
         case GCTile:
         case GCStipple: {
             struct x11_pixmap *pixmap = find_pixmap(client->server, value);
@@ -1563,6 +1593,9 @@ static bool publish_pixels(struct x11_window *window, struct x12_pixels *pixels)
         wlr_buffer_drop(&window->pixels->buffer);
     }
     window->pixels = pixels;
+    /* Keep the drawable below every child regardless of X11 stacking changes. */
+    if (window->background)
+        wlr_scene_node_place_above(&window->content->node, &window->background->node);
     return true;
 }
 
@@ -2572,6 +2605,13 @@ static void key_grab_request(struct x11_client *client, uint8_t opcode)
     if (opcode == X_GrabKey &&
         (in[1] > 1 || in[11] > GrabModeAsync || in[12] > GrabModeAsync)) {
         request_error(client, opcode, BadValue, 0);
+        return;
+    }
+
+    /* Wildcard ungrabs are used to reset bindings. Wildcard grabs need
+     * full keyboard grab semantics before they can be offered to clients. */
+    if (opcode == X_GrabKey && keycode == AnyKey) {
+        request_error(client, opcode, BadImplementation, keycode);
         return;
     }
 
