@@ -2,6 +2,7 @@
 #include "server.h"
 #include "atoms.h"
 #include "colors.h"
+#include "keyboard.h"
 #include "properties.h"
 #include "../core/window.h"
 #include "../core/pixels.h"
@@ -23,6 +24,7 @@
 #include <unistd.h>
 #include <wayland-server-core.h>
 #include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_seat.h>
 #include <wlr/util/box.h>
 
 enum {
@@ -45,6 +47,7 @@ struct x12_x11 {
     struct wl_event_source *listener, *abstract_listener;
     struct wl_list clients, windows, root_properties;
     struct x11_atoms atoms;
+    struct xkb_keymap *default_keymap;
     struct x12_server *compositor;
     unsigned window_count;
     size_t backing_pixels;
@@ -181,8 +184,8 @@ static void setup_reply(struct x11_client *client)
     setup[21] = 1;
     setup[24] = 32;
     setup[25] = 32;
-    setup[26] = 8;
-    setup[27] = 255;
+    setup[26] = X11_MIN_KEYCODE;
+    setup[27] = X11_MAX_KEYCODE;
     memcpy(setup + 32, "X12", 3);
 
     uint8_t *format = setup + 36;
@@ -1188,6 +1191,48 @@ static void color_request(struct x11_client *client, uint8_t opcode, size_t size
     put_rgb(client, out + start + 6, x11_rgb_from_pixel(pixel));
 }
 
+static void keyboard_request(struct x11_client *client, uint8_t opcode)
+{
+    struct wlr_keyboard *keyboard =
+        wlr_seat_get_keyboard(client->server->compositor->seat);
+    struct xkb_keymap *keymap = keyboard && keyboard->keymap ?
+        keyboard->keymap : client->server->default_keymap;
+
+    if (opcode == X_GetModifierMapping) {
+        struct x11_modifier_map map;
+        if (x11_modifier_map(keymap, &map) < 0) {
+            request_error(client, opcode, BadAlloc, 0);
+            return;
+        }
+        uint8_t *out = packet(client, 1);
+        out[1] = map.width;
+        put32(client, out + 4, map.width * 2);
+        for (unsigned i = 0; i < X11_MODIFIER_COUNT; ++i) {
+            uint8_t *group = out + client->output_size;
+            memcpy(group, map.keys[i], map.width);
+            client->output_size += map.width;
+        }
+        return;
+    }
+
+    unsigned first = client->input[4], count = client->input[5];
+    if (first < X11_MIN_KEYCODE || first + count > X11_MAX_KEYCODE + 1) {
+        request_error(client, opcode, BadValue, first < X11_MIN_KEYCODE ? first : count);
+        return;
+    }
+    uint8_t *out = packet(client, 1);
+    out[1] = X11_KEYSYMS_PER_KEY;
+    put32(client, out + 4, count * X11_KEYSYMS_PER_KEY);
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t symbols[X11_KEYSYMS_PER_KEY];
+        x11_keysyms(keymap, first + i, symbols);
+        for (unsigned j = 0; j < X11_KEYSYMS_PER_KEY; ++j) {
+            put32(client, out + client->output_size, symbols[j]);
+            client->output_size += 4;
+        }
+    }
+}
+
 static void request(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
@@ -1207,6 +1252,13 @@ static void request(struct x11_client *client, size_t size)
             ((opcode == X_AllocNamedColor || opcode == X_LookupColor || opcode == X_FreeColors) &&
              size >= 12)) {
             color_request(client, opcode, size);
+            return;
+        }
+        break;
+    case X_GetKeyboardMapping:
+    case X_GetModifierMapping:
+        if (size == (opcode == X_GetKeyboardMapping ? 8 : 4)) {
+            keyboard_request(client, opcode);
             return;
         }
         break;
@@ -1548,6 +1600,13 @@ struct x12_x11 *x12_x11_create(struct x12_server *compositor)
     wl_list_init(&server->clients);
     wl_list_init(&server->windows);
     wl_list_init(&server->root_properties);
+    struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (context) {
+        server->default_keymap = xkb_keymap_new_from_names(context, NULL, 0);
+        xkb_context_unref(context);
+    }
+    if (!server->default_keymap)
+        goto fail;
     server->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (server->fd < 0)
         goto fail;
@@ -1609,6 +1668,7 @@ void x12_x11_destroy(struct x12_x11 *server)
         client_destroy(client);
     if (server->listener)
         wl_event_source_remove(server->listener);
+    xkb_keymap_unref(server->default_keymap);
     x11_atoms_finish(&server->atoms);
     x11_properties_clear(&server->root_properties);
     if (server->abstract_listener)
