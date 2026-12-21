@@ -1,10 +1,11 @@
 #define _GNU_SOURCE
 #include "server.h"
+#include "atoms.h"
+#include "properties.h"
 #include "../core/window.h"
 #include "../core/pixels.h"
 
 #include <X11/X.h>
-#include <X11/Xatom.h>
 #include <X11/Xproto.h>
 #include <errno.h>
 #include <linux/input-event-codes.h>
@@ -17,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
 #include <wlr/types/wlr_cursor.h>
@@ -40,7 +42,8 @@ enum {
 struct x12_x11 {
     struct wl_event_loop *loop;
     struct wl_event_source *listener, *abstract_listener;
-    struct wl_list clients, windows;
+    struct wl_list clients, windows, root_properties;
+    struct x11_atoms atoms;
     struct x12_server *compositor;
     unsigned window_count;
     size_t backing_pixels;
@@ -53,7 +56,7 @@ struct x12_x11 {
 struct x11_window {
     struct x12_window view;
     struct x11_client *owner;
-    struct wl_list link;
+    struct wl_list link, properties;
     struct wlr_scene_rect *background;
     struct wlr_scene_buffer *content;
     struct x12_pixels *pixels;
@@ -120,6 +123,7 @@ static void window_destroy(struct x11_window *window)
         wlr_buffer_drop(&window->pixels->buffer);
     }
     wlr_scene_node_destroy(&window->view.tree->node);
+    x11_properties_clear(&window->properties);
     wl_list_remove(&window->link);
     window->owner->server->window_count--;
     free(window);
@@ -475,6 +479,7 @@ static void create_window(struct x11_client *client, size_t size)
     window->view.activate = window_activate;
     window->view.input = window_input;
     wlr_scene_node_set_position(&window->view.tree->node, window->x, window->y);
+    wl_list_init(&window->properties);
     wl_list_insert(client->server->windows.prev, &window->link);
     client->server->window_count++;
 }
@@ -703,6 +708,157 @@ static void put_image(struct x11_client *client, size_t size)
     }
 }
 
+static void intern_atom(struct x11_client *client, size_t size)
+{
+    const uint8_t *in = client->input;
+    size_t length = get16(client, in + 4);
+    uint32_t id;
+    if (size != 8 + padded(length))
+        request_error(client, X_InternAtom, BadLength, 0);
+    else if (in[1] > 1)
+        request_error(client, X_InternAtom, BadValue, in[1]);
+    else if (!x11_atom_intern(&client->server->atoms, (const char *)in + 8,
+                              length, in[1], &id))
+        request_error(client, X_InternAtom, BadAlloc, 0);
+    else
+        put32(client, packet(client, 1) + 8, id);
+}
+
+static void atom_name(struct x11_client *client, uint32_t id)
+{
+    size_t length;
+    const char *name = x11_atom_name(&client->server->atoms, id, &length);
+    if (!name) {
+        request_error(client, X_GetAtomName, BadAtom, id);
+        return;
+    }
+    uint8_t *out = packet(client, 1);
+    put32(client, out + 4, padded(length) / 4);
+    put16(client, out + 8, length);
+    memset(out + 32, 0, padded(length));
+    memcpy(out + 32, name, length);
+    client->output_size += padded(length);
+}
+
+static void property_notify(struct x11_window *window, uint32_t atom, uint8_t state)
+{
+    if (!window || !(window->events & PropertyChangeMask))
+        return;
+    struct x11_client *owner = window->owner;
+    uint8_t *out = queue_event(owner, PropertyNotify);
+    if (!out)
+        return;
+    struct timespec now = {0};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    put32(owner, out + 4, window->id);
+    put32(owner, out + 8, atom);
+    put32(owner, out + 12, (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+    out[16] = state;
+}
+
+static void property_request(struct x11_client *client, uint8_t opcode, size_t size)
+{
+    const uint8_t *in = client->input;
+    uint32_t id = get32(client, in + 4);
+    struct x11_window *window = find_window(client->server, id);
+    if (id != X11_ROOT && !window) {
+        request_error(client, opcode, BadWindow, id);
+        return;
+    }
+    struct wl_list *properties = window ? &window->properties : &client->server->root_properties;
+    if (opcode == X_ListProperties) {
+        uint8_t *out = packet(client, 1);
+        unsigned count = wl_list_length(properties);
+        put32(client, out + 4, count);
+        put16(client, out + 8, count);
+        struct x11_property *property;
+        wl_list_for_each(property, properties, link) {
+            put32(client, out + client->output_size, property->atom);
+            client->output_size += 4;
+        }
+        return;
+    }
+
+    uint32_t atom = get32(client, in + 8);
+    if (!x11_atom_exists(&client->server->atoms, atom)) {
+        request_error(client, opcode, BadAtom, atom);
+        return;
+    }
+    if (opcode == X_DeleteProperty) {
+        struct x11_property *property = x11_property_find(properties, atom);
+        if (property) {
+            x11_property_remove(property);
+            property_notify(window, atom, PropertyDelete);
+        }
+        return;
+    }
+
+    uint32_t type = get32(client, in + 12);
+    if ((type || opcode == X_ChangeProperty) && !x11_atom_exists(&client->server->atoms, type)) {
+        request_error(client, opcode, BadAtom, type);
+        return;
+    }
+    if (opcode == X_ChangeProperty) {
+        uint8_t format = in[16], mode = in[1];
+        if ((format != 8 && format != 16 && format != 32) || mode > PropModeAppend) {
+            request_error(client, opcode, BadValue, mode > PropModeAppend ? mode : format);
+            return;
+        }
+        uint64_t bytes = (uint64_t)get32(client, in + 20) * (format / 8);
+        if (bytes > size - 24 || padded((size_t)bytes) != size - 24) {
+            request_error(client, opcode, BadLength, 0);
+            return;
+        }
+        uint8_t value[X11_MAX_PROPERTY_BYTES];
+        if (bytes > sizeof(value)) {
+            request_error(client, opcode, BadAlloc, 0);
+            return;
+        }
+        x11_property_copy(value, in + 24, bytes, format, client->big_endian);
+        int error = x11_property_change(properties, atom, type, format, mode, value, bytes);
+        if (error != Success)
+            request_error(client, opcode, error, 0);
+        else
+            property_notify(window, atom, PropertyNewValue);
+        return;
+    }
+
+    if (in[1] > 1) {
+        request_error(client, opcode, BadValue, in[1]);
+        return;
+    }
+    struct x11_property *property = x11_property_find(properties, atom);
+    if (!property) {
+        packet(client, 1);
+        return;
+    }
+    bool matches = !type || type == property->type;
+    uint64_t offset = matches ? 4 * (uint64_t)get32(client, in + 16) : 0;
+    if (offset > property->size) {
+        request_error(client, opcode, BadValue, get32(client, in + 16));
+        return;
+    }
+    uint64_t limit = matches ? 4 * (uint64_t)get32(client, in + 20) : 0;
+    size_t length = property->size - offset;
+    if (length > limit)
+        length = limit;
+    size_t remaining = property->size - offset - length;
+    uint8_t *out = packet(client, 1);
+    out[1] = property->format;
+    put32(client, out + 4, padded(length) / 4);
+    put32(client, out + 8, property->type);
+    put32(client, out + 12, remaining);
+    put32(client, out + 16, length / (property->format / 8));
+    memset(out + 32, 0, padded(length));
+    x11_property_copy(out + 32, property->value + offset, length,
+                      property->format, client->big_endian);
+    client->output_size += padded(length);
+    if (in[1] && matches && !remaining) {
+        x11_property_remove(property);
+        property_notify(window, atom, PropertyDelete);
+    }
+}
+
 static void request(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
@@ -796,28 +952,33 @@ static void request(struct x11_client *client, size_t size)
             return;
         }
         break;
+    case X_InternAtom:
+        if (size >= 8) {
+            intern_atom(client, size);
+            return;
+        }
+        break;
+    case X_GetAtomName:
+        if (size == 8) {
+            atom_name(client, get32(client, in + 4));
+            return;
+        }
+        break;
+    case X_ChangeProperty:
     case X_GetProperty:
-        if (size == 24) {
-            uint32_t window = get32(client, in + 4);
-            uint32_t property = get32(client, in + 8);
-            uint32_t type = get32(client, in + 12);
-            if (in[1] > 1)
-                request_error(client, opcode, BadValue, in[1]);
-            else if (window != X11_ROOT)
-                request_error(client, opcode, BadWindow, window);
-            else if (property == None || property > XA_LAST_PREDEFINED)
-                request_error(client, opcode, BadAtom, property);
-            else if (type > XA_LAST_PREDEFINED)
-                request_error(client, opcode, BadAtom, type);
-            else
-                packet(client, 1);
+    case X_DeleteProperty:
+    case X_ListProperties:
+        if ((opcode == X_ChangeProperty && size >= 24) ||
+            (opcode == X_GetProperty && size == 24) ||
+            (opcode == X_DeleteProperty && size == 12) ||
+            (opcode == X_ListProperties && size == 8)) {
+            property_request(client, opcode, size);
             return;
         }
         break;
     case X_GetGeometry:
     case X_QueryTree:
     case X_GetWindowAttributes:
-    case X_ListProperties:
         if (size == 8) {
             uint32_t id = get32(client, in + 4);
             struct x11_window *window = find_window(client->server, id);
@@ -1029,6 +1190,7 @@ struct x12_x11 *x12_x11_create(struct x12_server *compositor)
     server->display = -1;
     wl_list_init(&server->clients);
     wl_list_init(&server->windows);
+    wl_list_init(&server->root_properties);
     server->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (server->fd < 0)
         goto fail;
@@ -1090,6 +1252,8 @@ void x12_x11_destroy(struct x12_x11 *server)
         client_destroy(client);
     if (server->listener)
         wl_event_source_remove(server->listener);
+    x11_atoms_finish(&server->atoms);
+    x11_properties_clear(&server->root_properties);
     if (server->abstract_listener)
         wl_event_source_remove(server->abstract_listener);
     if (server->abstract_fd >= 0)
