@@ -42,6 +42,7 @@ enum {
     X11_MAX_CURSORS = 32,
     X11_MAX_PIXMAPS = 64,
     X11_MAX_WINDOWS = 64,
+    X11_MAX_KEY_GRABS = 1024,
     X11_MAX_BACKING_PIXELS = 8 * 1024 * 1024,
     X11_MAX_DRAW_PIXELS = 16 * 1024 * 1024,
     X11_ID_MASK = 0x000fffff,
@@ -63,7 +64,12 @@ struct x12_x11 {
     struct xkb_keymap *default_keymap;
     struct x12_server *compositor;
     struct x11_client *keyboard_grab_owner;
+    struct x11_client *root_pointer_grab_owner;
+    struct x11_key_grab *key_grabs;
     uint32_t keyboard_grab_time;
+    uint32_t keyboard_grab_window;
+    uint8_t keyboard_grab_keycode;
+    bool keyboard_passive_grab;
     unsigned window_count, pixmap_count;
     bool debug;
     size_t backing_pixels;
@@ -78,6 +84,13 @@ struct x11_button_grab {
     uint16_t modifiers, mask;
     uint8_t button;
     bool owner_events;
+};
+
+struct x11_key_grab {
+    struct x11_client *client;
+    uint32_t window;
+    uint16_t modifiers;
+    uint8_t keycode;
 };
 
 struct x11_window {
@@ -213,6 +226,9 @@ static bool window_viewable(const struct x11_window *window)
 static void release_keyboard_grab(struct x12_x11 *server)
 {
     server->keyboard_grab_owner = NULL;
+    server->keyboard_grab_window = 0;
+    server->keyboard_grab_keycode = 0;
+    server->keyboard_passive_grab = false;
     server->compositor->keyboard_grab = NULL;
 }
 
@@ -248,6 +264,10 @@ static struct x11_window *first_child(struct x11_window *window)
 
 static void window_destroy(struct x11_window *window)
 {
+    for (size_t i = 0; i < X11_MAX_KEY_GRABS; ++i) {
+        if (window->owner->server->key_grabs[i].window == window->id)
+            window->owner->server->key_grabs[i] = (struct x11_key_grab){0};
+    }
     release_pointer_grab(window);
     hide_window(window);
     for (size_t i = 0; i < 64; ++i) {
@@ -323,6 +343,10 @@ static void client_destroy(struct x11_client *client)
     client->closing = true;
     if (client->server->keyboard_grab_owner == client)
         release_keyboard_grab(client->server);
+    for (size_t i = 0; i < X11_MAX_KEY_GRABS; ++i) {
+        if (client->server->key_grabs[i].client == client)
+            client->server->key_grabs[i] = (struct x11_key_grab){0};
+    }
     for (size_t i = 0; i < 64; ++i) {
         struct x11_selection *selection = &client->server->selections[i];
         if (selection->client == client) {
@@ -593,9 +617,28 @@ static int16_t event_coordinate(double value)
     return (int16_t)value;
 }
 
+static uint16_t core_modifiers(struct x12_x11 *server, xkb_mod_mask_t modifiers)
+{
+    static const char *const names[X11_MODIFIER_COUNT] = {
+        "Shift", "Lock", "Control", "Mod1", "Mod2", "Mod3", "Mod4", "Mod5",
+    };
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->compositor->seat);
+    struct xkb_keymap *keymap = keyboard && keyboard->keymap ?
+        keyboard->keymap : server->default_keymap;
+    uint16_t state = 0;
+    for (unsigned i = 0; i < X11_MODIFIER_COUNT; ++i) {
+        xkb_mod_index_t index = xkb_keymap_mod_get_index(keymap, names[i]);
+        if (index != XKB_MOD_INVALID && index < 32 && (modifiers & (1u << index)))
+            state |= 1u << i;
+    }
+    return state;
+}
+
 static void release_pointer_grab(struct x11_window *window)
 {
     struct x12_server *server = window->view.server;
+    if (window->owner->server->root_pointer_grab_owner == window->active_grab.client)
+        window->owner->server->root_pointer_grab_owner = NULL;
     window->active_grab.client = NULL;
     window->view.explicit_pointer_grab = false;
     if (server->pointer_grab == &window->view && !server->pointer_grab_buttons)
@@ -606,7 +649,7 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
 {
     struct x11_window *window = wl_container_of(view, window, view);
     unsigned buttons = view->server->pointer_grab_buttons;
-    uint16_t state = event->modifiers;
+    uint16_t state = core_modifiers(window->owner->server, event->modifiers);
     for (unsigned code = BTN_LEFT; code <= BTN_MIDDLE; ++code) {
         uint8_t button = x11_button(code);
         if (button && (buttons & (1u << (code - BTN_LEFT))))
@@ -657,7 +700,30 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
             }
         }
     }
+    if (event->kind == X12_KEYBOARD_KEY && event->pressed &&
+        !window->owner->server->keyboard_grab_owner) {
+        struct x12_x11 *server = window->owner->server;
+        uint8_t keycode = event->code + X11_MIN_KEYCODE;
+        for (size_t i = 0; i < X11_MAX_KEY_GRABS; ++i) {
+            struct x11_key_grab *key_grab = &server->key_grabs[i];
+            if (!key_grab->client ||
+                (key_grab->keycode && key_grab->keycode != keycode) ||
+                (key_grab->modifiers != AnyModifier &&
+                 key_grab->modifiers != (state & 0xff)) ||
+                (key_grab->window != X11_ROOT &&
+                 !window_descends_from(window, find_window(server, key_grab->window))))
+                continue;
+            server->keyboard_grab_owner = key_grab->client;
+            server->keyboard_grab_window = key_grab->window;
+            server->keyboard_grab_keycode = keycode;
+            server->keyboard_passive_grab = true;
+            server->compositor->keyboard_grab = view;
+            break;
+        }
+    }
     struct x11_button_grab grab = window->active_grab;
+    bool root_grab = grab.client &&
+        window->owner->server->root_pointer_grab_owner == grab.client;
     if (type == ButtonRelease && !buttons && !view->explicit_pointer_grab)
         release_pointer_grab(window);
     if (event->kind == X12_KEYBOARD_KEY)
@@ -686,7 +752,8 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
     wl_list_for_each(client, &window->owner->server->clients, link) {
         if (keyboard_owner && client != keyboard_owner)
             continue;
-        uint32_t selected = window->events[client->slot];
+        bool grabbed_keyboard = keyboard_owner == client;
+        uint32_t selected = grabbed_keyboard ? mask : window->events[client->slot];
         if (grab.client) {
             if (client != grab.client)
                 continue;
@@ -703,14 +770,21 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
         out[1] = detail;
         put32(client, out + 4, event->time);
         put32(client, out + 8, X11_ROOT);
-        put32(client, out + 12, window->id);
-        put16(client, out + 20, (uint16_t)event_coordinate(x));
-        put16(client, out + 22, (uint16_t)event_coordinate(y));
+        bool to_root = root_grab && client == grab.client;
+        uint32_t event_window = grabbed_keyboard && window->owner->server->keyboard_grab_window ?
+            window->owner->server->keyboard_grab_window : to_root ? X11_ROOT : window->id;
+        put32(client, out + 12, event_window);
+        put16(client, out + 20, (uint16_t)event_coordinate(to_root ? x : x - window_x));
+        put16(client, out + 22, (uint16_t)event_coordinate(to_root ? y : y - window_y));
         put16(client, out + 24, (uint16_t)event_coordinate(x - window_x));
         put16(client, out + 26, (uint16_t)event_coordinate(y - window_y));
         put16(client, out + 28, state);
         out[30] = 1;
     }
+    if (event->kind == X12_KEYBOARD_KEY && !event->pressed &&
+        window->owner->server->keyboard_passive_grab &&
+        window->owner->server->keyboard_grab_keycode == detail)
+        release_keyboard_grab(window->owner->server);
 }
 
 static struct x11_client *redirect_manager(struct x12_x11 *server,
@@ -1705,8 +1779,7 @@ static void get_image(struct x11_client *client)
         return;
     }
     if (in[1] != ZPixmap || target.depth != 24 || x < 0 || y < 0 ||
-        !width || !height || x + width > target.width || y + height > target.height ||
-        (target.window && !window_viewable(target.window))) {
+        !width || !height || x + width > target.width || y + height > target.height) {
         request_error(client, X_GetImage, BadMatch, id);
         return;
     }
@@ -2479,6 +2552,68 @@ static void keyboard_request(struct x11_client *client, uint8_t opcode)
     }
 }
 
+static void key_grab_request(struct x11_client *client, uint8_t opcode)
+{
+    const uint8_t *in = client->input;
+    uint32_t window = get32(client, in + 4);
+    uint16_t modifiers = get16(client, in + 8);
+    uint8_t keycode = opcode == X_GrabKey ? in[10] : in[1];
+    struct x11_window *target = find_window(client->server, window);
+    if (!target && window != X11_ROOT) {
+        request_error(client, opcode, BadWindow, window);
+        return;
+    }
+    if ((modifiers != AnyModifier && modifiers > 0xff) ||
+        (keycode != 0 && keycode < X11_MIN_KEYCODE)) {
+        request_error(client, opcode, BadValue,
+                      modifiers != AnyModifier && modifiers > 0xff ? modifiers : keycode);
+        return;
+    }
+    if (opcode == X_GrabKey &&
+        (in[1] > 1 || in[11] > GrabModeAsync || in[12] > GrabModeAsync)) {
+        request_error(client, opcode, BadValue, 0);
+        return;
+    }
+
+    struct x11_key_grab *available = NULL;
+    for (size_t i = 0; i < X11_MAX_KEY_GRABS; ++i) {
+        struct x11_key_grab *grab = &client->server->key_grabs[i];
+        if (!grab->client) {
+            if (!available)
+                available = grab;
+            continue;
+        }
+        if (grab->window != window ||
+            (keycode && grab->keycode && keycode != grab->keycode) ||
+            (modifiers != AnyModifier && grab->modifiers != AnyModifier &&
+             modifiers != grab->modifiers))
+            continue;
+        if (opcode == X_UngrabKey) {
+            if (grab->client == client && (!keycode || keycode == grab->keycode) &&
+                (modifiers == AnyModifier || modifiers == grab->modifiers))
+                *grab = (struct x11_key_grab){0};
+        } else if (grab->client == client && grab->keycode == keycode &&
+                   grab->modifiers == modifiers) {
+            return;
+        } else if (grab->client != client) {
+            request_error(client, opcode, BadAccess, window);
+            return;
+        }
+    }
+    if (opcode == X_UngrabKey)
+        return;
+    if (!available) {
+        request_error(client, opcode, BadAlloc, 0);
+        return;
+    }
+    *available = (struct x11_key_grab){
+        .client = client,
+        .window = window,
+        .modifiers = modifiers,
+        .keycode = keycode,
+    };
+}
+
 static void query_pointer(struct x11_client *client, uint32_t id)
 {
     struct x11_window *window = find_window(client->server, id);
@@ -2761,10 +2896,33 @@ static void pointer_grab_request(struct x11_client *client, uint8_t opcode)
             if (window->active_grab.client == client)
                 release_pointer_grab(window);
         }
+        if (client->server->root_pointer_grab_owner == client)
+            client->server->root_pointer_grab_owner = NULL;
         return;
     }
     uint32_t id = get32(client, in + 4);
     struct x11_window *window = find_window(client->server, id);
+    bool root = id == X11_ROOT;
+    if (root) {
+        struct x11_window *candidate;
+        wl_list_for_each(candidate, &client->server->windows, link) {
+            if (candidate->owner == client && candidate->mapped && candidate->input_only) {
+                window = candidate;
+                break;
+            }
+        }
+    }
+    if (root && !window && server->focused && server->focused->input == window_input) {
+        window = wl_container_of(server->focused, window, view);
+    }
+    if (root && !window) {
+        wl_list_for_each(window, &client->server->windows, link) {
+            if (window->mapped && !window->input_only)
+                break;
+        }
+        if (&window->link == &client->server->windows)
+            window = NULL;
+    }
     if (!window) {
         request_error(client, opcode, BadWindow, id);
         return;
@@ -2784,7 +2942,7 @@ static void pointer_grab_request(struct x11_client *client, uint8_t opcode)
         packet(client, 1)[1] = GrabFrozen;
         return;
     }
-    if (!window_viewable(window)) {
+    if (!root && !window_viewable(window)) {
         packet(client, 1)[1] = GrabNotViewable;
         return;
     }
@@ -2801,6 +2959,7 @@ static void pointer_grab_request(struct x11_client *client, uint8_t opcode)
     };
     window->view.explicit_pointer_grab = true;
     server->pointer_grab = &window->view;
+    client->server->root_pointer_grab_owner = root ? client : NULL;
     packet(client, 1)[1] = GrabSuccess;
 }
 
@@ -2846,6 +3005,9 @@ static void keyboard_grab_request(struct x11_client *client, uint8_t opcode)
     else {
         server->keyboard_grab_owner = client;
         server->keyboard_grab_time = time;
+        server->keyboard_grab_window = id;
+        server->keyboard_grab_keycode = 0;
+        server->keyboard_passive_grab = false;
         server->compositor->keyboard_grab = &window->view;
         status = GrabSuccess;
     }
@@ -2857,7 +3019,6 @@ static void request(struct x11_client *client, size_t size)
     const uint8_t *in = client->input;
     uint8_t opcode = in[0];
     client->sequence++;
-
     switch (opcode) {
     case X_NoOperation:
         return;
@@ -2907,6 +3068,25 @@ static void request(struct x11_client *client, size_t size)
             keyboard_grab_request(client, opcode);
             return;
         }
+        break;
+    case X_GrabKey:
+    case X_UngrabKey:
+        if (size == (opcode == X_GrabKey ? 16 : 12)) {
+            key_grab_request(client, opcode);
+            return;
+        }
+        break;
+    case X_AllowEvents:
+        if (size == 8) {
+            if (in[1] > 7)
+                request_error(client, opcode, BadValue, in[1]);
+            return;
+        }
+        break;
+    case X_GrabServer:
+    case X_UngrabServer:
+        if (size == 4)
+            return;
         break;
     case X_GrabPointer:
     case X_UngrabPointer:
@@ -3430,6 +3610,9 @@ struct x12_x11 *x12_x11_create(struct x12_server *compositor)
     server->debug = getenv("X12_X11_DEBUG") != NULL;
     server->fd = server->abstract_fd = -1;
     server->display = -1;
+    server->key_grabs = calloc(X11_MAX_KEY_GRABS, sizeof(*server->key_grabs));
+    if (!server->key_grabs)
+        goto fail;
     wl_list_init(&server->clients);
     wl_list_init(&server->windows);
     wl_list_init(&server->root_properties);
@@ -3513,5 +3696,6 @@ void x12_x11_destroy(struct x12_x11 *server)
         close(server->fd);
     if (server->display >= 0)
         unlink(server->address.sun_path);
+    free(server->key_grabs);
     free(server);
 }
