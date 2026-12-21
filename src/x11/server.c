@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "server.h"
 #include "atoms.h"
+#include "colors.h"
 #include "properties.h"
 #include "../core/window.h"
 #include "../core/pixels.h"
@@ -1123,6 +1124,70 @@ static void property_request(struct x11_client *client, uint8_t opcode, size_t s
     }
 }
 
+static void put_rgb(struct x11_client *client, uint8_t *out, struct x11_rgb color)
+{
+    put16(client, out, color.red);
+    put16(client, out + 2, color.green);
+    put16(client, out + 4, color.blue);
+}
+
+static void color_request(struct x11_client *client, uint8_t opcode, size_t size)
+{
+    const uint8_t *in = client->input;
+    uint32_t colormap = get32(client, in + 4);
+    if (colormap != X11_COLORMAP) {
+        request_error(client, opcode, BadColor, colormap);
+        return;
+    }
+    if (opcode == X_FreeColors)
+        return;  /* The default TrueColor visual has immutable color cells. */
+    if (opcode == X_QueryColors) {
+        size_t count = (size - 8) / 4;
+        if (count > (sizeof(client->output) - 32) / 8) {
+            request_error(client, opcode, BadAlloc, 0);
+            return;
+        }
+        uint8_t *out = packet(client, 1);
+        put32(client, out + 4, count * 2);
+        put16(client, out + 8, count);
+        memset(out + 32, 0, count * 8);
+        for (size_t i = 0; i < count; ++i)
+            put_rgb(client, out + 32 + i * 8, x11_rgb_from_pixel(get32(client, in + 8 + i * 4)));
+        client->output_size += count * 8;
+        return;
+    }
+
+    if (opcode == X_AllocColor) {
+        struct x11_rgb rgb = {get16(client, in + 8), get16(client, in + 10),
+                              get16(client, in + 12)};
+        uint32_t pixel = x11_rgb_to_pixel(rgb);
+        uint8_t *out = packet(client, 1);
+        put_rgb(client, out + 8, x11_rgb_from_pixel(pixel));
+        put32(client, out + 16, pixel);
+        return;
+    }
+
+    size_t length = get16(client, in + 8);
+    if (size != 12 + padded(length)) {
+        request_error(client, opcode, BadLength, 0);
+        return;
+    }
+    struct x11_rgb exact;
+    if (!x11_rgb_lookup((const char *)in + 12, length, &exact)) {
+        request_error(client, opcode, BadName, 0);
+        return;
+    }
+    uint32_t pixel = x11_rgb_to_pixel(exact);
+    uint8_t *out = packet(client, 1);
+    size_t start = 8;
+    if (opcode == X_AllocNamedColor) {
+        put32(client, out + 8, pixel);
+        start = 12;
+    }
+    put_rgb(client, out + start, exact);
+    put_rgb(client, out + start + 6, x11_rgb_from_pixel(pixel));
+}
+
 static void request(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
@@ -1132,6 +1197,19 @@ static void request(struct x11_client *client, size_t size)
     switch (opcode) {
     case X_NoOperation:
         return;
+    case X_AllocColor:
+    case X_AllocNamedColor:
+    case X_LookupColor:
+    case X_QueryColors:
+    case X_FreeColors:
+        if ((opcode == X_AllocColor && size == 16) ||
+            (opcode == X_QueryColors && size >= 8) ||
+            ((opcode == X_AllocNamedColor || opcode == X_LookupColor || opcode == X_FreeColors) &&
+             size >= 12)) {
+            color_request(client, opcode, size);
+            return;
+        }
+        break;
     case X_GetInputFocus:
         if (size == 4) {
             struct x12_window *focused = client->server->compositor->focused;
