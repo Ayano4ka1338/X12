@@ -52,6 +52,15 @@ static void deliver_input(struct x12_window *window, enum x12_input_kind kind,
 
 static void pointer_motion(struct x12_server *server, uint32_t time)
 {
+    struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
+    if (pointer->button_count && !wlr_seat_pointer_has_grab(server->seat)) {
+        if (pointer->focused_surface) {
+            wlr_seat_pointer_notify_motion(server->seat, time,
+                server->cursor->x - server->pointer_grab_x,
+                server->cursor->y - server->pointer_grab_y);
+        }
+        return;
+    }
     struct wlr_surface *surface = NULL;
     double sx, sy;
     struct x12_window *window = window_at(server, &surface, &sx, &sy);
@@ -92,32 +101,57 @@ static void button(struct wl_listener *listener, void *data)
     struct x12_server *server = wl_container_of(listener, server, button);
     struct wlr_pointer_button_event *event = data;
     bool pressed = event->state == WL_POINTER_BUTTON_STATE_PRESSED;
+    struct wlr_seat *seat = server->seat;
+    struct wlr_seat_pointer_state *pointer = &seat->pointer_state;
+    bool explicit_grab = wlr_seat_pointer_has_grab(seat);
+    bool wayland_pressed = false;
+    for (size_t i = 0; i < pointer->button_count; ++i) {
+        if (pointer->buttons[i] == event->button)
+            wayland_pressed = true;
+    }
+
     struct wlr_surface *surface = NULL;
     double sx, sy;
     struct x12_window *window = window_at(server, &surface, &sx, &sy);
-    if (server->pointer_grab)
-        window = server->pointer_grab;
-    if (window && window->input && !wlr_seat_pointer_has_grab(server->seat)) {
-        wlr_seat_pointer_notify_clear_focus(server->seat);
-        if (pressed && window->focusable)
-            x12_window_focus(window);
-        if (event->button >= BTN_LEFT && event->button <= BTN_TASK) {
+    if (!pointer->button_count && !explicit_grab) {
+        if (server->pointer_grab)
+            window = server->pointer_grab;
+        if (window && window->input) {
+            if (event->button < BTN_LEFT || event->button > BTN_TASK)
+                return;
             unsigned bit = 1u << (event->button - BTN_LEFT);
+            if (pressed == ((server->pointer_grab_buttons & bit) != 0))
+                return;
+            wlr_seat_pointer_notify_clear_focus(seat);
+            if (pressed && window->focusable)
+                x12_window_focus(window);
             if (pressed)
                 server->pointer_grab_buttons |= bit;
             else
                 server->pointer_grab_buttons &= ~bit;
             server->pointer_grab = server->pointer_grab_buttons ? window : NULL;
+            deliver_input(window, X12_POINTER_BUTTON, event->time_msec, event->button, pressed);
+            if (!server->pointer_grab)
+                pointer_motion(server, event->time_msec);
+            return;
         }
-        deliver_input(window, X12_POINTER_BUTTON, event->time_msec, event->button, pressed);
+
+        if (pressed && window && surface) {
+            x12_window_focus(window);
+            wlr_seat_pointer_notify_enter(seat, surface, sx, sy);
+            server->pointer_grab_x = server->cursor->x - sx;
+            server->pointer_grab_y = server->cursor->y - sy;
+        } else {
+            return;
+        }
+    }
+
+    if (pressed == wayland_pressed ||
+        (pressed && pointer->button_count == WLR_POINTER_BUTTONS_CAP))
         return;
-    }
-    if (pressed && window && surface && !wlr_seat_pointer_has_grab(server->seat)) {
-        x12_window_focus(window);
-        wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
-    }
-    wlr_seat_pointer_notify_button(server->seat, event->time_msec,
-                                  event->button, event->state);
+    wlr_seat_pointer_notify_button(seat, event->time_msec, event->button, event->state);
+    if (!pressed && !pointer->button_count)
+        pointer_motion(server, event->time_msec);
 }
 
 static void axis(struct wl_listener *listener, void *data)
