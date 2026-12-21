@@ -39,8 +39,8 @@ WAYLAND_DISPLAY=wayland-1 weston-simple-shm
 New toplevels are placed with an offset and stacked above earlier windows.
 Click an exposed part of a window to raise it and give it keyboard focus.
 The prototype supports software compositing, XDG popups, maximization and fullscreen.
-Wayland clients can use `wp_presentation` to receive feedback from the output
-backend. On the nested X11 path, wlroots schedules frames through X Present.
+Wayland clients can exchange regular clipboard and primary selection contents.
+They can use `wp_presentation` to receive feedback from the output backend. On the nested X11 path, wlroots schedules frames through X Present.
 Physical display synchronization depends on the parent display stack.
 Interactive move and resize and direct DRM output are pending.
 
@@ -70,7 +70,9 @@ X11 clients can intern atoms and share window properties. A manager can select
 substructure redirection on the root and approve or replace map and configure
 requests. The compositor also sends basic structure and property notifications.
 The default TrueColor colormap supports color allocation, lookup and queries.
-Named colors use the system X11 RGB database when available.
+Named colors use the system X11 RGB database when available. X11 clients can
+query the active keyboard's first two groups and their first two levels, plus
+the modifier key mapping.
 
 The endpoint accepts Unix socket connections from the server's own user,
 using peer credentials. It opens no TCP socket. The virtual X screen is
@@ -113,7 +115,7 @@ window was mapped on the same X12 output.
    Add child windows, reparenting, selections and per-client event masks on
    ordinary windows for existing window managers.
 2. **X11 application support.** Extend drawable and graphics context handling
-   for pixmaps, fonts, keyboard mapping and grabs. Verify a terminal can
+   for pixmaps, fonts, full keyboard mapping and grabs. Verify a terminal can
    draw and receive input under an existing X11 window manager.
 3. **Nested Wayland session.** The software-rendered Sway session starts and
    displays an application. Expand input and buffer compatibility for broader

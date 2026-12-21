@@ -2,6 +2,9 @@
 #include <linux/input-event-codes.h>
 #include <stdlib.h>
 #include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_primary_selection.h>
+#include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_pointer.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_xcursor_manager.h>
@@ -267,13 +270,30 @@ static void new_input(struct wl_listener *listener, void *data)
         x12_window_focus(server->focused);
 }
 
+static void request_selection(struct wl_listener *listener, void *data)
+{
+    struct x12_server *server = wl_container_of(listener, server, request_selection);
+    struct wlr_seat_request_set_selection_event *event = data;
+    wlr_seat_set_selection(server->seat, event->source, event->serial);
+}
+
+static void request_primary_selection(struct wl_listener *listener, void *data)
+{
+    struct x12_server *server =
+        wl_container_of(listener, server, request_primary_selection);
+    struct wlr_seat_request_set_primary_selection_event *event = data;
+    wlr_seat_set_primary_selection(server->seat, event->source, event->serial);
+}
+
 bool x12_input_init(struct x12_server *server)
 {
     wl_list_init(&server->keyboards);
     server->seat = wlr_seat_create(server->display, "seat0");
     server->cursor = wlr_cursor_create();
     server->cursor_manager = wlr_xcursor_manager_create(NULL, 24);
-    if (!server->seat || !server->cursor || !server->cursor_manager)
+    if (!server->seat || !server->cursor || !server->cursor_manager ||
+        !wlr_data_device_manager_create(server->display) ||
+        !wlr_primary_selection_v1_device_manager_create(server->display))
         return false;
 
     wlr_cursor_attach_output_layout(server->cursor, server->layout);
@@ -287,6 +307,8 @@ bool x12_input_init(struct x12_server *server)
     server->axis.notify = axis;
     server->frame.notify = frame;
     server->request_cursor.notify = request_cursor;
+    server->request_selection.notify = request_selection;
+    server->request_primary_selection.notify = request_primary_selection;
     wl_signal_add(&server->backend->events.new_input, &server->new_input);
     wl_signal_add(&server->cursor->events.motion, &server->motion);
     wl_signal_add(&server->cursor->events.motion_absolute, &server->absolute);
@@ -294,5 +316,8 @@ bool x12_input_init(struct x12_server *server)
     wl_signal_add(&server->cursor->events.axis, &server->axis);
     wl_signal_add(&server->cursor->events.frame, &server->frame);
     wl_signal_add(&server->seat->events.request_set_cursor, &server->request_cursor);
+    wl_signal_add(&server->seat->events.request_set_selection, &server->request_selection);
+    wl_signal_add(&server->seat->events.request_set_primary_selection,
+                  &server->request_primary_selection);
     return true;
 }

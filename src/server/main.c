@@ -12,7 +12,6 @@
 #include <wlr/render/pixman.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
-#include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/util/log.h>
@@ -89,7 +88,6 @@ int main(int argc, char **argv)
         !wlr_renderer_init_wl_display(server.renderer, server.display) ||
         !wlr_compositor_create(server.display, 5, server.renderer) ||
         !wlr_subcompositor_create(server.display) ||
-        !wlr_data_device_manager_create(server.display) ||
         !x12_output_init(&server) || !x12_input_init(&server) ||
         !x12_wayland_init(&server)) {
         fputs("x12: could not initialize compositor\n", stderr);

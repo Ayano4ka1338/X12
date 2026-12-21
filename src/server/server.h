@@ -24,6 +24,7 @@ struct x12_server {
     struct wl_list keyboards;
     struct wl_listener backend_destroy, new_output, new_toplevel, new_popup, new_input;
     struct wl_listener motion, absolute, button, axis, frame, request_cursor;
+    struct wl_listener request_selection, request_primary_selection;
 };
 
 bool x12_output_init(struct x12_server *server);
