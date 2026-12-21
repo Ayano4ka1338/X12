@@ -77,8 +77,20 @@ X11 protocol headers for constants.
 
 ## Run Sway inside X12
 
-Start X12 with a visible parent display, then launch Sway 1.10 with the
-Wayland socket name printed by X12 and a minimal config:
+After building X12, use the launch script from a graphical session:
+
+```sh
+./tools/run-sway --terminal
+```
+
+The script uses Python 3 and Sway. On an X11 desktop it opens Xephyr, which
+provides shared pixmaps for the nested X12 output. Install Foot if using
+`--terminal`. Mod+Enter opens another Foot window and Mod+Shift+E closes
+the nested session. The script prints the X12 display addresses and Sway IPC
+socket.
+
+For a manual launch, start X12 with a visible parent display and pass the
+Wayland socket name it prints to Sway:
 
 ```sh
 printf '%s\n' 'xwayland disable' 'output WL-1 mode --custom 500x400' > x12-sway.conf
