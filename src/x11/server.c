@@ -47,11 +47,18 @@ enum {
     X11_ID_MASK = 0x000fffff,
 };
 
+struct x11_selection {
+    struct x11_window *owner;
+    struct x11_client *client;
+    uint32_t atom, time;
+};
+
 struct x12_x11 {
     struct wl_event_loop *loop;
     struct wl_event_source *listener, *abstract_listener;
     struct wl_list clients, windows, root_properties, pixmaps;
     struct x11_atoms atoms;
+    struct x11_selection selections[64];
     struct x11_bitmap_font font;
     struct xkb_keymap *default_keymap;
     struct x12_server *compositor;
@@ -76,7 +83,7 @@ struct x11_window {
     struct x11_client *owner;
     struct x11_window *parent;
     struct wl_list link, properties;
-    struct wlr_scene_rect *background;
+    struct wlr_scene_rect *background, *border;
     struct wlr_scene_buffer *content;
     struct x12_pixels *pixels;
     uint32_t id, background_pixel, save_set;
@@ -84,6 +91,7 @@ struct x11_window {
     struct x11_button_grab grabs[32], active_grab;
     int16_t x, y;
     uint16_t width, height;
+    uint16_t border_width;
     uint8_t bit_gravity;
     bool mapped, override_redirect;
 };
@@ -224,6 +232,13 @@ static struct x11_window *first_child(struct x11_window *window)
 static void window_destroy(struct x11_window *window)
 {
     hide_window(window);
+    for (size_t i = 0; i < 64; ++i) {
+        struct x11_selection *selection = &window->owner->server->selections[i];
+        if (selection->owner == window) {
+            selection->owner = NULL;
+            selection->client = NULL;
+        }
+    }
     struct x11_window *child;
     while ((child = first_child(window)))
         window_destroy(child);
@@ -288,6 +303,13 @@ static void pixmap_release_id(struct x11_pixmap *pixmap)
 static void client_destroy(struct x11_client *client)
 {
     client->closing = true;
+    for (size_t i = 0; i < 64; ++i) {
+        struct x11_selection *selection = &client->server->selections[i];
+        if (selection->client == client) {
+            selection->owner = NULL;
+            selection->client = NULL;
+        }
+    }
     client->root_events = 0;
     struct x11_window *window;
     wl_list_for_each(window, &client->server->windows, link) {
@@ -690,6 +712,7 @@ static void send_structure(struct x11_client *client, struct x11_window *window,
         put16(client, out + 14, (uint16_t)window->y);
         put16(client, out + 16, window->width);
         put16(client, out + 18, window->height);
+        put16(client, out + 20, window->border_width);
         out[22] = window->override_redirect;
         break;
     case MapNotify:
@@ -707,6 +730,7 @@ static void send_structure(struct x11_client *client, struct x11_window *window,
         put16(client, out + 18, (uint16_t)window->y);
         put16(client, out + 20, window->width);
         put16(client, out + 22, window->height);
+        put16(client, out + 24, window->border_width);
         out[26] = window->override_redirect;
         break;
     }
@@ -749,7 +773,7 @@ static void reparent_window(struct x11_window *window, struct x11_window *parent
     window->parent = parent;
     window->x = x;
     window->y = y;
-    wlr_scene_node_set_position(&window->view.tree->node, x, y);
+    wlr_scene_node_set_position(&window->view.tree->node, x + window->border_width, y + window->border_width);
     structure_event(window, ReparentNotify);
     if (previous != parent)
         structure_parent_event(window, previous, ReparentNotify);
@@ -887,7 +911,7 @@ static void create_window(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
     const uint32_t supported = CWBackPixmap | CWBackPixel | CWBorderPixel |
-                               CWOverrideRedirect | CWEventMask | CWColormap | CWCursor | CWBitGravity;
+                               CWOverrideRedirect | CWEventMask | CWColormap | CWCursor | CWBitGravity | CWBackingStore | CWSaveUnder;
     uint32_t id = get32(client, in + 4);
     uint32_t parent_id = get32(client, in + 8);
     struct x11_window *parent = find_window(client->server, parent_id);
@@ -908,7 +932,7 @@ static void create_window(struct x11_client *client, size_t size)
         return;
     }
     if ((in[1] && in[1] != 24) || (class && class != InputOutput) ||
-        (visual && visual != X11_VISUAL) || get16(client, in + 20) != 0 ||
+        (visual && visual != X11_VISUAL) ||
         (mask & ~supported)) {
         if (client->server->debug)
             fprintf(stderr, "x12: CreateWindow depth=%u class=%u visual=%#x border=%u attributes=%#x\n",
@@ -917,7 +941,8 @@ static void create_window(struct x11_client *client, size_t size)
         return;
     }
 
-    uint32_t background = 0, events = 0;
+    uint32_t background = 0, events = 0, border_pixel = 0;
+    uint16_t border_width = get16(client, in + 20);
     bool override = false;
     uint8_t bit_gravity = ForgetGravity;
     const char *cursor_name = parent ? parent->view.cursor_name : NULL;
@@ -931,7 +956,13 @@ static void create_window(struct x11_client *client, size_t size)
         uint32_t value = get32(client, in + offset);
         if (bit == CWBackPixel)
             background = value;
-        else if (bit == CWEventMask)
+        else if (bit == CWBorderPixel)
+            border_pixel = value;
+        else if ((bit == CWBackingStore && value > Always) ||
+                 (bit == CWSaveUnder && value > 1)) {
+            request_error(client, X_CreateWindow, BadValue, value);
+            return;
+        } else if (bit == CWEventMask)
             events = value;
         else if (bit == CWBitGravity) {
             if (value > StaticGravity) {
@@ -973,6 +1004,18 @@ static void create_window(struct x11_client *client, size_t size)
         return;
     }
     float color[4];
+    if (border_width) {
+        pixel_color(border_pixel, color);
+        window->border = wlr_scene_rect_create(window->view.tree,
+            width + 2 * border_width, height + 2 * border_width, color);
+        if (!window->border) {
+            wlr_scene_node_destroy(&window->view.tree->node);
+            free(window);
+            request_error(client, X_CreateWindow, BadAlloc, 0);
+            return;
+        }
+        wlr_scene_node_set_position(&window->border->node, -border_width, -border_width);
+    }
     pixel_color(background, color);
     window->background = wlr_scene_rect_create(window->view.tree, width, height, color);
     if (!window->background) {
@@ -995,11 +1038,12 @@ static void create_window(struct x11_client *client, size_t size)
     window->background_pixel = background;
     window->override_redirect = override;
     window->bit_gravity = bit_gravity;
+    window->border_width = border_width;
     window->view.focusable = !override;
     window->view.cursor_name = cursor_name;
     window->view.activate = window_activate;
     window->view.input = window_input;
-    wlr_scene_node_set_position(&window->view.tree->node, window->x, window->y);
+    wlr_scene_node_set_position(&window->view.tree->node, window->x + border_width, window->y + border_width);
     wl_list_init(&window->properties);
     wl_list_insert(client->server->windows.prev, &window->link);
     client->server->window_count++;
@@ -1072,7 +1116,7 @@ static void configure_window(struct x11_client *client, size_t size)
     }
 
     int16_t x = window->x, y = window->y;
-    uint16_t width = window->width, height = window->height, border = 0;
+    uint16_t width = window->width, height = window->height, border = window->border_width;
     uint32_t sibling_id = None, mode = Above;
     unsigned values = 0;
     for (uint16_t bits = mask; bits; bits &= bits - 1)
@@ -1125,7 +1169,7 @@ static void configure_window(struct x11_client *client, size_t size)
         }
         return;
     }
-    if (border || mode > Below) {
+    if (border != window->border_width || mode > Below) {
         request_error(client, X_ConfigureWindow, BadImplementation, 0);
         return;
     }
@@ -1137,11 +1181,13 @@ static void configure_window(struct x11_client *client, size_t size)
         window->width = width;
         window->height = height;
         wlr_scene_rect_set_size(window->background, width, height);
+        if (window->border)
+            wlr_scene_rect_set_size(window->border, width + 2 * border, height + 2 * border);
     }
     if (moved) {
         window->x = x;
         window->y = y;
-        wlr_scene_node_set_position(&window->view.tree->node, x, y);
+        wlr_scene_node_set_position(&window->view.tree->node, x + window->border_width, y + window->border_width);
     }
     if (mask & CWStackMode) {
         struct wlr_scene_node *node = &window->view.tree->node;
@@ -1582,7 +1628,7 @@ static void target_finish(struct x11_client *client, uint8_t opcode,
     }
 }
 
-static void copy_area(struct x11_client *client)
+static void copy_area(struct x11_client *client, uint8_t opcode)
 {
     const uint8_t *in = client->input;
     uint32_t src_id = get32(client, in + 4), dst_id = get32(client, in + 8);
@@ -1591,15 +1637,21 @@ static void copy_area(struct x11_client *client)
     struct x11_raster_target dst = raster_target(client->server, dst_id);
     struct x11_gc *gc = find_gc(client, gc_id);
     if (!src.depth || !dst.depth) {
-        request_error(client, X_CopyArea, BadDrawable, src.depth ? dst_id : src_id);
+        request_error(client, opcode, BadDrawable, src.depth ? dst_id : src_id);
         return;
     }
     if (!gc) {
-        request_error(client, X_CopyArea, BadGC, gc_id);
+        request_error(client, opcode, BadGC, gc_id);
         return;
     }
-    if (src.depth != dst.depth) {
-        request_error(client, X_CopyArea, BadMatch, dst_id);
+    uint32_t plane = opcode == X_CopyPlane ? get32(client, in + 28) : 0;
+    if (opcode == X_CopyPlane && (!plane || (plane & (plane - 1)) ||
+                                    plane >= (UINT32_C(1) << src.depth))) {
+        request_error(client, opcode, BadValue, plane);
+        return;
+    }
+    if (opcode == X_CopyArea && src.depth != dst.depth) {
+        request_error(client, opcode, BadMatch, dst_id);
         return;
     }
     int sx = (int16_t)get16(client, in + 16), sy = (int16_t)get16(client, in + 18);
@@ -1615,7 +1667,7 @@ static void copy_area(struct x11_client *client)
         struct x12_pixels *pixels;
         uint32_t *dest = target_begin(dst, &pixels);
         if (!dest) {
-            request_error(client, X_CopyArea, BadAlloc, 0);
+            request_error(client, opcode, BadAlloc, 0);
             return;
         }
         const uint32_t *source = target_data(src);
@@ -1627,17 +1679,19 @@ static void copy_area(struct x11_client *client)
                 int x = rect.x + (overlap && dx > sx ? rect.width - 1 - c : c);
                 unsigned src_x = x - dx + sx, src_y = y - dy + sy;
                 uint32_t value = source ? source[(size_t)src_y * src.width + src_x] : background;
+                if (plane)
+                    value = value & plane ? gc->foreground : gc->background;
                 uint32_t *pixel = dest + (size_t)y * dst.width + x;
-                *pixel = draw_pixel(gc, value, *pixel);
+                *pixel = draw_pixel(gc, value, *pixel) & (dst.depth == 1 ? 1u : 0xffffffu);
             }
         }
-        target_finish(client, X_CopyArea, dst, pixels);
+        target_finish(client, opcode, dst, pixels);
     }
     if (gc->graphics_exposures) {
         uint8_t *out = queue_event(client, NoExpose);
         if (out) {
             put32(client, out + 4, dst_id);
-            out[10] = X_CopyArea;
+            out[10] = opcode;
         }
     }
 }
@@ -1916,6 +1970,76 @@ static void cursor_request(struct x11_client *client, uint8_t opcode)
         }
     }
     request_error(client, opcode, BadAlloc, 0);
+}
+
+static void poly_text(struct x11_client *client, uint8_t opcode, size_t size)
+{
+    const uint8_t *in = client->input;
+    uint32_t id = get32(client, in + 4), gc_id = get32(client, in + 8);
+    struct x11_raster_target target = raster_target(client->server, id);
+    struct x11_gc *gc = find_gc(client, gc_id);
+    if (!target.depth || !gc) {
+        request_error(client, opcode, target.depth ? BadGC : BadDrawable,
+                      target.depth ? gc_id : id);
+        return;
+    }
+
+    unsigned unit = opcode == X_PolyText8 ? 1 : 2;
+    struct x11_bitmap_font *font = &client->server->font;
+    if (!x11_bitmap_font_load(font)) {
+        request_error(client, opcode, BadAlloc, 0);
+        return;
+    }
+    struct x12_pixels *pixels;
+    uint32_t *dest = target_begin(target, &pixels);
+    if (!dest) {
+        request_error(client, opcode, BadAlloc, 0);
+        return;
+    }
+    int x = (int16_t)get16(client, in + 12);
+    int top = (int16_t)get16(client, in + 14) - X11_FONT_ASCENT;
+    size_t offset = 16;
+    while (size - offset >= 2) {
+        unsigned count = in[offset++];
+        if (count == 255) {
+            if (size - offset < 4) {
+                request_error(client, opcode, BadLength, 0);
+                break;
+            }
+            /* Font-shift IDs are big endian in both request byte orders. */
+            uint32_t font_id = 0;
+            for (unsigned i = 0; i < 4; ++i)
+                font_id = (font_id << 8) | in[offset++];
+            if (!find_font_id(client, font_id)) {
+                request_error(client, opcode, BadFont, font_id);
+                break;
+            }
+            continue;
+        }
+        x += (int8_t)in[offset++];
+        if (count * unit > size - offset) {
+            request_error(client, opcode, BadLength, 0);
+            break;
+        }
+        for (unsigned i = 0; i < count; ++i, offset += unit, x += X11_FONT_WIDTH) {
+            unsigned ch = unit == 1 ? in[offset] : in[offset] ? '?' : in[offset + 1];
+            if (x <= -X11_FONT_WIDTH || x >= target.width)
+                continue;
+            for (int row = 0; row < X11_FONT_HEIGHT; ++row) {
+                int y = top + row;
+                if (y < 0 || y >= target.height)
+                    continue;
+                for (int col = 0; col < X11_FONT_WIDTH; ++col) {
+                    if (x + col < 0 || x + col >= target.width ||
+                        !(font->rows[ch][row] & (1u << col)))
+                        continue;
+                    uint32_t *pixel = &dest[(size_t)y * target.width + x + col];
+                    *pixel = draw_pixel(gc, gc->foreground, *pixel);
+                }
+            }
+        }
+    }
+    target_finish(client, opcode, target, pixels);
 }
 
 static void image_text(struct x11_client *client, uint8_t opcode, size_t size)
@@ -2361,6 +2485,149 @@ static void button_grab_request(struct x11_client *client, uint8_t opcode)
                                           button, in[1]};
 }
 
+static void send_event_request(struct x11_client *sender)
+{
+    const uint8_t *in = sender->input;
+    struct x12_x11 *server = sender->server;
+    uint32_t id = get32(sender, in + 4), mask = get32(sender, in + 8);
+    uint8_t type = in[12];
+    if (in[1] > 1 || type < KeyPress || type > MappingNotify) {
+        request_error(sender, X_SendEvent, BadValue, in[1] > 1 ? in[1] : type);
+        return;
+    }
+    if (id == InputFocus) {
+        struct x12_window *focused = server->compositor->focused;
+        if (!focused || focused->input != window_input)
+            return;
+        struct x11_window *window = wl_container_of(focused, window, view);
+        id = window->id;
+    } else if (id == PointerWindow) {
+        struct wlr_cursor *cursor = server->compositor->cursor;
+        double sx, sy;
+        struct wlr_scene_node *node = wlr_scene_node_at(
+            &server->compositor->scene->tree.node, cursor->x, cursor->y, &sx, &sy);
+        id = X11_ROOT;
+        for (struct wlr_scene_tree *tree = node ? node->parent : NULL;
+             tree; tree = tree->node.parent) {
+            struct x12_window *view = tree->node.data;
+            if (view && view->input == window_input) {
+                struct x11_window *window = wl_container_of(view, window, view);
+                id = window->id;
+                break;
+            }
+        }
+    }
+    struct x11_window *window = find_window(server, id);
+    if (!window && id != X11_ROOT) {
+        request_error(sender, X_SendEvent, BadWindow, id);
+        return;
+    }
+    const uint8_t *event = in + 12;
+    while (true) {
+        bool delivered = false;
+        struct x11_client *client;
+        wl_list_for_each(client, &server->clients, link) {
+            uint32_t selected = window ? window->events[client->slot] : client->root_events;
+            if (mask ? !(selected & mask) : !window || window->owner != client)
+                continue;
+            if (client->big_endian != sender->big_endian &&
+                (type < KeyPress || (type > MotionNotify && type != ClientMessage &&
+                                     type != ConfigureNotify)))
+                continue;
+            uint8_t *out = queue_event(client, type | 128);
+            if (!out)
+                continue;
+            delivered = true;
+            out[1] = event[1];
+            memcpy(out + 4, event + 4, 28);
+            if (client->big_endian == sender->big_endian)
+                continue;
+            if (type <= MotionNotify) {
+                for (size_t i = 4; i < 20; i += 4)
+                    put32(client, out + i, get32(sender, event + i));
+                for (size_t i = 20; i < 30; i += 2)
+                    put16(client, out + i, get16(sender, event + i));
+            } else if (type == ConfigureNotify) {
+                for (size_t i = 4; i < 16; i += 4)
+                    put32(client, out + i, get32(sender, event + i));
+                for (size_t i = 16; i < 26; i += 2)
+                    put16(client, out + i, get16(sender, event + i));
+            } else {
+                put32(client, out + 4, get32(sender, event + 4));
+                put32(client, out + 8, get32(sender, event + 8));
+                if (event[1] == 16) {
+                    for (size_t i = 12; i < 32; i += 2)
+                        put16(client, out + i, get16(sender, event + i));
+                } else if (event[1] == 32) {
+                    for (size_t i = 12; i < 32; i += 4)
+                        put32(client, out + i, get32(sender, event + i));
+                }
+            }
+        }
+        if (delivered || !mask || !in[1] || !window)
+            return;
+        window = window->parent;
+    }
+}
+
+static void selection_request(struct x11_client *client, uint8_t opcode)
+{
+    const uint8_t *in = client->input;
+    uint32_t atom = get32(client, in + (opcode == X_GetSelectionOwner ? 4 : 8));
+    if (!x11_atom_exists(&client->server->atoms, atom)) {
+        request_error(client, opcode, BadAtom, atom);
+        return;
+    }
+    struct x11_selection *selection = NULL, *empty = NULL;
+    for (size_t i = 0; i < 64; ++i) {
+        struct x11_selection *entry = &client->server->selections[i];
+        if (entry->atom == atom) {
+            selection = entry;
+            break;
+        }
+        if (!entry->atom && !empty)
+            empty = entry;
+    }
+    if (opcode == X_GetSelectionOwner) {
+        uint8_t *out = packet(client, 1);
+        if (selection && selection->owner)
+            put32(client, out + 8, selection->owner->id);
+        return;
+    }
+
+    uint32_t id = get32(client, in + 4);
+    struct x11_window *window = find_window(client->server, id);
+    if (id && !window) {
+        request_error(client, opcode, BadWindow, id);
+        return;
+    }
+    struct timespec clock = {0};
+    clock_gettime(CLOCK_MONOTONIC, &clock);
+    uint32_t now = (uint64_t)clock.tv_sec * 1000 + clock.tv_nsec / 1000000;
+    uint32_t time = get32(client, in + 12);
+    if (!time)
+        time = now;
+    if ((int32_t)(time - now) > 0 ||
+        (selection && (int32_t)(time - selection->time) < 0))
+        return;
+    if (!selection)
+        selection = empty;
+    if (!selection) {
+        request_error(client, opcode, BadAlloc, 0);
+        return;
+    }
+    struct x11_client *previous = selection->client;
+    if (previous && (previous != client || selection->owner != window)) {
+        uint8_t *out = queue_event(previous, SelectionClear);
+        if (out) {
+            put32(previous, out + 4, time);
+            put32(previous, out + 8, selection->owner->id);
+            put32(previous, out + 12, atom);
+        }
+    }
+    *selection = (struct x11_selection){window, window ? client : NULL, atom, time};
+}
+
 static void request(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
@@ -2390,10 +2657,43 @@ static void request(struct x11_client *client, size_t size)
             return;
         }
         break;
+    case X_ChangeActivePointerGrab:
+        if (size == 16) {
+            uint32_t cursor_id = get32(client, in + 4);
+            struct x11_cursor_resource *cursor = find_cursor(client->server, cursor_id);
+            if (cursor_id && !cursor) {
+                request_error(client, opcode, BadCursor, cursor_id);
+                return;
+            }
+            struct x11_window *window;
+            wl_list_for_each(window, &client->server->windows, link) {
+                if (window->active_grab.client == client) {
+                    window->active_grab.mask = get16(client, in + 12);
+                    if (cursor)
+                        window->view.cursor_name = cursor->name;
+                    break;
+                }
+            }
+            return;
+        }
+        break;
     case X_GrabButton:
     case X_UngrabButton:
         if (size == (opcode == X_GrabButton ? 24 : 12)) {
             button_grab_request(client, opcode);
+            return;
+        }
+        break;
+    case X_SetSelectionOwner:
+    case X_GetSelectionOwner:
+        if (size == (opcode == X_SetSelectionOwner ? 16 : 8)) {
+            selection_request(client, opcode);
+            return;
+        }
+        break;
+    case X_SendEvent:
+        if (size == 44) {
+            send_event_request(client);
             return;
         }
         break;
@@ -2510,8 +2810,9 @@ static void request(struct x11_client *client, size_t size)
         }
         break;
     case X_CopyArea:
-        if (size == 28) {
-            copy_area(client);
+    case X_CopyPlane:
+        if (size == (opcode == X_CopyArea ? 28 : 32)) {
+            copy_area(client, opcode);
             return;
         }
         break;
@@ -2594,6 +2895,13 @@ static void request(struct x11_client *client, size_t size)
             (opcode == X_QueryTextExtents && size >= 8) ||
             ((opcode == X_CloseFont || opcode == X_QueryFont) && size == 8)) {
             font_request(client, opcode, size);
+            return;
+        }
+        break;
+    case X_PolyText8:
+    case X_PolyText16:
+        if (size >= 16) {
+            poly_text(client, opcode, size);
             return;
         }
         break;
@@ -2693,6 +3001,7 @@ static void request(struct x11_client *client, size_t size)
                 if (window) {
                     put16(client, out + 12, (uint16_t)window->x);
                     put16(client, out + 14, (uint16_t)window->y);
+                    put16(client, out + 20, window->border_width);
                 }
                 put16(client, out + 16, window ? window->width : pixmap ? pixmap->width : X11_WIDTH);
                 put16(client, out + 18, window ? window->height : pixmap ? pixmap->height : X11_HEIGHT);
