@@ -4,6 +4,11 @@ X12 is an experimental display server. It composites Wayland windows and routes
 pointer and keyboard input to them. Its experimental native X11 endpoint serves
 connection setup and basic queries, preparing for X11 windows in the same scene.
 
+![X12 displaying a Wayland demo beside native X11 screen information](docs/x12-native-screenshot.png)
+
+`weston-simple-shm` runs inside X12 on the left. The host terminal on the
+right shows `xdpyinfo` querying X12's native X11 socket.
+
 ## Build and run
 
 On Debian 13, install a C17 compiler and the build dependencies:
