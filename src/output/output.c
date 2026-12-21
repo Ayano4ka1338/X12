@@ -4,6 +4,7 @@
 #include <time.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
+#include <wlr/types/wlr_presentation_time.h>
 #include <wlr/util/log.h>
 
 struct x12_output {
@@ -97,7 +98,7 @@ bool x12_output_init(struct x12_server *server)
         return false;
     server->scene_layout =
         wlr_scene_attach_output_layout(server->scene, server->layout);
-    if (!server->scene_layout)
+    if (!server->scene_layout || !wlr_presentation_create(server->display, server->backend))
         return false;
     server->new_output.notify = new_output;
     wl_signal_add(&server->backend->events.new_output, &server->new_output);
