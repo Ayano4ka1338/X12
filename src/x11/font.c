@@ -2,32 +2,42 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 
-bool x11_fixed_font_name(const char *name, size_t length)
+static const char *const font_files[X11_FONT_COUNT] = {
+    "6x13-ISO8859-1", "5x7", "10x20", "nil2",
+};
+
+int x11_font_index(const char *name, size_t length)
 {
-    static const char *const names[] = {
-        "fixed", "6x13",
-        "-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso8859-1",
-        "-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso10646-1",
+    static const struct { const char *name; int index; } aliases[] = {
+        {"fixed", 0}, {"6x13", 0}, {"5x7", 1}, {"10x20", 2}, {"nil2", 3},
+        {"-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso8859-1", 0},
+        {"-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso10646-1", 0},
+        {"-misc-fixed-medium-r-normal--20-200-75-75-c-100-iso10646-1", 2},
     };
-    for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
-        if (strlen(names[i]) == length && strncasecmp(name, names[i], length) == 0)
-            return true;
+    for (size_t i = 0; i < sizeof(aliases) / sizeof(*aliases); ++i) {
+        if (strlen(aliases[i].name) == length && !strncasecmp(name, aliases[i].name, length))
+            return aliases[i].index;
     }
-    return false;
+    return -1;
 }
 
-bool x11_bitmap_font_load(struct x11_bitmap_font *font)
+bool x11_bitmap_font_load(struct x11_bitmap_font *font, unsigned index)
 {
-    if (font->loaded)
+    if (font->width)
         return true;
+    if (index >= X11_FONT_COUNT)
+        return false;
     FT_Library library;
     if (FT_Init_FreeType(&library))
         return false;
     FT_Face face;
-    if (FT_New_Face(library, "/usr/share/fonts/X11/misc/6x13-ISO8859-1.pcf.gz", 0, &face)) {
+    char path[128];
+    snprintf(path, sizeof(path), "/usr/share/fonts/X11/misc/%s.pcf.gz", font_files[index]);
+    if (FT_New_Face(library, path, 0, &face)) {
         FT_Done_FreeType(library);
         return false;
     }
@@ -37,6 +47,18 @@ bool x11_bitmap_font_load(struct x11_bitmap_font *font)
         return false;
     }
 
+    const FT_Size_Metrics metrics = face->size->metrics;
+    int width = metrics.max_advance / 64;
+    int ascent = metrics.ascender / 64, descent = -metrics.descender / 64;
+    if (width < 1 || width > 32 || ascent < 0 || descent < 0 ||
+        ascent + descent < 1 || ascent + descent > X11_FONT_ROWS) {
+        FT_Done_Face(face);
+        FT_Done_FreeType(library);
+        return false;
+    }
+    font->width = width;
+    font->ascent = ascent;
+    font->descent = descent;
     for (unsigned ch = 0; ch < 256; ++ch) {
         unsigned code = FT_Get_Char_Index(face, ch) ? ch : '?';
         if (FT_Load_Char(face, code, FT_LOAD_RENDER | FT_LOAD_MONOCHROME))
@@ -45,20 +67,19 @@ bool x11_bitmap_font_load(struct x11_bitmap_font *font)
         if (glyph->bitmap.pixel_mode != FT_PIXEL_MODE_MONO)
             continue;
         for (unsigned row = 0; row < glyph->bitmap.rows; ++row) {
-            int y = X11_FONT_ASCENT - glyph->bitmap_top + (int)row;
-            if (y < 0 || y >= X11_FONT_HEIGHT)
+            int y = ascent - glyph->bitmap_top + (int)row;
+            if (y < 0 || y >= (ascent + descent))
                 continue;
             const uint8_t *bits = glyph->bitmap.buffer + (ptrdiff_t)row * glyph->bitmap.pitch;
             for (unsigned col = 0; col < glyph->bitmap.width; ++col) {
                 int x = glyph->bitmap_left + (int)col;
-                if (x >= 0 && x < X11_FONT_WIDTH && (bits[col / 8] & (0x80 >> (col % 8))))
+                if (x >= 0 && x < width && (bits[col / 8] & (0x80 >> (col % 8))))
                     font->rows[ch][y] |= 1u << x;
             }
         }
     }
     FT_Done_Face(face);
     FT_Done_FreeType(library);
-    font->loaded = true;
     return true;
 }
 

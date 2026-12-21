@@ -187,7 +187,9 @@ static void key(struct wl_listener *listener, void *data)
     struct x12_keyboard *keyboard = wl_container_of(listener, keyboard, key);
     struct wlr_keyboard_key_event *event = data;
     wlr_seat_set_keyboard(keyboard->server->seat, keyboard->device);
-    struct x12_window *window = keyboard->server->focused;
+    struct x12_window *window = keyboard->server->keyboard_grab;
+    if (!window)
+        window = keyboard->server->focused;
     if (window && window->input) {
         deliver_input(window, X12_KEYBOARD_KEY, event->time_msec, event->keycode,
                       event->state == WL_KEYBOARD_KEY_STATE_PRESSED);
@@ -202,6 +204,8 @@ static void modifiers(struct wl_listener *listener, void *data)
     (void)data;
     struct x12_keyboard *keyboard = wl_container_of(listener, keyboard, modifiers);
     wlr_seat_set_keyboard(keyboard->server->seat, keyboard->device);
+    if (keyboard->server->keyboard_grab)
+        return;
     wlr_seat_keyboard_notify_modifiers(keyboard->server->seat,
                                       &keyboard->device->modifiers);
 }

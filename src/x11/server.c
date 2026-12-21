@@ -59,9 +59,11 @@ struct x12_x11 {
     struct wl_list clients, windows, root_properties, pixmaps;
     struct x11_atoms atoms;
     struct x11_selection selections[64];
-    struct x11_bitmap_font font;
+    struct x11_bitmap_font fonts[X11_FONT_COUNT];
     struct xkb_keymap *default_keymap;
     struct x12_server *compositor;
+    struct x11_client *keyboard_grab_owner;
+    uint32_t keyboard_grab_time;
     unsigned window_count, pixmap_count;
     bool debug;
     size_t backing_pixels;
@@ -112,12 +114,14 @@ struct x11_gc {
     uint8_t function, fill_style;
     struct x11_pixmap *stipple, *tile;
     uint16_t line_width;
+    unsigned font_index;
     bool graphics_exposures;
 };
 
 struct x11_font_resource {
     uint32_t id;
     bool cursor_font;
+    unsigned index;
 };
 
 struct x11_cursor_resource {
@@ -206,9 +210,21 @@ static bool window_viewable(const struct x11_window *window)
     return true;
 }
 
+static void release_keyboard_grab(struct x12_x11 *server)
+{
+    server->keyboard_grab_owner = NULL;
+    server->compositor->keyboard_grab = NULL;
+}
+
 static void hide_window(struct x11_window *window)
 {
-    struct x12_server *compositor = window->view.server;
+    struct x12_x11 *server = window->owner->server;
+    struct x12_server *compositor = server->compositor;
+    if (compositor->keyboard_grab) {
+        struct x11_window *grabbed = wl_container_of(compositor->keyboard_grab, grabbed, view);
+        if (window_descends_from(grabbed, window))
+            release_keyboard_grab(server);
+    }
     x12_window_hide(&window->view);
     struct x11_window *child;
     wl_list_for_each(child, &window->owner->server->windows, link) {
@@ -305,6 +321,8 @@ static void pixmap_release_id(struct x11_pixmap *pixmap)
 static void client_destroy(struct x11_client *client)
 {
     client->closing = true;
+    if (client->server->keyboard_grab_owner == client)
+        release_keyboard_grab(client->server);
     for (size_t i = 0; i < 64; ++i) {
         struct x11_selection *selection = &client->server->selections[i];
         if (selection->client == client) {
@@ -662,8 +680,12 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
             }
         }
     }
+    struct x11_client *keyboard_owner = event->kind == X12_KEYBOARD_KEY ?
+        window->owner->server->keyboard_grab_owner : NULL;
     struct x11_client *client;
     wl_list_for_each(client, &window->owner->server->clients, link) {
+        if (keyboard_owner && client != keyboard_owner)
+            continue;
         uint32_t selected = window->events[client->slot];
         if (grab.client) {
             if (client != grab.client)
@@ -1342,12 +1364,15 @@ static bool apply_gc_values(struct x11_client *client, uint8_t opcode,
         }
         case GCForeground: change.foreground = value; break;
         case GCBackground: change.background = value; break;
-        case GCFont:
-            if (!find_font_id(client, value)) {
+        case GCFont: {
+            struct x11_font_resource *font = find_font_id(client, value);
+            if (!font || font->cursor_font) {
                 request_error(client, opcode, BadFont, value);
                 return false;
             }
+            change.font_index = font->index;
             break;
+        }
         case GCGraphicsExposures:
             if (value > 1) {
                 request_error(client, opcode, BadValue, value);
@@ -1902,8 +1927,9 @@ static void font_request(struct x11_client *client, uint8_t opcode, size_t size)
             return;
         }
         bool cursor_font = length == 6 && strncasecmp((const char *)in + 12, "cursor", 6) == 0;
-        if (!cursor_font && (!x11_fixed_font_name((const char *)in + 12, length) ||
-                             !x11_bitmap_font_load(&client->server->font))) {
+        int index = x11_font_index((const char *)in + 12, length);
+        if (!cursor_font && (index < 0 ||
+                             !x11_bitmap_font_load(&client->server->fonts[index], index))) {
             if (client->server->debug)
                 fprintf(stderr, "x12: X11 font unavailable: %.*s\n", (int)length, in + 12);
             request_error(client, opcode, BadName, 0);
@@ -1911,7 +1937,7 @@ static void font_request(struct x11_client *client, uint8_t opcode, size_t size)
         }
         for (size_t i = 0; i < X11_MAX_FONTS; ++i) {
             if (!client->fonts[i].id) {
-                client->fonts[i] = (struct x11_font_resource){id, cursor_font};
+                client->fonts[i] = (struct x11_font_resource){id, cursor_font, index < 0 ? 0u : (unsigned)index};
                 return;
             }
         }
@@ -1929,17 +1955,23 @@ static void font_request(struct x11_client *client, uint8_t opcode, size_t size)
         return;
     }
 
+    unsigned index = font ? font->index : find_gc(client, id)->font_index;
+    struct x11_bitmap_font *bitmap = &client->server->fonts[index];
+    if (!x11_bitmap_font_load(bitmap, index)) {
+        request_error(client, opcode, BadAlloc, 0);
+        return;
+    }
     if (opcode == X_QueryTextExtents) {
         if (in[1] > 1 || (in[1] && size == 8)) {
             request_error(client, opcode, BadLength, 0);
             return;
         }
-        uint32_t width = ((size - 8) / 2 - in[1]) * X11_FONT_WIDTH;
+        uint32_t width = ((size - 8) / 2 - in[1]) * bitmap->width;
         uint8_t *out = packet(client, 1);
-        put16(client, out + 8, X11_FONT_ASCENT);
-        put16(client, out + 10, X11_FONT_DESCENT);
-        put16(client, out + 12, X11_FONT_ASCENT);
-        put16(client, out + 14, X11_FONT_DESCENT);
+        put16(client, out + 8, bitmap->ascent);
+        put16(client, out + 10, bitmap->descent);
+        put16(client, out + 12, bitmap->ascent);
+        put16(client, out + 14, bitmap->descent);
         put32(client, out + 16, width);
         put32(client, out + 24, width);
         return;
@@ -1949,16 +1981,16 @@ static void font_request(struct x11_client *client, uint8_t opcode, size_t size)
     memset(out + 32, 0, 28);
     put32(client, out + 4, 7);
     for (size_t offset = 8; offset <= 24; offset += 16) {
-        put16(client, out + offset + 2, X11_FONT_WIDTH);
-        put16(client, out + offset + 4, X11_FONT_WIDTH);
-        put16(client, out + offset + 6, X11_FONT_ASCENT);
-        put16(client, out + offset + 8, X11_FONT_DESCENT);
+        put16(client, out + offset + 2, bitmap->width);
+        put16(client, out + offset + 4, bitmap->width);
+        put16(client, out + offset + 6, bitmap->ascent);
+        put16(client, out + offset + 8, bitmap->descent);
     }
     put16(client, out + 42, 255);
     put16(client, out + 44, '?');
     out[51] = 1;
-    put16(client, out + 52, X11_FONT_ASCENT);
-    put16(client, out + 54, X11_FONT_DESCENT);
+    put16(client, out + 52, bitmap->ascent);
+    put16(client, out + 54, bitmap->descent);
     client->output_size = 60;
 }
 
@@ -2015,8 +2047,8 @@ static void poly_text(struct x11_client *client, uint8_t opcode, size_t size)
     }
 
     unsigned unit = opcode == X_PolyText8 ? 1 : 2;
-    struct x11_bitmap_font *font = &client->server->font;
-    if (!x11_bitmap_font_load(font)) {
+    struct x11_bitmap_font *font = &client->server->fonts[gc->font_index];
+    if (!x11_bitmap_font_load(font, gc->font_index)) {
         request_error(client, opcode, BadAlloc, 0);
         return;
     }
@@ -2027,7 +2059,7 @@ static void poly_text(struct x11_client *client, uint8_t opcode, size_t size)
         return;
     }
     int x = (int16_t)get16(client, in + 12);
-    int top = (int16_t)get16(client, in + 14) - X11_FONT_ASCENT;
+    int baseline = (int16_t)get16(client, in + 14);
     size_t offset = 16;
     while (size - offset >= 2) {
         unsigned count = in[offset++];
@@ -2040,10 +2072,13 @@ static void poly_text(struct x11_client *client, uint8_t opcode, size_t size)
             uint32_t font_id = 0;
             for (unsigned i = 0; i < 4; ++i)
                 font_id = (font_id << 8) | in[offset++];
-            if (!find_font_id(client, font_id)) {
+            struct x11_font_resource *shift = find_font_id(client, font_id);
+            if (!shift || shift->cursor_font) {
                 request_error(client, opcode, BadFont, font_id);
                 break;
             }
+            gc->font_index = shift->index;
+            font = &client->server->fonts[shift->index];
             continue;
         }
         x += (int8_t)in[offset++];
@@ -2051,15 +2086,15 @@ static void poly_text(struct x11_client *client, uint8_t opcode, size_t size)
             request_error(client, opcode, BadLength, 0);
             break;
         }
-        for (unsigned i = 0; i < count; ++i, offset += unit, x += X11_FONT_WIDTH) {
+        for (unsigned i = 0; i < count; ++i, offset += unit, x += (int)font->width) {
             unsigned ch = unit == 1 ? in[offset] : in[offset] ? '?' : in[offset + 1];
-            if (x <= -X11_FONT_WIDTH || x >= target.width)
+            if (x <= -(int)font->width || x >= target.width)
                 continue;
-            for (int row = 0; row < X11_FONT_HEIGHT; ++row) {
-                int y = top + row;
+            for (int row = 0; row < (int)(font->ascent + font->descent); ++row) {
+                int y = baseline - (int)font->ascent + row;
                 if (y < 0 || y >= target.height)
                     continue;
-                for (int col = 0; col < X11_FONT_WIDTH; ++col) {
+                for (int col = 0; col < (int)font->width; ++col) {
                     if (x + col < 0 || x + col >= target.width ||
                         !(font->rows[ch][row] & (1u << col)))
                         continue;
@@ -2089,13 +2124,17 @@ static void image_text(struct x11_client *client, uint8_t opcode, size_t size)
         return;
     }
     int x = (int16_t)get16(client, in + 12);
-    int top = (int16_t)get16(client, in + 14) - X11_FONT_ASCENT;
-    struct wlr_box rect = clipped_rectangle(window, x, top, count * X11_FONT_WIDTH, X11_FONT_HEIGHT);
+    struct x11_bitmap_font *font = &client->server->fonts[gc->font_index];
+    if (!x11_bitmap_font_load(font, gc->font_index)) {
+        request_error(client, opcode, BadAlloc, 0);
+        return;
+    }
+    int top = (int16_t)get16(client, in + 14) - (int)font->ascent;
+    struct wlr_box rect = clipped_rectangle(window, x, top, count * (int)font->width, (int)(font->ascent + font->descent));
     if (!rect.width || !rect.height)
         return;
 
-    struct x11_bitmap_font *font = &client->server->font;
-    struct x12_pixels *pixels = x11_bitmap_font_load(font) ? copy_window_pixels(window) : NULL;
+    struct x12_pixels *pixels = copy_window_pixels(window);
     if (!pixels) {
         request_error(client, opcode, BadAlloc, 0);
         return;
@@ -2106,11 +2145,11 @@ static void image_text(struct x11_client *client, uint8_t opcode, size_t size)
     for (int row = rect.y; row < rect.y + rect.height; ++row) {
         uint32_t *dst = pixels->data + (size_t)row * window->width;
         for (int col = rect.x; col < rect.x + rect.width; ++col) {
-            unsigned off = col - x, index = off / X11_FONT_WIDTH;
+            unsigned off = col - x, index = off / (int)font->width;
             unsigned ch = in[16 + index * unit];
             if (unit == 2)
                 ch = ch ? '?' : in[17 + index * unit];
-            bool marked = font->rows[ch][row - top] & (1u << (off % X11_FONT_WIDTH));
+            bool marked = font->rows[ch][row - top] & (1u << (off % (int)font->width));
             dst[col] = draw_pixel(&copy, marked ? gc->foreground : gc->background, dst[col]);
         }
     }
@@ -2711,6 +2750,54 @@ static void pointer_grab_request(struct x11_client *client, uint8_t opcode)
     packet(client, 1)[1] = GrabSuccess;
 }
 
+static void keyboard_grab_request(struct x11_client *client, uint8_t opcode)
+{
+    const uint8_t *in = client->input;
+    struct x12_x11 *server = client->server;
+    struct timespec clock = {0};
+    clock_gettime(CLOCK_MONOTONIC, &clock);
+    uint32_t now = (uint64_t)clock.tv_sec * 1000 + clock.tv_nsec / 1000000;
+    uint32_t time = get32(client, in + (opcode == X_GrabKeyboard ? 8 : 4));
+    if (!time)
+        time = now;
+    bool valid_time = (int32_t)(time - now) <= 0 &&
+        (!server->keyboard_grab_time || (int32_t)(time - server->keyboard_grab_time) >= 0);
+    if (opcode == X_UngrabKeyboard) {
+        if (valid_time && server->keyboard_grab_owner == client)
+            release_keyboard_grab(server);
+        return;
+    }
+    uint32_t id = get32(client, in + 4);
+    struct x11_window *window = find_window(server, id);
+    if (in[1] > 1 || in[12] > GrabModeAsync || in[13] > GrabModeAsync) {
+        request_error(client, opcode, BadValue, 0);
+        return;
+    }
+    if (!window && id != X11_ROOT) {
+        request_error(client, opcode, BadWindow, id);
+        return;
+    }
+
+    uint8_t status;
+    if (!valid_time)
+        status = GrabInvalidTime;
+    else if (server->keyboard_grab_owner && server->keyboard_grab_owner != client)
+        status = AlreadyGrabbed;
+    else if (window && !window_viewable(window))
+        status = GrabNotViewable;
+    else if (!window || window->owner != client ||
+             in[12] != GrabModeAsync || in[13] != GrabModeAsync ||
+             wlr_seat_keyboard_has_grab(server->compositor->seat))
+        status = GrabFrozen;
+    else {
+        server->keyboard_grab_owner = client;
+        server->keyboard_grab_time = time;
+        server->compositor->keyboard_grab = &window->view;
+        status = GrabSuccess;
+    }
+    packet(client, 1)[1] = status;
+}
+
 static void request(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
@@ -2761,23 +2848,11 @@ static void request(struct x11_client *client, size_t size)
         }
         break;
     case X_GrabKeyboard:
-        if (size == 16) {
-            uint32_t id = get32(client, in + 4);
-            struct x11_window *window = find_window(client->server, id);
-            if (in[1] > 1 || in[12] > GrabModeAsync || in[13] > GrabModeAsync)
-                request_error(client, opcode, BadValue, 0);
-            else if (!window && id != X11_ROOT)
-                request_error(client, opcode, BadWindow, id);
-            else
-                /* X12 cannot grant exclusive keyboard access across protocols. */
-                packet(client, 1)[1] = window && !window_viewable(window) ?
-                                      GrabNotViewable : GrabFrozen;
+    case X_UngrabKeyboard:
+        if (size == (opcode == X_GrabKeyboard ? 16 : 8)) {
+            keyboard_grab_request(client, opcode);
             return;
         }
-        break;
-    case X_UngrabKeyboard:
-        if (size == 8)
-            return;
         break;
     case X_GrabPointer:
     case X_UngrabPointer:
@@ -2968,20 +3043,23 @@ static void request(struct x11_client *client, size_t size)
     case X_ListFonts:
         if (size >= 8 && size == 8 + padded(get16(client, in + 6))) {
             static const char *const names[] = {
-                "fixed", "6x13",
+                "fixed", "6x13", "5x7", "10x20", "nil2",
                 "-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso8859-1",
             };
             size_t length = get16(client, in + 6);
             unsigned maximum = get16(client, in + 4), count = 0;
             uint8_t *out = packet(client, 1);
             char pattern[256];
-            if (length < sizeof(pattern) && x11_bitmap_font_load(&client->server->font)) {
+            if (length < sizeof(pattern)) {
                 memcpy(pattern, in + 8, length);
                 pattern[length] = 0;
                 for (size_t i = 0; i < sizeof(names) / sizeof(*names) && count < maximum; ++i) {
                     if (fnmatch(pattern, names[i], FNM_CASEFOLD))
                         continue;
                     size_t len = strlen(names[i]);
+                    int index = x11_font_index(names[i], len);
+                    if (index < 0 || !x11_bitmap_font_load(&client->server->fonts[index], index))
+                        continue;
                     out[client->output_size++] = len;
                     memcpy(out + client->output_size, names[i], len);
                     client->output_size += len;

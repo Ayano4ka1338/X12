@@ -16,7 +16,7 @@ struct x12_server {
     struct wlr_seat *seat;
     struct wlr_cursor *cursor;
     struct wlr_xcursor_manager *cursor_manager;
-    struct x12_window *focused, *pointer_grab;
+    struct x12_window *focused, *pointer_grab, *keyboard_grab;
     unsigned pointer_grab_buttons;
     double pointer_grab_x, pointer_grab_y;
     unsigned next_window;

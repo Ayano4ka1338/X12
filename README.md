@@ -133,8 +133,9 @@ DISPLAY=:90 xeyes +render +shape -bw 0
 WAYLAND_DISPLAY=wayland-1 foot
 ```
 
-Xeyes uses core X11 ellipse drawing in this mode. X12 reads its optional
-`fixed` bitmap font from Debian's `xfonts-base` package at runtime.
+Xeyes uses core X11 ellipse drawing in this mode. X12 reads the `fixed`, `5x7`, `10x20` and `nil2` bitmap fonts from Debian's
+`xfonts-base` package at runtime. The X11 keyboard grab supports asynchronous
+grabs on a client's own visible window.
 
 ## Desktop session milestones
 

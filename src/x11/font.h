@@ -5,16 +5,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { X11_FONT_WIDTH = 6, X11_FONT_ASCENT = 11, X11_FONT_DESCENT = 2,
-       X11_FONT_HEIGHT = X11_FONT_ASCENT + X11_FONT_DESCENT };
+enum { X11_FONT_COUNT = 4, X11_FONT_ROWS = 32 };
 
 struct x11_bitmap_font {
-    bool loaded;
-    uint8_t rows[256][X11_FONT_HEIGHT];
+    unsigned width, ascent, descent;
+    uint32_t rows[256][X11_FONT_ROWS];
 };
 
-bool x11_bitmap_font_load(struct x11_bitmap_font *font);
-bool x11_fixed_font_name(const char *name, size_t length);
+int x11_font_index(const char *name, size_t length);
+bool x11_bitmap_font_load(struct x11_bitmap_font *font, unsigned index);
 
 const char *x11_cursor_glyph_name(unsigned glyph);
 
