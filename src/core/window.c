@@ -20,21 +20,25 @@ bool x12_window_init(struct x12_window *window, struct x12_server *server,
 
 void x12_window_focus(struct x12_window *window)
 {
-    struct x12_server *server = window->server;
+    wlr_scene_node_raise_to_top(&window->tree->node);
+    x12_window_set_focus(window->server, window);
+}
+
+void x12_window_set_focus(struct x12_server *server, struct x12_window *window)
+{
     struct x12_window *previous = server->focused;
     if (previous && previous != window && previous->activate)
         previous->activate(previous, false);
     server->focused = window;
-    if (previous != window && window->activate)
+    if (window && previous != window && window->activate)
         window->activate(window, true);
-    wlr_scene_node_raise_to_top(&window->tree->node);
 
     struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
-    if (keyboard && window->surface) {
+    if (keyboard && window && window->surface) {
         wlr_seat_keyboard_notify_enter(server->seat, window->surface,
                                        keyboard->keycodes, keyboard->num_keycodes,
                                        &keyboard->modifiers);
-    } else if (!window->surface) {
+    } else if (!window || !window->surface) {
         wlr_seat_keyboard_notify_clear_focus(server->seat);
     }
 }

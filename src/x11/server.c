@@ -50,6 +50,7 @@ struct x12_x11 {
     struct xkb_keymap *default_keymap;
     struct x12_server *compositor;
     unsigned window_count;
+    bool debug;
     size_t backing_pixels;
     unsigned client_count;
     uint32_t slots;
@@ -60,11 +61,13 @@ struct x12_x11 {
 struct x11_window {
     struct x12_window view;
     struct x11_client *owner;
+    struct x11_window *parent;
     struct wl_list link, properties;
     struct wlr_scene_rect *background;
     struct wlr_scene_buffer *content;
     struct x12_pixels *pixels;
-    uint32_t id, events, background_pixel;
+    uint32_t id, background_pixel, save_set;
+    uint32_t events[X11_MAX_CLIENTS];
     int16_t x, y;
     uint16_t width, height;
     bool mapped, override_redirect;
@@ -133,9 +136,55 @@ static void clear_window_pixels(struct x11_window *window)
     window->pixels = NULL;
 }
 
+static bool window_descends_from(const struct x11_window *window,
+                                  const struct x11_window *ancestor)
+{
+    for (const struct x11_window *parent = window; parent; parent = parent->parent) {
+        if (parent == ancestor)
+            return true;
+    }
+    return false;
+}
+
+static bool window_viewable(const struct x11_window *window)
+{
+    for (const struct x11_window *parent = window; parent; parent = parent->parent) {
+        if (!parent->mapped)
+            return false;
+    }
+    return true;
+}
+
+static void hide_window(struct x11_window *window)
+{
+    struct x12_server *compositor = window->view.server;
+    x12_window_hide(&window->view);
+    struct x11_window *child;
+    wl_list_for_each(child, &window->owner->server->windows, link) {
+        if (child != window && window_descends_from(child, window) &&
+            (compositor->focused == &child->view || compositor->pointer_grab == &child->view)) {
+            x12_window_hide(&child->view);
+            wlr_scene_node_set_enabled(&child->view.tree->node, child->mapped);
+        }
+    }
+}
+
+static struct x11_window *first_child(struct x11_window *window)
+{
+    struct x11_window *child;
+    wl_list_for_each(child, &window->owner->server->windows, link) {
+        if (child->parent == window)
+            return child;
+    }
+    return NULL;
+}
+
 static void window_destroy(struct x11_window *window)
 {
-    x12_window_hide(&window->view);
+    hide_window(window);
+    struct x11_window *child;
+    while ((child = first_child(window)))
+        window_destroy(child);
     if (window->mapped)
         structure_event(window, UnmapNotify);
     structure_event(window, DestroyNotify);
@@ -147,15 +196,58 @@ static void window_destroy(struct x11_window *window)
     free(window);
 }
 
+static void reparent_window(struct x11_window *window, struct x11_window *parent,
+                            int16_t x, int16_t y);
+
+static void restore_save_set(struct x11_client *client)
+{
+    uint32_t bit = UINT32_C(1) << client->slot;
+    struct x11_window *window;
+    wl_list_for_each(window, &client->server->windows, link) {
+        if (!(window->save_set & bit))
+            continue;
+        window->save_set &= ~bit;
+        struct x11_window *parent = window->parent;
+        struct x11_window *surviving = parent;
+        for (; parent; parent = parent->parent) {
+            if (parent->owner == client)
+                surviving = parent->parent;
+        }
+        if (surviving != window->parent) {
+            int x, y, parent_x = 0, parent_y = 0;
+            wlr_scene_node_coords(&window->view.tree->node, &x, &y);
+            if (surviving)
+                wlr_scene_node_coords(&surviving->view.tree->node, &parent_x, &parent_y);
+            reparent_window(window, surviving, x - parent_x, y - parent_y);
+            if (!window->mapped) {
+                window->mapped = true;
+                wlr_scene_node_set_enabled(&window->view.tree->node, true);
+                structure_event(window, MapNotify);
+            }
+        }
+    }
+}
+
 static void client_destroy(struct x11_client *client)
 {
     client->closing = true;
     client->root_events = 0;
-    struct x11_window *window, *next;
-    wl_list_for_each_safe(window, next, &client->server->windows, link) {
-        if (window->owner == client)
-            window_destroy(window);
-    }
+    struct x11_window *window;
+    wl_list_for_each(window, &client->server->windows, link)
+        window->events[client->slot] = 0;
+    restore_save_set(client);
+    bool found;
+    do {
+        found = false;
+        wl_list_for_each(window, &client->server->windows, link) {
+            if (window->owner == client) {
+                window_destroy(window);
+                found = true;
+                break;
+            }
+        }
+    } while (found);
+
     client->server->slots &= ~(UINT32_C(1) << client->slot);
     client->server->client_count--;
     wl_list_remove(&client->link);
@@ -246,6 +338,9 @@ static uint8_t *packet(struct x11_client *client, uint8_t type)
 static void request_error(struct x11_client *client, uint8_t opcode,
                           uint8_t error, uint32_t value)
 {
+    if (client->server->debug)
+        fprintf(stderr, "x12: X11 opcode=%u error=%u value=0x%x sequence=%u\n",
+                opcode, error, value, client->sequence);
     uint8_t *out = packet(client, 0);
     out[1] = error;
     put32(client, out + 4, value);
@@ -312,11 +407,14 @@ static uint8_t *queue_event(struct x11_client *client, uint8_t type)
 static void window_activate(struct x12_window *view, bool active)
 {
     struct x11_window *window = wl_container_of(view, window, view);
-    if (window->events & FocusChangeMask) {
-        uint8_t *out = queue_event(window->owner, active ? FocusIn : FocusOut);
+    struct x11_client *client;
+    wl_list_for_each(client, &window->owner->server->clients, link) {
+        if (!(window->events[client->slot] & FocusChangeMask))
+            continue;
+        uint8_t *out = queue_event(client, active ? FocusIn : FocusOut);
         if (out) {
             out[1] = NotifyNonlinear;
-            put32(window->owner, out + 4, window->id);
+            put32(client, out + 4, window->id);
             out[8] = NotifyNormal;
         }
     }
@@ -346,7 +444,6 @@ static int16_t event_coordinate(double value)
 static void window_input(struct x12_window *view, const struct x12_input_event *event)
 {
     struct x11_window *window = wl_container_of(view, window, view);
-    struct x11_client *client = window->owner;
     unsigned buttons = view->server->pointer_grab_buttons;
     uint16_t state = event->modifiers;
     for (unsigned code = BTN_LEFT; code <= BTN_MIDDLE; ++code) {
@@ -389,30 +486,36 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
     default:
         return;
     }
-    if (!(window->events & mask))
-        return;
-
-    uint8_t *out = queue_event(client, type);
-    if (!out)
-        return;
-    double x = view->server->cursor->x, y = view->server->cursor->y;
-    out[1] = detail;
-    put32(client, out + 4, event->time);
-    put32(client, out + 8, X11_ROOT);
-    put32(client, out + 12, window->id);
-    put16(client, out + 20, (uint16_t)event_coordinate(x));
-    put16(client, out + 22, (uint16_t)event_coordinate(y));
-    put16(client, out + 24, (uint16_t)event_coordinate(x - window->x));
-    put16(client, out + 26, (uint16_t)event_coordinate(y - window->y));
-    put16(client, out + 28, state);
-    out[30] = 1;
+    struct x11_client *client;
+    wl_list_for_each(client, &window->owner->server->clients, link) {
+        if (!(window->events[client->slot] & mask))
+            continue;
+        uint8_t *out = queue_event(client, type);
+        if (!out)
+            continue;
+        double x = view->server->cursor->x, y = view->server->cursor->y;
+        int window_x, window_y;
+        wlr_scene_node_coords(&view->tree->node, &window_x, &window_y);
+        out[1] = detail;
+        put32(client, out + 4, event->time);
+        put32(client, out + 8, X11_ROOT);
+        put32(client, out + 12, window->id);
+        put16(client, out + 20, (uint16_t)event_coordinate(x));
+        put16(client, out + 22, (uint16_t)event_coordinate(y));
+        put16(client, out + 24, (uint16_t)event_coordinate(x - window_x));
+        put16(client, out + 26, (uint16_t)event_coordinate(y - window_y));
+        put16(client, out + 28, state);
+        out[30] = 1;
+    }
 }
 
-static struct x11_client *root_manager(struct x12_x11 *server)
+static struct x11_client *redirect_manager(struct x12_x11 *server,
+                                          struct x11_window *parent)
 {
     struct x11_client *client;
     wl_list_for_each(client, &server->clients, link) {
-        if (!client->closing && client->root_events & SubstructureRedirectMask)
+        uint32_t mask = parent ? parent->events[client->slot] : client->root_events;
+        if (!client->closing && mask & SubstructureRedirectMask)
             return client;
     }
     return NULL;
@@ -429,7 +532,7 @@ static uint32_t root_event_mask(struct x12_x11 *server)
 
 static uint32_t sibling_below(struct x11_window *window)
 {
-    struct wl_list *head = &window->view.server->scene->tree.children;
+    struct wl_list *head = &window->view.tree->node.parent->children;
     for (struct wl_list *link = window->view.tree->node.link.prev;
          link != head; link = link->prev) {
         struct wlr_scene_node *node = wl_container_of(link, node, link);
@@ -461,6 +564,12 @@ static void send_structure(struct x11_client *client, struct x11_window *window,
     case MapNotify:
         out[12] = window->override_redirect;
         break;
+    case ReparentNotify:
+        put32(client, out + 12, window->parent ? window->parent->id : X11_ROOT);
+        put16(client, out + 16, (uint16_t)window->x);
+        put16(client, out + 18, (uint16_t)window->y);
+        out[20] = window->override_redirect;
+        break;
     case ConfigureNotify:
         put32(client, out + 12, sibling_below(window));
         put16(client, out + 16, (uint16_t)window->x);
@@ -472,28 +581,109 @@ static void send_structure(struct x11_client *client, struct x11_window *window,
     }
 }
 
-static void structure_event(struct x11_window *window, uint8_t type)
+static void structure_parent_event(struct x11_window *window,
+                                   struct x11_window *parent, uint8_t type)
 {
-    if (type != CreateNotify && window->events & StructureNotifyMask)
-        send_structure(window->owner, window, type, window->id);
     struct x11_client *client;
     wl_list_for_each(client, &window->owner->server->clients, link) {
-        if (client->root_events & SubstructureNotifyMask)
-            send_structure(client, window, type, X11_ROOT);
+        uint32_t mask = parent ? parent->events[client->slot] : client->root_events;
+        if (mask & SubstructureNotifyMask)
+            send_structure(client, window, type, parent ? parent->id : X11_ROOT);
     }
+}
+
+static void structure_event(struct x11_window *window, uint8_t type)
+{
+    if (type != CreateNotify) {
+        struct x11_client *client;
+        wl_list_for_each(client, &window->owner->server->clients, link) {
+            if (window->events[client->slot] & StructureNotifyMask)
+                send_structure(client, window, type, window->id);
+        }
+    }
+    structure_parent_event(window, window->parent, type);
+}
+
+static void reparent_window(struct x11_window *window, struct x11_window *parent,
+                            int16_t x, int16_t y)
+{
+    struct x11_window *previous = window->parent;
+    if (window->mapped) {
+        hide_window(window);
+        structure_event(window, UnmapNotify);
+    }
+
+    struct wlr_scene_tree *tree = parent ? parent->view.tree : &window->view.server->scene->tree;
+    wlr_scene_node_reparent(&window->view.tree->node, tree);
+    window->parent = parent;
+    window->x = x;
+    window->y = y;
+    wlr_scene_node_set_position(&window->view.tree->node, x, y);
+    structure_event(window, ReparentNotify);
+    if (previous != parent)
+        structure_parent_event(window, previous, ReparentNotify);
+    if (window->mapped) {
+        wlr_scene_node_set_enabled(&window->view.tree->node, true);
+        structure_event(window, MapNotify);
+    }
+}
+
+static void reparent_request(struct x11_client *client)
+{
+    const uint8_t *in = client->input;
+    uint32_t id = get32(client, in + 4), parent_id = get32(client, in + 8);
+    struct x11_window *window = find_window(client->server, id);
+    struct x11_window *parent = find_window(client->server, parent_id);
+    if (!window || (parent_id != X11_ROOT && !parent)) {
+        request_error(client, X_ReparentWindow, BadWindow, window ? parent_id : id);
+        return;
+    }
+    if (parent && window_descends_from(parent, window)) {
+        request_error(client, X_ReparentWindow, BadMatch, parent_id);
+        return;
+    }
+    reparent_window(window, parent, (int16_t)get16(client, in + 12),
+                    (int16_t)get16(client, in + 14));
+}
+
+static void save_set_request(struct x11_client *client)
+{
+    uint32_t id = get32(client, client->input + 4);
+    struct x11_window *window = find_window(client->server, id);
+    uint8_t mode = client->input[1];
+    if (mode > SetModeDelete)
+        request_error(client, X_ChangeSaveSet, BadValue, mode);
+    else if (!window)
+        request_error(client, X_ChangeSaveSet, BadWindow, id);
+    else if (window->owner == client)
+        request_error(client, X_ChangeSaveSet, BadMatch, id);
+    else if (mode == SetModeInsert)
+        window->save_set |= UINT32_C(1) << client->slot;
+    else
+        window->save_set &= ~(UINT32_C(1) << client->slot);
 }
 
 static void expose_window(struct x11_window *window)
 {
-    if (!(window->events & ExposureMask))
-        return;
-    struct x11_client *owner = window->owner;
-    uint8_t *out = queue_event(owner, Expose);
-    if (out) {
-        put32(owner, out + 4, window->id);
-        put16(owner, out + 12, window->width);
-        put16(owner, out + 14, window->height);
+    struct x11_client *client;
+    wl_list_for_each(client, &window->owner->server->clients, link) {
+        if (!(window->events[client->slot] & ExposureMask))
+            continue;
+        uint8_t *out = queue_event(client, Expose);
+        if (out) {
+            put32(client, out + 4, window->id);
+            put16(client, out + 12, window->width);
+            put16(client, out + 14, window->height);
+        }
     }
+}
+
+static uint32_t window_event_mask(const struct x11_window *window)
+{
+    uint32_t mask = 0;
+    for (size_t i = 0; i < X11_MAX_CLIENTS; ++i)
+        mask |= window->events[i];
+    return mask;
 }
 
 static void change_window_attributes(struct x11_client *client, size_t size)
@@ -520,19 +710,14 @@ static void change_window_attributes(struct x11_client *client, size_t size)
         request_error(client, X_ChangeWindowAttributes, BadValue, selected);
         return;
     }
-    if (window) {
-        if (window->owner != client)
-            request_error(client, X_ChangeWindowAttributes, BadImplementation, 0);
-        else
-            window->events = selected;
-        return;
-    }
-    uint32_t exclusive = SubstructureRedirectMask | ResizeRedirectMask | ButtonPressMask;
-    if (selected & exclusive & (root_event_mask(client->server) & ~client->root_events)) {
+    uint32_t *target = window ? &window->events[client->slot] : &client->root_events;
+    uint32_t current = window ? window_event_mask(window) : root_event_mask(client->server);
+    const uint32_t exclusive = SubstructureRedirectMask | ResizeRedirectMask | ButtonPressMask;
+    if (selected & exclusive & (current & ~*target)) {
         request_error(client, X_ChangeWindowAttributes, BadAccess, id);
         return;
     }
-    client->root_events = selected;
+    *target = selected;
 }
 
 static void create_window(struct x11_client *client, size_t size)
@@ -541,7 +726,8 @@ static void create_window(struct x11_client *client, size_t size)
     const uint32_t supported = CWBackPixel | CWBorderPixel | CWOverrideRedirect |
                                CWEventMask | CWColormap;
     uint32_t id = get32(client, in + 4);
-    uint32_t parent = get32(client, in + 8);
+    uint32_t parent_id = get32(client, in + 8);
+    struct x11_window *parent = find_window(client->server, parent_id);
     uint16_t width = get16(client, in + 16), height = get16(client, in + 18);
     uint16_t class = get16(client, in + 22);
     uint32_t visual = get32(client, in + 24);
@@ -550,9 +736,8 @@ static void create_window(struct x11_client *client, size_t size)
         request_error(client, X_CreateWindow, BadIDChoice, id);
         return;
     }
-    if (parent != X11_ROOT) {
-        request_error(client, X_CreateWindow,
-            find_window(client->server, parent) ? BadImplementation : BadWindow, parent);
+    if (parent_id != X11_ROOT && !parent) {
+        request_error(client, X_CreateWindow, BadWindow, parent_id);
         return;
     }
     if (!width || !height) {
@@ -615,11 +800,14 @@ static void create_window(struct x11_client *client, size_t size)
 
     window->id = id;
     window->owner = client;
+    window->parent = parent;
+    if (parent)
+        wlr_scene_node_reparent(&window->view.tree->node, parent->view.tree);
     window->x = (int16_t)get16(client, in + 12);
     window->y = (int16_t)get16(client, in + 14);
     window->width = width;
     window->height = height;
-    window->events = events;
+    window->events[client->slot] = events;
     window->background_pixel = background;
     window->override_redirect = override;
     window->view.focusable = !override;
@@ -641,7 +829,7 @@ static void window_request(struct x11_client *client, uint8_t opcode, uint32_t i
         request_error(client, opcode, BadWindow, id);
         return;
     }
-    struct x11_client *manager = root_manager(client->server);
+    struct x11_client *manager = redirect_manager(client->server, window->parent);
     if (opcode == X_DestroyWindow) {
         if (window->owner != client) {
             request_error(client, opcode, BadAccess, id);
@@ -651,12 +839,12 @@ static void window_request(struct x11_client *client, uint8_t opcode, uint32_t i
     } else if (opcode == X_UnmapWindow) {
         if (window->mapped) {
             window->mapped = false;
-            x12_window_hide(&window->view);
+            hide_window(window);
             structure_event(window, UnmapNotify);
         }
     } else if (!window->mapped) {
         if (manager && manager != client && !window->override_redirect) {
-            send_structure(manager, window, MapRequest, X11_ROOT);
+            send_structure(manager, window, MapRequest, window->parent ? window->parent->id : X11_ROOT);
             return;
         }
         window->mapped = true;
@@ -712,18 +900,19 @@ static void configure_window(struct x11_client *client, size_t size)
     }
     struct x11_window *sibling = find_window(client->server, sibling_id);
     if (mask & CWSibling) {
-        if (!sibling || sibling == window || !(mask & CWStackMode)) {
+        if (!sibling || sibling == window || sibling->parent != window->parent ||
+            !(mask & CWStackMode)) {
             request_error(client, X_ConfigureWindow, sibling ? BadMatch : BadWindow, sibling_id);
             return;
         }
     }
 
-    struct x11_client *manager = root_manager(client->server);
+    struct x11_client *manager = redirect_manager(client->server, window->parent);
     if (manager && manager != client && !window->override_redirect && mask) {
         uint8_t *out = queue_event(manager, ConfigureRequest);
         if (out) {
             out[1] = mode;
-            put32(manager, out + 4, X11_ROOT);
+            put32(manager, out + 4, window->parent ? window->parent->id : X11_ROOT);
             put32(manager, out + 8, id);
             put32(manager, out + 12, sibling_id);
             put16(manager, out + 16, (uint16_t)x);
@@ -1012,15 +1201,11 @@ static void send_property_event(struct x11_client *client, uint32_t id,
 static void property_notify(struct x12_x11 *server, struct x11_window *window,
                             uint32_t atom, uint8_t state)
 {
-    if (window) {
-        if (window->events & PropertyChangeMask)
-            send_property_event(window->owner, window->id, atom, state);
-        return;
-    }
     struct x11_client *client;
     wl_list_for_each(client, &server->clients, link) {
-        if (client->root_events & PropertyChangeMask)
-            send_property_event(client, X11_ROOT, atom, state);
+        uint32_t mask = window ? window->events[client->slot] : client->root_events;
+        if (mask & PropertyChangeMask)
+            send_property_event(client, window ? window->id : X11_ROOT, atom, state);
     }
 }
 
@@ -1233,6 +1418,80 @@ static void keyboard_request(struct x11_client *client, uint8_t opcode)
     }
 }
 
+static void query_pointer(struct x11_client *client, uint32_t id)
+{
+    struct x11_window *window = find_window(client->server, id);
+    if (!window && id != X11_ROOT) {
+        request_error(client, X_QueryPointer, BadWindow, id);
+        return;
+    }
+    struct x12_server *compositor = client->server->compositor;
+    double x = compositor->cursor->x, y = compositor->cursor->y;
+    double sx, sy;
+    struct wlr_scene_node *node =
+        wlr_scene_node_at(&compositor->scene->tree.node, x, y, &sx, &sy);
+    uint32_t child = None;
+    for (struct wlr_scene_tree *parent = node ? node->parent : NULL;
+         parent; parent = parent->node.parent) {
+        struct x12_window *view = parent->node.data;
+        if (view && view->input == window_input) {
+            struct x11_window *hit = wl_container_of(view, hit, view);
+            if (hit->parent == window) {
+                child = hit->id;
+                break;
+            }
+        }
+    }
+
+    int origin_x = 0, origin_y = 0;
+    if (window)
+        wlr_scene_node_coords(&window->view.tree->node, &origin_x, &origin_y);
+    uint16_t state = 0;
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(compositor->seat);
+    if (keyboard)
+        state = wlr_keyboard_get_modifiers(keyboard);
+    for (unsigned code = BTN_LEFT; code <= BTN_MIDDLE; ++code) {
+        if (compositor->pointer_grab_buttons & (1u << (code - BTN_LEFT)))
+            state |= Button1Mask << (x11_button(code) - 1);
+    }
+    uint8_t *out = packet(client, 1);
+    out[1] = 1;
+    put32(client, out + 8, X11_ROOT);
+    put32(client, out + 12, child);
+    put16(client, out + 16, (uint16_t)event_coordinate(x));
+    put16(client, out + 18, (uint16_t)event_coordinate(y));
+    put16(client, out + 20, (uint16_t)event_coordinate(x - origin_x));
+    put16(client, out + 22, (uint16_t)event_coordinate(y - origin_y));
+    put16(client, out + 24, state);
+}
+
+static void set_input_focus(struct x11_client *client)
+{
+    const uint8_t *in = client->input;
+    uint32_t id = get32(client, in + 4);
+    struct x12_server *compositor = client->server->compositor;
+    if (in[1] > RevertToParent) {
+        request_error(client, X_SetInputFocus, BadValue, in[1]);
+        return;
+    }
+    if (id == None) {
+        if (compositor->focused && compositor->focused->input == window_input)
+            x12_window_set_focus(compositor, NULL);
+        return;
+    }
+    struct x11_window *window = find_window(client->server, id);
+    if (!window) {
+        request_error(client, X_SetInputFocus,
+                      id == PointerRoot || id == X11_ROOT ? BadImplementation : BadWindow, id);
+        return;
+    }
+    if (!window_viewable(window)) {
+        request_error(client, X_SetInputFocus, BadMatch, id);
+        return;
+    }
+    x12_window_set_focus(compositor, &window->view);
+}
+
 static void request(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
@@ -1259,6 +1518,18 @@ static void request(struct x11_client *client, size_t size)
     case X_GetModifierMapping:
         if (size == (opcode == X_GetKeyboardMapping ? 8 : 4)) {
             keyboard_request(client, opcode);
+            return;
+        }
+        break;
+    case X_QueryPointer:
+        if (size == 8) {
+            query_pointer(client, get32(client, in + 4));
+            return;
+        }
+        break;
+    case X_SetInputFocus:
+        if (size == 12) {
+            set_input_focus(client);
             return;
         }
         break;
@@ -1323,6 +1594,18 @@ static void request(struct x11_client *client, size_t size)
     case X_ConfigureWindow:
         if (size >= 12) {
             configure_window(client, size);
+            return;
+        }
+        break;
+    case X_ReparentWindow:
+        if (size == 16) {
+            reparent_request(client);
+            return;
+        }
+        break;
+    case X_ChangeSaveSet:
+        if (size == 8) {
+            save_set_request(client);
             return;
         }
         break;
@@ -1402,13 +1685,13 @@ static void request(struct x11_client *client, size_t size)
                 put16(client, out + 12, InputOutput);
                 put32(client, out + 16, UINT32_MAX);
                 out[25] = 1;
-                out[26] = !window || window->mapped ? IsViewable : IsUnmapped;
+                out[26] = !window || window_viewable(window) ? IsViewable :
+                          window->mapped ? IsUnviewable : IsUnmapped;
                 out[27] = window && window->override_redirect;
                 put32(client, out + 28, X11_COLORMAP);
                 if (window) {
-                    put32(client, out + 32, window->events);
-                    if (window->owner == client)
-                        put32(client, out + 36, window->events);
+                    put32(client, out + 32, window_event_mask(window));
+                    put32(client, out + 36, window->events[client->slot]);
                 } else {
                     put32(client, out + 32, root_event_mask(client->server));
                     put32(client, out + 36, client->root_events);
@@ -1424,21 +1707,23 @@ static void request(struct x11_client *client, size_t size)
                 put16(client, out + 18, window ? window->height : X11_HEIGHT);
             } else if (opcode == X_QueryTree) {
                 put32(client, out + 8, X11_ROOT);
-                if (window) {
-                    put32(client, out + 12, X11_ROOT);
-                } else {
-                    put32(client, out + 4, client->server->window_count);
-                    put16(client, out + 16, client->server->window_count);
-                    struct wlr_scene_node *node;
-                    wl_list_for_each(node, &client->server->compositor->scene->tree.children, link) {
-                        struct x12_window *view = node->data;
-                        if (view && view->input == window_input) {
-                            struct x11_window *child = wl_container_of(view, child, view);
-                            put32(client, out + client->output_size, child->id);
-                            client->output_size += 4;
-                        }
+                if (window)
+                    put32(client, out + 12, window->parent ? window->parent->id : X11_ROOT);
+                struct wlr_scene_tree *tree =
+                    window ? window->view.tree : &client->server->compositor->scene->tree;
+                unsigned count = 0;
+                struct wlr_scene_node *node;
+                wl_list_for_each(node, &tree->children, link) {
+                    struct x12_window *view = node->data;
+                    if (view && view->input == window_input) {
+                        struct x11_window *child = wl_container_of(view, child, view);
+                        put32(client, out + client->output_size, child->id);
+                        client->output_size += 4;
+                        count++;
                     }
                 }
+                put32(client, out + 4, count);
+                put16(client, out + 16, count);
             }
             return;
         }
@@ -1595,6 +1880,7 @@ struct x12_x11 *x12_x11_create(struct x12_server *compositor)
     struct wl_event_loop *loop = wl_display_get_event_loop(compositor->display);
     server->loop = loop;
     server->compositor = compositor;
+    server->debug = getenv("X12_X11_DEBUG") != NULL;
     server->fd = server->abstract_fd = -1;
     server->display = -1;
     wl_list_init(&server->clients);

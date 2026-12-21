@@ -109,11 +109,27 @@ Use Sway's own Wayland socket for applications inside the nested session.
 This configuration was verified with `weston-simple-shm` while a native X11
 window was mapped on the same X12 output.
 
+## Run i3 on X12
+
+Start X12 with `--x11`. Use the X11 display number it prints to start i3
+with a minimal config:
+
+```sh
+printf '%s\n' 'font pango:monospace 9' 'default_border pixel 0' \
+  'default_floating_border pixel 0' > /tmp/x12-i3.conf
+DISPLAY=:90 i3 -c /tmp/x12-i3.conf
+```
+
+i3 4.24 tiled two native X11 demo clients in one workspace and changed their
+focus through the X11 API. This config avoids core fonts and titlebar rendering.
+Standard i3 decoration drawing and shortcut grabs need additional X11 support.
+Set `X12_X11_DEBUG=1` when starting X12 to log X11 protocol errors.
+
 ## Desktop session milestones
 
-1. **X11 window management.** The root event flow works with a minimal manager.
-   Add child windows, reparenting, selections and per-client event masks on
-   ordinary windows for existing window managers.
+1. **X11 window management.** The root event flow supports i3 tiling, reparenting,
+   a save set and per-client event masks. Add selections and keyboard grabs to
+   support more window manager behavior.
 2. **X11 application support.** Extend drawable and graphics context handling
    for pixmaps, fonts, full keyboard mapping and grabs. Verify a terminal can
    draw and receive input under an existing X11 window manager.

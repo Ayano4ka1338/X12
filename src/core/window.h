@@ -28,6 +28,7 @@ struct x12_window {
 bool x12_window_init(struct x12_window *window, struct x12_server *server,
                      struct wlr_surface *surface);
 void x12_window_focus(struct x12_window *window);
+void x12_window_set_focus(struct x12_server *server, struct x12_window *window);
 void x12_window_hide(struct x12_window *window);
 
 #endif
