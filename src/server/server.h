@@ -20,7 +20,7 @@ struct x12_server {
     unsigned next_window;
     unsigned output_count;
     struct wl_list keyboards;
-    struct wl_listener backend_destroy, new_output, new_toplevel, new_input;
+    struct wl_listener backend_destroy, new_output, new_toplevel, new_popup, new_input;
     struct wl_listener motion, absolute, button, axis, frame, request_cursor;
 };
 
