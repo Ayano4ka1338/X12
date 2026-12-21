@@ -4,11 +4,10 @@ X12 is an experimental display server. It composites native Wayland and X11
 windows in one scene and routes basic pointer and keyboard input to the
 focused window.
 
-![Nested Sway with a Wayland app beside a native X11 window](docs/x12-nested-sway.png)
+![Xeyes, Foot and xterm sharing an X12 display](docs/x12-terminals.png)
 
-On the left, Sway runs as a Wayland client of X12 and displays
-`weston-simple-shm`. On the right, a minimal XCB window manager positions a
-native X11 client on the same X12 output.
+Foot uses Wayland. Xeyes and xterm use native X11 on the same X12 output.
+[Earlier Sway demo](docs/x12-nested-sway.png) ·
 [Mixed window and popup demo](docs/x12-mixed-screenshot.png) ·
 [X11 protocol query demo](docs/x12-native-screenshot.png)
 
