@@ -78,6 +78,7 @@ struct x11_client {
     unsigned slot;
     bool established, big_endian, closing;
     uint16_t sequence;
+    uint32_t root_events;
     struct x11_gc graphics_contexts[X11_MAX_GCS];
     size_t input_size, output_size, output_sent;
     uint8_t input[X11_MAX_REQUEST];
@@ -115,13 +116,26 @@ static size_t padded(size_t size)
     return (size + 3) & ~(size_t)3;
 }
 
+static void structure_event(struct x11_window *window, uint8_t type);
+
+static void clear_window_pixels(struct x11_window *window)
+{
+    if (!window->pixels)
+        return;
+    window->owner->server->backing_pixels -= (size_t)window->width * window->height;
+    wlr_scene_node_destroy(&window->content->node);
+    wlr_buffer_drop(&window->pixels->buffer);
+    window->content = NULL;
+    window->pixels = NULL;
+}
+
 static void window_destroy(struct x11_window *window)
 {
     x12_window_hide(&window->view);
-    if (window->pixels) {
-        window->owner->server->backing_pixels -= (size_t)window->width * window->height;
-        wlr_buffer_drop(&window->pixels->buffer);
-    }
+    if (window->mapped)
+        structure_event(window, UnmapNotify);
+    structure_event(window, DestroyNotify);
+    clear_window_pixels(window);
     wlr_scene_node_destroy(&window->view.tree->node);
     x11_properties_clear(&window->properties);
     wl_list_remove(&window->link);
@@ -131,6 +145,8 @@ static void window_destroy(struct x11_window *window)
 
 static void client_destroy(struct x11_client *client)
 {
+    client->closing = true;
+    client->root_events = 0;
     struct x11_window *window, *next;
     wl_list_for_each_safe(window, next, &client->server->windows, link) {
         if (window->owner == client)
@@ -388,6 +404,133 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
     out[30] = 1;
 }
 
+static struct x11_client *root_manager(struct x12_x11 *server)
+{
+    struct x11_client *client;
+    wl_list_for_each(client, &server->clients, link) {
+        if (!client->closing && client->root_events & SubstructureRedirectMask)
+            return client;
+    }
+    return NULL;
+}
+
+static uint32_t root_event_mask(struct x12_x11 *server)
+{
+    uint32_t mask = 0;
+    struct x11_client *client;
+    wl_list_for_each(client, &server->clients, link)
+        mask |= client->root_events;
+    return mask;
+}
+
+static uint32_t sibling_below(struct x11_window *window)
+{
+    struct wl_list *head = &window->view.server->scene->tree.children;
+    for (struct wl_list *link = window->view.tree->node.link.prev;
+         link != head; link = link->prev) {
+        struct wlr_scene_node *node = wl_container_of(link, node, link);
+        struct x12_window *view = node->data;
+        if (view && view->input == window_input) {
+            struct x11_window *sibling = wl_container_of(view, sibling, view);
+            return sibling->id;
+        }
+    }
+    return None;
+}
+
+static void send_structure(struct x11_client *client, struct x11_window *window,
+                           uint8_t type, uint32_t event_id)
+{
+    uint8_t *out = queue_event(client, type);
+    if (!out)
+        return;
+    put32(client, out + 4, event_id);
+    put32(client, out + 8, window->id);
+    switch (type) {
+    case CreateNotify:
+        put16(client, out + 12, (uint16_t)window->x);
+        put16(client, out + 14, (uint16_t)window->y);
+        put16(client, out + 16, window->width);
+        put16(client, out + 18, window->height);
+        out[22] = window->override_redirect;
+        break;
+    case MapNotify:
+        out[12] = window->override_redirect;
+        break;
+    case ConfigureNotify:
+        put32(client, out + 12, sibling_below(window));
+        put16(client, out + 16, (uint16_t)window->x);
+        put16(client, out + 18, (uint16_t)window->y);
+        put16(client, out + 20, window->width);
+        put16(client, out + 22, window->height);
+        out[26] = window->override_redirect;
+        break;
+    }
+}
+
+static void structure_event(struct x11_window *window, uint8_t type)
+{
+    if (type != CreateNotify && window->events & StructureNotifyMask)
+        send_structure(window->owner, window, type, window->id);
+    struct x11_client *client;
+    wl_list_for_each(client, &window->owner->server->clients, link) {
+        if (client->root_events & SubstructureNotifyMask)
+            send_structure(client, window, type, X11_ROOT);
+    }
+}
+
+static void expose_window(struct x11_window *window)
+{
+    if (!(window->events & ExposureMask))
+        return;
+    struct x11_client *owner = window->owner;
+    uint8_t *out = queue_event(owner, Expose);
+    if (out) {
+        put32(owner, out + 4, window->id);
+        put16(owner, out + 12, window->width);
+        put16(owner, out + 14, window->height);
+    }
+}
+
+static void change_window_attributes(struct x11_client *client, size_t size)
+{
+    const uint8_t *in = client->input;
+    uint32_t id = get32(client, in + 4), mask = get32(client, in + 8);
+    struct x11_window *window = find_window(client->server, id);
+    if (id != X11_ROOT && !window) {
+        request_error(client, X_ChangeWindowAttributes, BadWindow, id);
+        return;
+    }
+    if (mask & ~CWEventMask) {
+        request_error(client, X_ChangeWindowAttributes, BadImplementation, 0);
+        return;
+    }
+    if (size != (mask ? 16 : 12)) {
+        request_error(client, X_ChangeWindowAttributes, BadLength, 0);
+        return;
+    }
+    if (!mask)
+        return;
+    uint32_t selected = get32(client, in + 12);
+    if (selected & ~UINT32_C(0x01ffffff)) {
+        request_error(client, X_ChangeWindowAttributes, BadValue, selected);
+        return;
+    }
+    if (window) {
+        if (window->owner != client)
+            request_error(client, X_ChangeWindowAttributes, BadImplementation, 0);
+        else
+            window->events = selected;
+        return;
+    }
+    uint32_t exclusive = SubstructureRedirectMask | ResizeRedirectMask | ButtonPressMask;
+    if (selected & exclusive & (root_event_mask(client->server) & ~client->root_events)) {
+        request_error(client, X_ChangeWindowAttributes, BadAccess, id);
+        return;
+    }
+    client->root_events = selected;
+}
+
 static void create_window(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
@@ -482,6 +625,7 @@ static void create_window(struct x11_client *client, size_t size)
     wl_list_init(&window->properties);
     wl_list_insert(client->server->windows.prev, &window->link);
     client->server->window_count++;
+    structure_event(window, CreateNotify);
 }
 
 static void window_request(struct x11_client *client, uint8_t opcode, uint32_t id)
@@ -493,26 +637,133 @@ static void window_request(struct x11_client *client, uint8_t opcode, uint32_t i
         request_error(client, opcode, BadWindow, id);
         return;
     }
-    if (window->owner != client) {
-        request_error(client, opcode, BadAccess, id);
+    struct x11_client *manager = root_manager(client->server);
+    if (opcode == X_DestroyWindow) {
+        if (window->owner != client) {
+            request_error(client, opcode, BadAccess, id);
+            return;
+        }
+        window_destroy(window);
+    } else if (opcode == X_UnmapWindow) {
+        if (window->mapped) {
+            window->mapped = false;
+            x12_window_hide(&window->view);
+            structure_event(window, UnmapNotify);
+        }
+    } else if (!window->mapped) {
+        if (manager && manager != client && !window->override_redirect) {
+            send_structure(manager, window, MapRequest, X11_ROOT);
+            return;
+        }
+        window->mapped = true;
+        wlr_scene_node_set_enabled(&window->view.tree->node, true);
+        structure_event(window, MapNotify);
+        expose_window(window);
+    }
+}
+
+static void configure_window(struct x11_client *client, size_t size)
+{
+    const uint8_t *in = client->input;
+    uint32_t id = get32(client, in + 4);
+    uint16_t mask = get16(client, in + 8);
+    struct x11_window *window = find_window(client->server, id);
+    if (!window) {
+        if (id != X11_ROOT)
+            request_error(client, X_ConfigureWindow, BadWindow, id);
+        return;
+    }
+    if (mask & ~(CWX | CWY | CWWidth | CWHeight | CWBorderWidth | CWSibling | CWStackMode)) {
+        request_error(client, X_ConfigureWindow, BadValue, mask);
         return;
     }
 
-    if (opcode == X_DestroyWindow) {
-        window_destroy(window);
-    } else if (opcode == X_UnmapWindow) {
-        window->mapped = false;
-        x12_window_hide(&window->view);
-    } else if (!window->mapped) {
-        window->mapped = true;
-        wlr_scene_node_set_enabled(&window->view.tree->node, true);
-        if (window->events & ExposureMask) {
-            uint8_t *out = packet(client, Expose);
-            put32(client, out + 4, id);
-            put16(client, out + 12, window->width);
-            put16(client, out + 14, window->height);
+    int16_t x = window->x, y = window->y;
+    uint16_t width = window->width, height = window->height, border = 0;
+    uint32_t sibling_id = None, mode = Above;
+    unsigned values = 0;
+    for (uint16_t bits = mask; bits; bits &= bits - 1)
+        values++;
+    if (size != 12 + 4 * values) {
+        request_error(client, X_ConfigureWindow, BadLength, 0);
+        return;
+    }
+    size_t offset = 12;
+    for (uint32_t bits = mask; bits; bits &= bits - 1) {
+        uint32_t value = get32(client, in + offset);
+        switch (bits & (0u - bits)) {
+        case CWX: x = (int16_t)value; break;
+        case CWY: y = (int16_t)value; break;
+        case CWWidth: width = (uint16_t)value; break;
+        case CWHeight: height = (uint16_t)value; break;
+        case CWBorderWidth: border = (uint16_t)value; break;
+        case CWSibling: sibling_id = value; break;
+        case CWStackMode: mode = value; break;
+        }
+        offset += 4;
+    }
+    if (!width || !height || mode > Opposite) {
+        request_error(client, X_ConfigureWindow, BadValue, mode > Opposite ? mode : 0);
+        return;
+    }
+    struct x11_window *sibling = find_window(client->server, sibling_id);
+    if (mask & CWSibling) {
+        if (!sibling || sibling == window || !(mask & CWStackMode)) {
+            request_error(client, X_ConfigureWindow, sibling ? BadMatch : BadWindow, sibling_id);
+            return;
         }
     }
+
+    struct x11_client *manager = root_manager(client->server);
+    if (manager && manager != client && !window->override_redirect && mask) {
+        uint8_t *out = queue_event(manager, ConfigureRequest);
+        if (out) {
+            out[1] = mode;
+            put32(manager, out + 4, X11_ROOT);
+            put32(manager, out + 8, id);
+            put32(manager, out + 12, sibling_id);
+            put16(manager, out + 16, (uint16_t)x);
+            put16(manager, out + 18, (uint16_t)y);
+            put16(manager, out + 20, width);
+            put16(manager, out + 22, height);
+            put16(manager, out + 24, border);
+            put16(manager, out + 26, mask);
+        }
+        return;
+    }
+    if (border || mode > Below) {
+        request_error(client, X_ConfigureWindow, BadImplementation, 0);
+        return;
+    }
+
+    bool resized = width != window->width || height != window->height;
+    bool moved = x != window->x || y != window->y;
+    if (resized) {
+        clear_window_pixels(window);
+        window->width = width;
+        window->height = height;
+        wlr_scene_rect_set_size(window->background, width, height);
+    }
+    if (moved) {
+        window->x = x;
+        window->y = y;
+        wlr_scene_node_set_position(&window->view.tree->node, x, y);
+    }
+    if (mask & CWStackMode) {
+        struct wlr_scene_node *node = &window->view.tree->node;
+        if (mode == Above && sibling)
+            wlr_scene_node_place_above(node, &sibling->view.tree->node);
+        else if (mode == Above)
+            wlr_scene_node_raise_to_top(node);
+        else if (sibling)
+            wlr_scene_node_place_below(node, &sibling->view.tree->node);
+        else
+            wlr_scene_node_lower_to_bottom(node);
+    }
+    if (resized || moved || mask & CWStackMode)
+        structure_event(window, ConfigureNotify);
+    if (resized && window->mapped)
+        expose_window(window);
 }
 
 static void create_gc(struct x11_client *client, size_t size)
@@ -740,20 +991,33 @@ static void atom_name(struct x11_client *client, uint32_t id)
     client->output_size += padded(length);
 }
 
-static void property_notify(struct x11_window *window, uint32_t atom, uint8_t state)
+static void send_property_event(struct x11_client *client, uint32_t id,
+                                uint32_t atom, uint8_t state)
 {
-    if (!window || !(window->events & PropertyChangeMask))
-        return;
-    struct x11_client *owner = window->owner;
-    uint8_t *out = queue_event(owner, PropertyNotify);
+    uint8_t *out = queue_event(client, PropertyNotify);
     if (!out)
         return;
     struct timespec now = {0};
     clock_gettime(CLOCK_MONOTONIC, &now);
-    put32(owner, out + 4, window->id);
-    put32(owner, out + 8, atom);
-    put32(owner, out + 12, (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+    put32(client, out + 4, id);
+    put32(client, out + 8, atom);
+    put32(client, out + 12, (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
     out[16] = state;
+}
+
+static void property_notify(struct x12_x11 *server, struct x11_window *window,
+                            uint32_t atom, uint8_t state)
+{
+    if (window) {
+        if (window->events & PropertyChangeMask)
+            send_property_event(window->owner, window->id, atom, state);
+        return;
+    }
+    struct x11_client *client;
+    wl_list_for_each(client, &server->clients, link) {
+        if (client->root_events & PropertyChangeMask)
+            send_property_event(client, X11_ROOT, atom, state);
+    }
 }
 
 static void property_request(struct x11_client *client, uint8_t opcode, size_t size)
@@ -788,7 +1052,7 @@ static void property_request(struct x11_client *client, uint8_t opcode, size_t s
         struct x11_property *property = x11_property_find(properties, atom);
         if (property) {
             x11_property_remove(property);
-            property_notify(window, atom, PropertyDelete);
+            property_notify(client->server, window, atom, PropertyDelete);
         }
         return;
     }
@@ -819,7 +1083,7 @@ static void property_request(struct x11_client *client, uint8_t opcode, size_t s
         if (error != Success)
             request_error(client, opcode, error, 0);
         else
-            property_notify(window, atom, PropertyNewValue);
+            property_notify(client->server, window, atom, PropertyNewValue);
         return;
     }
 
@@ -855,7 +1119,7 @@ static void property_request(struct x11_client *client, uint8_t opcode, size_t s
     client->output_size += padded(length);
     if (in[1] && matches && !remaining) {
         x11_property_remove(property);
-        property_notify(window, atom, PropertyDelete);
+        property_notify(client->server, window, atom, PropertyDelete);
     }
 }
 
@@ -917,6 +1181,18 @@ static void request(struct x11_client *client, size_t size)
     case X_CreateWindow:
         if (size >= 32) {
             create_window(client, size);
+            return;
+        }
+        break;
+    case X_ChangeWindowAttributes:
+        if (size >= 12) {
+            change_window_attributes(client, size);
+            return;
+        }
+        break;
+    case X_ConfigureWindow:
+        if (size >= 12) {
+            configure_window(client, size);
             return;
         }
         break;
@@ -1003,6 +1279,9 @@ static void request(struct x11_client *client, size_t size)
                     put32(client, out + 32, window->events);
                     if (window->owner == client)
                         put32(client, out + 36, window->events);
+                } else {
+                    put32(client, out + 32, root_event_mask(client->server));
+                    put32(client, out + 36, client->root_events);
                 }
             } else if (opcode == X_GetGeometry) {
                 put32(client, out + 8, X11_ROOT);
