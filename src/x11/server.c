@@ -95,7 +95,7 @@ struct x11_window {
     uint16_t width, height;
     uint16_t border_width;
     uint8_t bit_gravity;
-    bool mapped, override_redirect;
+    bool mapped, override_redirect, input_only;
 };
 
 struct x11_pixmap {
@@ -143,7 +143,7 @@ struct x11_client {
     struct x11_cursor_resource cursors[X11_MAX_CURSORS];
     size_t input_size, output_size, output_sent;
     uint8_t input[X11_MAX_REQUEST];
-    uint8_t output[4096];
+    uint8_t output[32 + 4 * X11_WIDTH * X11_HEIGHT];
 };
 
 static uint16_t get16(const struct x11_client *client, const uint8_t *p)
@@ -953,7 +953,8 @@ static void change_window_attributes(struct x11_client *client, size_t size)
             float color[4];
             pixel_color(background, color);
             window->background_pixel = background;
-            wlr_scene_rect_set_color(window->background, color);
+            if (window->background)
+                wlr_scene_rect_set_color(window->background, color);
         }
     }
 }
@@ -982,7 +983,10 @@ static void create_window(struct x11_client *client, size_t size)
         request_error(client, X_CreateWindow, BadValue, 0);
         return;
     }
-    if ((in[1] && in[1] != 24) || (class && class != InputOutput) ||
+    bool input_only = class == InputOnly;
+    if ((input_only && (in[1] || get16(client, in + 20))) ||
+        (!input_only && in[1] && in[1] != 24) ||
+        (class && class != InputOutput && !input_only) ||
         (visual && visual != X11_VISUAL) ||
         (mask & ~supported)) {
         if (client->server->debug)
@@ -1068,8 +1072,9 @@ static void create_window(struct x11_client *client, size_t size)
         wlr_scene_node_set_position(&window->border->node, -border_width, -border_width);
     }
     pixel_color(background, color);
-    window->background = wlr_scene_rect_create(window->view.tree, width, height, color);
-    if (!window->background) {
+    if (!input_only)
+        window->background = wlr_scene_rect_create(window->view.tree, width, height, color);
+    if (!input_only && !window->background) {
         wlr_scene_node_destroy(&window->view.tree->node);
         free(window);
         request_error(client, X_CreateWindow, BadAlloc, 0);
@@ -1090,7 +1095,8 @@ static void create_window(struct x11_client *client, size_t size)
     window->override_redirect = override;
     window->bit_gravity = bit_gravity;
     window->border_width = border_width;
-    window->view.focusable = !override;
+    window->input_only = input_only;
+    window->view.focusable = !override && !input_only;
     window->view.cursor_name = cursor_name;
     window->view.activate = window_activate;
     window->view.input = window_input;
@@ -1232,7 +1238,8 @@ static void configure_window(struct x11_client *client, size_t size)
         clear_window_pixels(window);
         window->width = width;
         window->height = height;
-        wlr_scene_rect_set_size(window->background, width, height);
+        if (window->background)
+            wlr_scene_rect_set_size(window->background, width, height);
         if (window->border)
             wlr_scene_rect_set_size(window->border, width + 2 * border, height + 2 * border);
     }
@@ -1651,7 +1658,7 @@ struct x11_raster_target {
 static struct x11_raster_target raster_target(struct x12_x11 *server, uint32_t id)
 {
     struct x11_window *window = find_window(server, id);
-    if (window)
+    if (window && !window->input_only)
         return (struct x11_raster_target){.window = window, .width = window->width,
             .height = window->height, .depth = 24};
     struct x11_pixmap *pixmap = find_pixmap(server, id);
@@ -1681,6 +1688,53 @@ static void target_finish(struct x11_client *client, uint8_t opcode,
         wlr_buffer_drop(&pixels->buffer);
         request_error(client, opcode, BadAlloc, 0);
     }
+}
+
+static void get_image(struct x11_client *client)
+{
+    const uint8_t *in = client->input;
+    uint32_t id = get32(client, in + 4);
+    struct x11_raster_target target = raster_target(client->server, id);
+    bool root = id == X11_ROOT;
+    if (root)
+        target = (struct x11_raster_target){.width = X11_WIDTH, .height = X11_HEIGHT, .depth = 24};
+    int x = (int16_t)get16(client, in + 8), y = (int16_t)get16(client, in + 10);
+    unsigned width = get16(client, in + 12), height = get16(client, in + 14);
+    if (!target.depth) {
+        request_error(client, X_GetImage, BadDrawable, id);
+        return;
+    }
+    if (in[1] != ZPixmap || target.depth != 24 || x < 0 || y < 0 ||
+        !width || !height || x + width > target.width || y + height > target.height ||
+        (target.window && !window_viewable(target.window))) {
+        request_error(client, X_GetImage, BadMatch, id);
+        return;
+    }
+    size_t count = (size_t)width * height;
+    if (count > (sizeof(client->output) - 32) / 4) {
+        request_error(client, X_GetImage, BadAlloc, 0);
+        return;
+    }
+    uint32_t plane_mask = get32(client, in + 16) & 0xffffffu;
+    const uint32_t *pixels = root ? NULL : target_data(target);
+    uint32_t background = target.window ? target.window->background_pixel : 0;
+    uint8_t *out = packet(client, 1);
+    out[1] = target.depth;
+    put32(client, out + 4, count);
+    if (root || target.window)
+        put32(client, out + 8, X11_VISUAL);
+    uint8_t *pixel = out + 32;
+    for (unsigned row = 0; row < height; ++row) {
+        for (unsigned col = 0; col < width; ++col, pixel += 4) {
+            uint32_t value = (pixels ? pixels[(size_t)(y + row) * target.width + x + col] :
+                                       background) & plane_mask;
+            pixel[0] = value;
+            pixel[1] = value >> 8;
+            pixel[2] = value >> 16;
+            pixel[3] = 0;
+        }
+    }
+    client->output_size += count * 4;
 }
 
 static void copy_area(struct x11_client *client, uint8_t opcode)
@@ -3024,6 +3078,12 @@ static void request(struct x11_client *client, size_t size)
             return;
         }
         break;
+    case X_GetImage:
+        if (size == 20) {
+            get_image(client);
+            return;
+        }
+        break;
     case X_PutImage:
         if (size >= 24) {
             put_image(client, size);
@@ -3166,8 +3226,8 @@ static void request(struct x11_client *client, size_t size)
                 client->output_size = 44;
                 memset(out + 32, 0, 12);
                 put32(client, out + 4, 3);
-                put32(client, out + 8, X11_VISUAL);
-                put16(client, out + 12, InputOutput);
+                put32(client, out + 8, window && window->input_only ? 0 : X11_VISUAL);
+                put16(client, out + 12, window && window->input_only ? InputOnly : InputOutput);
                 out[14] = window ? window->bit_gravity : ForgetGravity;
                 put32(client, out + 16, UINT32_MAX);
                 out[25] = 1;
@@ -3184,7 +3244,7 @@ static void request(struct x11_client *client, size_t size)
                 }
             } else if (opcode == X_GetGeometry) {
                 put32(client, out + 8, X11_ROOT);
-                out[1] = pixmap ? pixmap->depth : 24;
+                out[1] = pixmap ? pixmap->depth : window && window->input_only ? 0 : 24;
                 if (window) {
                     put16(client, out + 12, (uint16_t)window->x);
                     put16(client, out + 14, (uint16_t)window->y);
