@@ -4,12 +4,13 @@ X12 is an experimental display server. It composites native Wayland and X11
 windows in one scene and routes basic pointer and keyboard input to the
 focused window.
 
-![Wayland toplevel and popup alongside a native X11 window](docs/x12-mixed-screenshot.png)
+![Nested Sway with a Wayland app beside a native X11 window](docs/x12-nested-sway.png)
 
-The Wayland toplevel and its popup are on the left. The X11 client on the right
-draws a border with `PolyFillRectangle` and uploads its image with `PutImage`.
-[Earlier protocol demo](docs/x12-native-screenshot.png) shows `xdpyinfo` querying
-the native X11 socket.
+On the left, Sway runs as a Wayland client of X12 and displays
+`weston-simple-shm`. On the right, a minimal XCB window manager positions a
+native X11 client on the same X12 output.
+[Mixed window and popup demo](docs/x12-mixed-screenshot.png) ·
+[X11 protocol query demo](docs/x12-native-screenshot.png)
 
 ## Build and run
 
@@ -37,7 +38,7 @@ WAYLAND_DISPLAY=wayland-1 weston-simple-shm
 
 New toplevels are placed with an offset and stacked above earlier windows.
 Click an exposed part of a window to raise it and give it keyboard focus.
-The prototype supports software compositing, basic toplevels and XDG popups.
+The prototype supports software compositing, XDG popups, maximization and fullscreen.
 Interactive move and resize and direct DRM output are pending.
 
 ## Native X11
@@ -62,6 +63,9 @@ mapping and destruction, geometry and tree queries, plus `Expose`.
 Clients can fill rectangles or upload 24-bit ZPixmap images through a basic
 graphics context. Windows share the Wayland scene and support click-to-focus,
 pointer motion, buttons and key events when the client selects those events.
+X11 clients can intern atoms and share window properties. A manager can select
+substructure redirection on the root and approve or replace map and configure
+requests. The compositor also sends basic structure and property notifications.
 
 The endpoint accepts Unix socket connections from the server's own user,
 using peer credentials. It opens no TCP socket. The virtual X screen is
@@ -71,17 +75,32 @@ The X11 protocol handlers are part of X12. X.Org and XLibre serve as
 references for request behavior and window lifecycle. The build uses standard
 X11 protocol headers for constants.
 
+## Run Sway inside X12
+
+Start X12 with a visible parent display, then launch Sway 1.10 with the
+Wayland socket name printed by X12 and a minimal config:
+
+```sh
+printf '%s\n' 'xwayland disable' 'output WL-1 mode --custom 500x400' > x12-sway.conf
+WAYLAND_DISPLAY=wayland-0 WLR_BACKENDS=wayland WLR_RENDERER=pixman \
+  sway -c "$PWD/x12-sway.conf"
+```
+
+Use Sway's own Wayland socket for applications inside the nested session.
+This configuration was verified with `weston-simple-shm` while a native X11
+window was mapped on the same X12 output.
+
 ## Desktop session milestones
 
-1. **X11 window management.** Add child windows, atoms, properties, geometry
-   changes and root substructure redirection. Verify an X11 window manager can
-   manage an application through the X12 display.
+1. **X11 window management.** The root event flow works with a minimal manager.
+   Add child windows, reparenting, selections and per-client event masks on
+   ordinary windows for existing window managers.
 2. **X11 application support.** Extend drawable and graphics context handling
-   for pixmaps, drawing, keyboard mapping and grabs. Verify a terminal can
-   draw and receive input under that window manager.
-3. **Nested Wayland session.** Add the output, buffer and input capabilities
-   needed by a nested Wayland compositor. Verify that Sway can start with X12
-   as its parent display and host a Wayland application.
+   for pixmaps, fonts, colors, keyboard mapping and grabs. Verify a terminal can
+   draw and receive input under an existing X11 window manager.
+3. **Nested Wayland session.** The software-rendered Sway session starts and
+   displays an application. Expand input and buffer compatibility for broader
+   desktop workloads.
 
 The Wayland compositor uses libwayland and wlroots. The wlroots TinyWL example
 was used as a reference for XDG configuration, scene composition and input
