@@ -4,7 +4,7 @@ X12 is an experimental display server. It composites native Wayland and X11
 windows in one scene and routes basic pointer and keyboard input to the
 focused window.
 
-![Xeyes, Foot and xterm sharing an X12 display](docs/x12-terminals.png)
+![i3 on X12 with xterm, Xeyes, and Wayland Foot](docs/x12-terminals.png)
 
 Foot uses Wayland. Xeyes and xterm use native X11 on the same X12 output.
 [Earlier Sway demo](docs/x12-nested-sway.png) ·
