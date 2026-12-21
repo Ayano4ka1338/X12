@@ -1,0 +1,105 @@
+#define _POSIX_C_SOURCE 200809L
+#include "../server/server.h"
+#include <stdlib.h>
+#include <time.h>
+#include <wlr/types/wlr_output.h>
+#include <wlr/types/wlr_output_layout.h>
+#include <wlr/util/log.h>
+
+struct x12_output {
+    struct x12_server *server;
+    struct wlr_scene_output *scene;
+    struct wl_listener frame, request_state, destroy;
+};
+
+static void frame(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    struct x12_output *output = wl_container_of(listener, output, frame);
+    if (wlr_scene_output_commit(output->scene, NULL)) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        wlr_scene_output_send_frame_done(output->scene, &now);
+    }
+}
+
+static void request_state(struct wl_listener *listener, void *data)
+{
+    (void)listener;
+    struct wlr_output_event_request_state *event = data;
+    wlr_output_commit_state(event->output, event->state);
+}
+
+static void destroy(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    struct x12_output *output = wl_container_of(listener, output, destroy);
+    wl_list_remove(&output->frame.link);
+    wl_list_remove(&output->request_state.link);
+    wl_list_remove(&output->destroy.link);
+    if (--output->server->output_count == 0)
+        wl_display_terminate(output->server->display);
+    free(output);
+}
+
+static void new_output(struct wl_listener *listener, void *data)
+{
+    struct x12_server *server = wl_container_of(listener, server, new_output);
+    struct wlr_output *output = data;
+    if (!wlr_output_init_render(output, server->allocator, server->renderer))
+        goto fail;
+
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_enabled(&state, true);
+    struct wlr_output_mode *mode = wlr_output_preferred_mode(output);
+    if (mode)
+        wlr_output_state_set_mode(&state, mode);
+    bool enabled = wlr_output_commit_state(output, &state);
+    wlr_output_state_finish(&state);
+    if (!enabled)
+        goto fail;
+
+    struct x12_output *view = calloc(1, sizeof(*view));
+    if (!view)
+        goto fail;
+    view->server = server;
+    view->scene = wlr_scene_output_create(server->scene, output);
+    struct wlr_output_layout_output *layout =
+        wlr_output_layout_add_auto(server->layout, output);
+    if (!view->scene || !layout) {
+        if (view->scene)
+            wlr_scene_output_destroy(view->scene);
+        if (layout)
+            wlr_output_layout_remove(server->layout, output);
+        free(view);
+        goto fail;
+    }
+    wlr_scene_output_layout_add_output(server->scene_layout, layout, view->scene);
+    view->frame.notify = frame;
+    view->request_state.notify = request_state;
+    view->destroy.notify = destroy;
+    wl_signal_add(&output->events.frame, &view->frame);
+    wl_signal_add(&output->events.request_state, &view->request_state);
+    wl_signal_add(&output->events.destroy, &view->destroy);
+    server->output_count++;
+    return;
+
+fail:
+    wlr_log(WLR_ERROR, "Could not initialize output %s", output->name);
+}
+
+bool x12_output_init(struct x12_server *server)
+{
+    server->layout = wlr_output_layout_create(server->display);
+    server->scene = wlr_scene_create();
+    if (!server->layout || !server->scene)
+        return false;
+    server->scene_layout =
+        wlr_scene_attach_output_layout(server->scene, server->layout);
+    if (!server->scene_layout)
+        return false;
+    server->new_output.notify = new_output;
+    wl_signal_add(&server->backend->events.new_output, &server->new_output);
+    return true;
+}

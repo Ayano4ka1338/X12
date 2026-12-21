@@ -1,0 +1,31 @@
+#ifndef X12_SERVER_H
+#define X12_SERVER_H
+
+#include <wayland-server-core.h>
+#include <wlr/backend.h>
+#include <wlr/types/wlr_scene.h>
+
+struct x12_server {
+    struct wl_display *display;
+    struct wlr_backend *backend;
+    struct wlr_renderer *renderer;
+    struct wlr_allocator *allocator;
+    struct wlr_scene *scene;
+    struct wlr_output_layout *layout;
+    struct wlr_scene_output_layout *scene_layout;
+    struct wlr_seat *seat;
+    struct wlr_cursor *cursor;
+    struct wlr_xcursor_manager *cursor_manager;
+    struct x12_window *focused;
+    unsigned next_window;
+    unsigned output_count;
+    struct wl_list keyboards;
+    struct wl_listener backend_destroy, new_output, new_toplevel, new_input;
+    struct wl_listener motion, absolute, button, axis, frame, request_cursor;
+};
+
+bool x12_output_init(struct x12_server *server);
+bool x12_input_init(struct x12_server *server);
+bool x12_wayland_init(struct x12_server *server);
+
+#endif
