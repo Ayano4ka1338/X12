@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Run i3 and xterm on the native X11 display of a local X12 build."""
+import argparse
+import os
+from pathlib import Path
+import runpy
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+helpers = runpy.run_path(str(Path(__file__).with_name("run-sway")))
+XTERM_COMMAND = [
+    "xterm", "-fn", "fixed",
+    "-xrm", "XTerm*renderFont:false",
+    "-xrm", "XTerm*useClipping:false",
+]
+
+
+def run(args, temporary, processes):
+    environment = helpers["stage_environment"]()
+    for program in ("i3", "xterm"):
+        helpers["require_program"](program)
+
+    def start(command, env, **kwargs):
+        process = subprocess.Popen(command, env=env, start_new_session=True, **kwargs)
+        processes.append(process)
+        return process
+
+    if not environment.get("WAYLAND_DISPLAY"):
+        environment.pop("WAYLAND_DISPLAY", None)
+        helpers["require_program"]("Xephyr")
+        environment = helpers["start_xephyr"](start, environment, temporary, "X12 — i3")
+
+    x12 = start([str(args.x12.resolve()), "--x11"], environment,
+                stdout=subprocess.PIPE, bufsize=0)
+    with x12.stdout as output:
+        helpers["wait_readable"](output, "the X12 Wayland socket")
+        wayland = output.readline().decode().strip()
+        helpers["wait_readable"](output, "the X12 X11 display")
+        display = output.readline().decode().strip()
+    if not wayland.startswith("WAYLAND_DISPLAY=") or not display.startswith("DISPLAY=:"):
+        raise RuntimeError("X12 did not publish both display sockets")
+
+    client_env = dict(environment)
+    for name in ("XAUTHORITY", "I3SOCK", "SESSION_MANAGER"):
+        client_env.pop(name, None)
+    client_env.update(DISPLAY=display.split("=", 1)[1],
+                      WAYLAND_DISPLAY=wayland.split("=", 1)[1],
+                      XDG_SESSION_TYPE="x11")
+
+    terminal_command = XTERM_COMMAND.copy()
+    fastfetch = shutil.which("fastfetch")
+    if fastfetch is not None:
+        # Fastfetch can discover a Wayland socket in the runtime directory
+        # even without WAYLAND_DISPLAY. Isolate discovery for this command.
+        bin_dir = temporary / "bin"
+        bin_dir.mkdir()
+        runtime = temporary / "fastfetch-runtime"
+        runtime.mkdir(mode=0o700)
+        wrapper = bin_dir / "fastfetch"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "unset WAYLAND_DISPLAY WAYLAND_SOCKET\n"
+            f"export XDG_RUNTIME_DIR={shlex.quote(str(runtime))}\n"
+            'export XDG_SESSION_TYPE=x11\n'
+            f'exec {shlex.quote(str(Path(fastfetch).resolve()))} "$@"\n'
+        )
+        wrapper.chmod(0o700)
+        client_env["PATH"] = str(bin_dir) + os.pathsep + client_env.get("PATH", os.defpath)
+        shell = client_env.get("SHELL", "/bin/bash")
+        if Path(shell).name == "bash":
+            bashrc = temporary / "bashrc"
+            bashrc.write_text(
+                '[[ ! -r ~/.bashrc ]] || source ~/.bashrc\n'
+                'unalias fastfetch 2>/dev/null || true\n'
+                f'fastfetch() {{ {shlex.quote(str(wrapper))} "$@"; }}\n'
+            )
+            terminal_command.extend(["-e", shell, "--rcfile", str(bashrc), "-i"])
+
+    config = args.config
+    if config is None:
+        config = temporary / "i3.conf"
+        bindings = [
+            "font pango:monospace 9\n"
+            "set $mod Mod4\n"
+            "floating_modifier $mod\n"
+            "tiling_drag modifier titlebar\n"
+            f"bindsym $mod+Return exec {shlex.join(terminal_command)}\n"
+            "bindsym $mod+Shift+q kill\n"
+            "bindsym $mod+Shift+e exit\n"
+            "bindsym $mod+h split h\n"
+            "bindsym $mod+v split v\n"
+            "bindsym $mod+f fullscreen toggle\n"
+            "bindsym $mod+Shift+space floating toggle\n"
+            "bar {\n    position top\n}\n",
+        ]
+        for key, direction in (("Left", "left"), ("Down", "down"),
+                               ("Up", "up"), ("Right", "right")):
+            bindings.append(f"bindsym $mod+{key} focus {direction}\n")
+            bindings.append(f"bindsym $mod+Shift+{key} move {direction}\n")
+        for workspace in range(1, 10):
+            bindings.append(f"bindsym $mod+{workspace} workspace number {workspace}\n")
+            bindings.append(
+                f"bindsym $mod+Shift+{workspace} move container to workspace number {workspace}\n"
+            )
+        config.write_text("".join(bindings))
+    manager = start(["i3", "-c", str(config.resolve())], client_env)
+    ipc = Path(client_env["XDG_RUNTIME_DIR"]) / "i3" / f"ipc-socket.{manager.pid}"
+    deadline = time.monotonic() + 10
+    while not ipc.is_socket():
+        if manager.poll() is not None or x12.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError("i3 did not start inside X12")
+        time.sleep(0.1)
+
+    print(f"X12 {wayland} {display}\ni3 IPC socket: {ipc}", flush=True)
+    start(terminal_command, client_env)
+    return helpers["monitor"](manager, x12)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--x12", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "build" / "x12")
+    parser.add_argument("--config", type=Path, help="i3 configuration file")
+    args = parser.parse_args()
+    processes = []
+
+    def interrupted(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupted)
+    with tempfile.TemporaryDirectory(prefix="x12-i3-") as directory:
+        try:
+            return run(args, Path(directory), processes)
+        except KeyboardInterrupt:
+            return 0
+        except (OSError, RuntimeError) as error:
+            print(f"run-i3: {error}", file=sys.stderr)
+            return 1
+        finally:
+            helpers["stop_processes"](processes)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

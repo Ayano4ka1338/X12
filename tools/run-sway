@@ -29,7 +29,7 @@ def write_authority(path, number, cookie):
             file.write(field)
 
 
-def start_xephyr(start, environment, temporary):
+def start_xephyr(start, environment, temporary, title="X12 — Sway"):
     authority = temporary / "Xauthority"
     cookie = secrets.token_bytes(16)
     write_authority(authority, "", cookie)
@@ -38,7 +38,7 @@ def start_xephyr(start, environment, temporary):
     try:
         try:
             start(["Xephyr", "-displayfd", str(write_fd), "-screen", "1024x768",
-                   "-title", "X12 — Sway", "-nolisten", "tcp", "-auth", str(authority)],
+                   "-title", title, "-nolisten", "tcp", "-auth", str(authority)],
                   environment, pass_fds=(write_fd,))
         finally:
             os.close(write_fd)
