@@ -1,8 +1,8 @@
 # X12
 
-X12 is an experimental display server with a shared stacking model for native
-Wayland and planned native X11 windows. The current version displays Wayland
-toplevels and routes pointer and keyboard input to them.
+X12 is an experimental display server. It composites Wayland windows and routes
+pointer and keyboard input to them. Its experimental native X11 endpoint serves
+connection setup and basic queries, preparing for X11 windows in the same scene.
 
 ## Build and run
 
@@ -10,7 +10,7 @@ On Debian 13, install a C17 compiler and the build dependencies:
 
 ```sh
 sudo apt install build-essential meson ninja-build pkg-config libwayland-dev \
-  wayland-protocols libwlroots-0.18-dev libxkbcommon-dev libpixman-1-dev
+  wayland-protocols libwlroots-0.18-dev libxkbcommon-dev libpixman-1-dev x11proto-dev
 meson setup build
 meson compile -C build
 ./build/x12
@@ -35,25 +35,43 @@ management, interactive move and resize, and direct DRM output are pending.
 
 ## Native X11
 
-The native X11 frontend will build a dedicated DDX against an X.Org or XLibre
-server tree. X.Org 21.1 on Debian is the initial build reference. Compare the
-chosen server releases before carrying patches between them, since internal
-interfaces differ. For example, XLibre's Xvfb passes the screen configuration
-through an `AddScreen` closure and labels wheel buttons on its virtual pointer.
+Start both protocols in the same process with:
 
-Xvfb shows how to initialize a software screen with `fbScreenInit`. Xephyr
-shows how to track updates with Damage. In a mixed session, use redirected
-window pixmaps and report updates for each window so that X11 and Wayland
-windows can interleave in the same stack. In an X11 session, a regular X11 window
-manager must be able to own the root window and control placement. The
-compositor needs distinct policy modes for those two cases.
+```sh
+./build/x12 --headless --x11
+```
 
-The first X11 milestone is an X.Org framebuffer screen with its own local
-`DISPLAY`, socket authorization, and software rendering. A regular X client
-must connect, draw and receive input. The mixed-session milestone adds
-individual redirected X11 windows to the shared stack and verifies focus
-transitions between X11 and Wayland. X12 currently accepts Wayland clients.
+The server prints its Wayland socket name and the allocated X11 display number.
+Use the reported display number in another terminal, for example:
 
-The compositor uses libwayland and wlroots directly. The wlroots TinyWL example
+```sh
+xdpyinfo -display :90
+```
+
+The X11 endpoint implements the X11.0 handshake, both wire byte orders, a
+virtual root and TrueColor visual, basic screen and resource queries, and
+creation and release of simple graphics contexts. It accepts Unix socket
+connections from the server's own user, using peer credentials. It opens no
+TCP socket. The virtual X screen is currently independent of output geometry.
+
+The X11 protocol handlers are part of X12. X.Org and XLibre serve as
+references for request behavior and window lifecycle. The build uses standard
+X11 protocol headers for constants.
+
+## Desktop session milestones
+
+1. **X11 window lifecycle.** Implement resource IDs for windows and pixmaps,
+   root and child geometry, mapping, stacking, properties and event masks.
+   Verify that an X11 client can create an independently stacked window.
+2. **X11 desktop session.** Add software drawing, input delivery, focus, grabs
+   and root substructure redirection. Verify a small X11 window manager can
+   manage an application through the X12 display.
+3. **Nested Wayland session.** Add popup management and the output, buffer and
+   input capabilities needed by a nested Wayland compositor. Verify that Sway
+   can start with X12 as its parent display and host a Wayland application.
+4. **Mixed desktop.** Verify that an X11 window and a Wayland toplevel
+   independently participate in the same stack and receive focus and input.
+
+The Wayland compositor uses libwayland and wlroots. The wlroots TinyWL example
 was used as a reference for XDG configuration, scene composition and input
 routing.

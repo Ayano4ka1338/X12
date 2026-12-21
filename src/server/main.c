@@ -1,4 +1,5 @@
 #include "server.h"
+#include "../x11/server.h"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,10 +46,17 @@ static struct wlr_backend *create_backend(struct wl_event_loop *loop, bool headl
 
 int main(int argc, char **argv)
 {
-    bool headless = argc == 2 && strcmp(argv[1], "--headless") == 0;
-    if (argc != 1 && !headless) {
-        fputs("Usage: x12 [--headless]\n", stderr);
-        return EXIT_FAILURE;
+    bool headless = false;
+    bool enable_x11 = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--headless") == 0) {
+            headless = true;
+        } else if (strcmp(argv[i], "--x11") == 0) {
+            enable_x11 = true;
+        } else {
+            fputs("Usage: x12 [--headless] [--x11]\n", stderr);
+            return EXIT_FAILURE;
+        }
     }
     wlr_log_init(WLR_INFO, NULL);
     struct x12_server server = {0};
@@ -57,6 +65,7 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
 
     int status = EXIT_FAILURE;
+    struct x12_x11 *x11 = NULL;
     struct wl_event_loop *loop = wl_display_get_event_loop(server.display);
     struct wl_event_source *interrupt =
         wl_event_loop_add_signal(loop, SIGINT, stop_server, server.display);
@@ -105,12 +114,23 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
+    if (enable_x11) {
+        x11 = x12_x11_create(loop);
+        if (!x11) {
+            fputs("x12: could not create X11 sockets in /tmp/.X11-unix\n", stderr);
+            goto cleanup;
+        }
+    }
+
     printf("WAYLAND_DISPLAY=%s\n", socket);
+    if (x11)
+        printf("DISPLAY=:%d\n", x12_x11_display_number(x11));
     fflush(stdout);
     wl_display_run(server.display);
     status = EXIT_SUCCESS;
 
 cleanup:
+    x12_x11_destroy(x11);
     wl_display_destroy_clients(server.display);
     if (server.backend)
         wlr_backend_destroy(server.backend);

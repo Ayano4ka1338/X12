@@ -1,4 +1,4 @@
-project('x12', 'c', version: '0.2.0',
+project('x12', 'c', version: '0.3.0',
   default_options: ['c_std=c17', 'warning_level=3'])
 
 wayland_server = dependency('wayland-server', version: '>=1.23')
@@ -6,6 +6,7 @@ wayland_protocols = dependency('wayland-protocols')
 wlroots = dependency('wlroots-0.18', version: '>=0.18.2')
 xkbcommon = dependency('xkbcommon')
 pixman = dependency('pixman-1')
+xproto = dependency('xproto')
 scanner = find_program('wayland-scanner', native: true)
 
 xdg_shell = custom_target('xdg-shell-header',
@@ -19,7 +20,8 @@ executable('x12',
   'src/input/input.c',
   'src/output/output.c',
   'src/wayland/xdg.c',
+  'src/x11/server.c',
   xdg_shell,
   c_args: ['-DWLR_USE_UNSTABLE'],
-  dependencies: [wayland_server, wlroots, xkbcommon, pixman],
+  dependencies: [wayland_server, wlroots, xkbcommon, pixman, xproto],
   install: true)
