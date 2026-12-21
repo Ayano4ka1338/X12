@@ -71,7 +71,8 @@ static void pointer_motion(struct x12_server *server, uint32_t time)
         window = server->pointer_grab;
     if (window && window->input && !wlr_seat_pointer_has_grab(server->seat)) {
         wlr_seat_pointer_notify_clear_focus(server->seat);
-        wlr_cursor_set_xcursor(server->cursor, server->cursor_manager, "default");
+        wlr_cursor_set_xcursor(server->cursor, server->cursor_manager,
+                               window->cursor_name ? window->cursor_name : "default");
         deliver_input(window, X12_POINTER_MOTION, time, 0, false);
     } else if (surface) {
         wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);

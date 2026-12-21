@@ -18,7 +18,7 @@ On Debian 13, install a C17 compiler and the build dependencies:
 
 ```sh
 sudo apt install build-essential meson ninja-build pkg-config libwayland-dev \
-  wayland-protocols libwlroots-0.18-dev libxkbcommon-dev libpixman-1-dev libdrm-dev x11proto-dev
+  wayland-protocols libwlroots-0.18-dev libxkbcommon-dev libpixman-1-dev libdrm-dev libfreetype-dev x11proto-dev
 meson setup build
 meson compile -C build
 ./build/x12
@@ -124,6 +124,17 @@ i3 4.24 tiled two native X11 demo clients in one workspace and changed their
 focus through the X11 API. This config avoids core fonts and titlebar rendering.
 Standard i3 decoration drawing and shortcut grabs need additional X11 support.
 Set `X12_X11_DEBUG=1` when starting X12 to log X11 protocol errors.
+
+With i3 running, open Xeyes on the native X11 display and Foot on the
+Wayland socket reported by the same X12 process:
+
+```sh
+DISPLAY=:90 xeyes +render +shape -bw 0
+WAYLAND_DISPLAY=wayland-1 foot
+```
+
+Xeyes uses core X11 ellipse drawing in this mode. X12 reads its optional
+`fixed` bitmap font from Debian's `xfonts-base` package at runtime.
 
 ## Desktop session milestones
 

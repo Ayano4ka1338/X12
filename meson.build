@@ -8,6 +8,7 @@ xkbcommon = dependency('xkbcommon')
 pixman = dependency('pixman-1')
 xproto = dependency('xproto')
 drm = dependency('libdrm')
+freetype = dependency('freetype2')
 scanner = find_program('wayland-scanner', native: true)
 
 xdg_shell = custom_target('xdg-shell-header',
@@ -26,8 +27,9 @@ executable('x12',
   'src/x11/atoms.c',
   'src/x11/colors.c',
   'src/x11/keyboard.c',
+  'src/x11/font.c',
   'src/x11/properties.c',
   xdg_shell,
   c_args: ['-DWLR_USE_UNSTABLE'],
-  dependencies: [wayland_server, wlroots, xkbcommon, pixman, xproto, drm],
+  dependencies: [wayland_server, wlroots, xkbcommon, pixman, xproto, drm, freetype],
   install: true)
