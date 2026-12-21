@@ -23,7 +23,7 @@ struct x12_window {
     void (*activate)(struct x12_window *window, bool active);
     void (*input)(struct x12_window *window, const struct x12_input_event *event);
     const char *cursor_name;
-    bool focusable;
+    bool focusable, explicit_pointer_grab;
 };
 
 bool x12_window_init(struct x12_window *window, struct x12_server *server,

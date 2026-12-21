@@ -133,7 +133,7 @@ static void button(struct wl_listener *listener, void *data)
                 server->pointer_grab_buttons |= bit;
             else
                 server->pointer_grab_buttons &= ~bit;
-            server->pointer_grab = server->pointer_grab_buttons ? window : NULL;
+            server->pointer_grab = server->pointer_grab_buttons || window->explicit_pointer_grab ? window : NULL;
             deliver_input(window, X12_POINTER_BUTTON, event->time_msec, event->button, pressed);
             if (!server->pointer_grab)
                 pointer_motion(server, event->time_msec);

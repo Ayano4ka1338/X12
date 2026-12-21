@@ -174,6 +174,7 @@ static size_t padded(size_t size)
 }
 
 static void structure_event(struct x11_window *window, uint8_t type);
+static void release_pointer_grab(struct x11_window *window);
 
 static void clear_window_pixels(struct x11_window *window)
 {
@@ -231,6 +232,7 @@ static struct x11_window *first_child(struct x11_window *window)
 
 static void window_destroy(struct x11_window *window)
 {
+    release_pointer_grab(window);
     hide_window(window);
     for (size_t i = 0; i < 64; ++i) {
         struct x11_selection *selection = &window->owner->server->selections[i];
@@ -319,7 +321,7 @@ static void client_destroy(struct x11_client *client)
                 window->grabs[i].client = NULL;
         }
         if (window->active_grab.client == client)
-            window->active_grab.client = NULL;
+            release_pointer_grab(window);
     }
     restore_save_set(client);
     bool found;
@@ -573,6 +575,15 @@ static int16_t event_coordinate(double value)
     return (int16_t)value;
 }
 
+static void release_pointer_grab(struct x11_window *window)
+{
+    struct x12_server *server = window->view.server;
+    window->active_grab.client = NULL;
+    window->view.explicit_pointer_grab = false;
+    if (server->pointer_grab == &window->view && !server->pointer_grab_buttons)
+        server->pointer_grab = NULL;
+}
+
 static void window_input(struct x12_window *view, const struct x12_input_event *event)
 {
     struct x11_window *window = wl_container_of(view, window, view);
@@ -629,10 +640,28 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
         }
     }
     struct x11_button_grab grab = window->active_grab;
-    if (type == ButtonRelease && !buttons)
-        window->active_grab.client = NULL;
+    if (type == ButtonRelease && !buttons && !view->explicit_pointer_grab)
+        release_pointer_grab(window);
     if (event->kind == X12_KEYBOARD_KEY)
         grab.client = NULL;
+    if (grab.client && grab.owner_events) {
+        double x = view->server->cursor->x, y = view->server->cursor->y, sx, sy;
+        struct wlr_scene_node *node =
+            wlr_scene_node_at(&view->server->scene->tree.node, x, y, &sx, &sy);
+        for (struct wlr_scene_tree *tree = node ? node->parent : NULL;
+             tree; tree = tree->node.parent) {
+            struct x12_window *hit = tree->node.data;
+            if (hit && hit->input == window_input) {
+                struct x11_window *candidate = wl_container_of(hit, candidate, view);
+                if (candidate->events[grab.client->slot] & mask) {
+                    window = candidate;
+                    view = hit;
+                    grab.mask = 0;
+                    break;
+                }
+            }
+        }
+    }
     struct x11_client *client;
     wl_list_for_each(client, &window->owner->server->clients, link) {
         uint32_t selected = window->events[client->slot];
@@ -1069,6 +1098,7 @@ static void window_request(struct x11_client *client, uint8_t opcode, uint32_t i
     } else if (opcode == X_UnmapWindow) {
         if (window->mapped) {
             window->mapped = false;
+            release_pointer_grab(window);
             hide_window(window);
             structure_event(window, UnmapNotify);
         }
@@ -2628,6 +2658,59 @@ static void selection_request(struct x11_client *client, uint8_t opcode)
     *selection = (struct x11_selection){window, window ? client : NULL, atom, time};
 }
 
+static void pointer_grab_request(struct x11_client *client, uint8_t opcode)
+{
+    const uint8_t *in = client->input;
+    struct x12_server *server = client->server->compositor;
+    if (opcode == X_UngrabPointer) {
+        struct x11_window *window;
+        wl_list_for_each(window, &client->server->windows, link) {
+            if (window->active_grab.client == client)
+                release_pointer_grab(window);
+        }
+        return;
+    }
+    uint32_t id = get32(client, in + 4);
+    struct x11_window *window = find_window(client->server, id);
+    if (!window) {
+        request_error(client, opcode, BadWindow, id);
+        return;
+    }
+    if (in[1] > 1 || in[10] > GrabModeAsync || in[11] > GrabModeAsync) {
+        request_error(client, opcode, BadValue, 0);
+        return;
+    }
+    uint32_t confine = get32(client, in + 12), cursor = get32(client, in + 16);
+    if (cursor && !find_cursor(client->server, cursor)) {
+        request_error(client, opcode, BadCursor, cursor);
+        return;
+    }
+    struct wlr_seat *seat = server->seat;
+    if (in[10] != GrabModeAsync || in[11] != GrabModeAsync || confine ||
+        seat->pointer_state.button_count || wlr_seat_pointer_has_grab(seat)) {
+        packet(client, 1)[1] = GrabFrozen;
+        return;
+    }
+    if (!window_viewable(window)) {
+        packet(client, 1)[1] = GrabNotViewable;
+        return;
+    }
+    if (server->pointer_grab && server->pointer_grab != &window->view) {
+        struct x11_window *previous = wl_container_of(server->pointer_grab, previous, view);
+        if (previous->active_grab.client && previous->active_grab.client != client) {
+            packet(client, 1)[1] = AlreadyGrabbed;
+            return;
+        }
+        release_pointer_grab(previous);
+    }
+    window->active_grab = (struct x11_button_grab){
+        .client = client, .mask = get16(client, in + 8), .owner_events = in[1],
+    };
+    window->view.explicit_pointer_grab = true;
+    server->pointer_grab = &window->view;
+    packet(client, 1)[1] = GrabSuccess;
+}
+
 static void request(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
@@ -2674,6 +2757,32 @@ static void request(struct x11_client *client, size_t size)
                     break;
                 }
             }
+            return;
+        }
+        break;
+    case X_GrabKeyboard:
+        if (size == 16) {
+            uint32_t id = get32(client, in + 4);
+            struct x11_window *window = find_window(client->server, id);
+            if (in[1] > 1 || in[12] > GrabModeAsync || in[13] > GrabModeAsync)
+                request_error(client, opcode, BadValue, 0);
+            else if (!window && id != X11_ROOT)
+                request_error(client, opcode, BadWindow, id);
+            else
+                /* X12 cannot grant exclusive keyboard access across protocols. */
+                packet(client, 1)[1] = window && !window_viewable(window) ?
+                                      GrabNotViewable : GrabFrozen;
+            return;
+        }
+        break;
+    case X_UngrabKeyboard:
+        if (size == 8)
+            return;
+        break;
+    case X_GrabPointer:
+    case X_UngrabPointer:
+        if (size == (opcode == X_GrabPointer ? 24 : 8)) {
+            pointer_grab_request(client, opcode);
             return;
         }
         break;
