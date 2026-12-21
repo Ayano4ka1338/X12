@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "server.h"
+#include "../core/window.h"
 
 #include <X11/X.h>
 #include <X11/Xatom.h>
@@ -26,17 +27,31 @@ enum {
     X11_MAX_REQUEST = 65535 * 4,
     X11_MAX_CLIENTS = 16,
     X11_MAX_GCS = 32,
+    X11_MAX_WINDOWS = 64,
     X11_ID_MASK = 0x000fffff,
 };
 
 struct x12_x11 {
     struct wl_event_loop *loop;
     struct wl_event_source *listener, *abstract_listener;
-    struct wl_list clients;
+    struct wl_list clients, windows;
+    struct x12_server *compositor;
+    unsigned window_count;
     unsigned client_count;
     uint32_t slots;
     int fd, abstract_fd, display;
     struct sockaddr_un address;
+};
+
+struct x11_window {
+    struct x12_window view;
+    struct x11_client *owner;
+    struct wl_list link;
+    struct wlr_scene_rect *background;
+    uint32_t id, events;
+    int16_t x, y;
+    uint16_t width, height;
+    bool mapped, override_redirect;
 };
 
 struct x11_gc {
@@ -54,7 +69,7 @@ struct x11_client {
     struct x11_gc graphics_contexts[X11_MAX_GCS];
     size_t input_size, output_size, output_sent;
     uint8_t input[X11_MAX_REQUEST];
-    uint8_t output[128];
+    uint8_t output[32 + 4 * X11_MAX_WINDOWS];
 };
 
 static uint16_t get16(const struct x11_client *client, const uint8_t *p)
@@ -88,8 +103,22 @@ static size_t padded(size_t size)
     return (size + 3) & ~(size_t)3;
 }
 
+static void window_destroy(struct x11_window *window)
+{
+    x12_window_hide(&window->view);
+    wlr_scene_node_destroy(&window->view.tree->node);
+    wl_list_remove(&window->link);
+    window->owner->server->window_count--;
+    free(window);
+}
+
 static void client_destroy(struct x11_client *client)
 {
+    struct x11_window *window, *next;
+    wl_list_for_each_safe(window, next, &client->server->windows, link) {
+        if (window->owner == client)
+            window_destroy(window);
+    }
     client->server->slots &= ~(UINT32_C(1) << client->slot);
     client->server->client_count--;
     wl_list_remove(&client->link);
@@ -186,6 +215,161 @@ static void request_error(struct x11_client *client, uint8_t opcode,
     out[10] = opcode;
 }
 
+static struct x11_window *find_window(struct x12_x11 *server, uint32_t id)
+{
+    struct x11_window *window;
+    wl_list_for_each(window, &server->windows, link) {
+        if (window->id == id)
+            return window;
+    }
+    return NULL;
+}
+
+static struct x11_gc *find_gc(struct x11_client *client, uint32_t id)
+{
+    for (size_t i = 0; id && i < X11_MAX_GCS; ++i) {
+        if (client->graphics_contexts[i].id == id)
+            return &client->graphics_contexts[i];
+    }
+    return NULL;
+}
+
+static bool resource_id_available(struct x11_client *client, uint32_t id)
+{
+    return (id & ~(uint32_t)X11_ID_MASK) == (client->slot + 1) << 20 &&
+        !find_window(client->server, id) && !find_gc(client, id);
+}
+
+static void pixel_color(uint32_t pixel, float color[4])
+{
+    color[0] = ((pixel >> 16) & 255) / 255.0f;
+    color[1] = ((pixel >> 8) & 255) / 255.0f;
+    color[2] = (pixel & 255) / 255.0f;
+    color[3] = 1.0f;
+}
+
+static void create_window(struct x11_client *client, size_t size)
+{
+    const uint8_t *in = client->input;
+    const uint32_t supported = CWBackPixel | CWBorderPixel | CWOverrideRedirect |
+                               CWEventMask | CWColormap;
+    uint32_t id = get32(client, in + 4);
+    uint32_t parent = get32(client, in + 8);
+    uint16_t width = get16(client, in + 16), height = get16(client, in + 18);
+    uint16_t class = get16(client, in + 22);
+    uint32_t visual = get32(client, in + 24);
+    uint32_t mask = get32(client, in + 28);
+    if (!resource_id_available(client, id)) {
+        request_error(client, X_CreateWindow, BadIDChoice, id);
+        return;
+    }
+    if (parent != X11_ROOT) {
+        request_error(client, X_CreateWindow,
+            find_window(client->server, parent) ? BadImplementation : BadWindow, parent);
+        return;
+    }
+    if (!width || !height) {
+        request_error(client, X_CreateWindow, BadValue, 0);
+        return;
+    }
+    if ((in[1] && in[1] != 24) || (class && class != InputOutput) ||
+        (visual && visual != X11_VISUAL) || get16(client, in + 20) != 0 ||
+        (mask & ~supported)) {
+        request_error(client, X_CreateWindow, BadImplementation, 0);
+        return;
+    }
+
+    uint32_t background = 0, events = 0;
+    bool override = false;
+    size_t offset = 32;
+    for (uint32_t bits = mask; bits; bits &= bits - 1) {
+        if (offset + 4 > size) {
+            request_error(client, X_CreateWindow, BadLength, 0);
+            return;
+        }
+        uint32_t bit = bits & (0u - bits);
+        uint32_t value = get32(client, in + offset);
+        if (bit == CWBackPixel)
+            background = value;
+        else if (bit == CWEventMask)
+            events = value;
+        else if (bit == CWOverrideRedirect)
+            override = value != 0;
+        else if (bit == CWColormap && value && value != X11_COLORMAP) {
+            request_error(client, X_CreateWindow, BadColor, value);
+            return;
+        }
+        offset += 4;
+    }
+    if (offset != size) {
+        request_error(client, X_CreateWindow, BadLength, 0);
+        return;
+    }
+    if (client->server->window_count == X11_MAX_WINDOWS) {
+        request_error(client, X_CreateWindow, BadAlloc, 0);
+        return;
+    }
+
+    struct x11_window *window = calloc(1, sizeof(*window));
+    if (!window || !x12_window_init(&window->view, client->server->compositor, NULL)) {
+        free(window);
+        request_error(client, X_CreateWindow, BadAlloc, 0);
+        return;
+    }
+    float color[4];
+    pixel_color(background, color);
+    window->background = wlr_scene_rect_create(window->view.tree, width, height, color);
+    if (!window->background) {
+        wlr_scene_node_destroy(&window->view.tree->node);
+        free(window);
+        request_error(client, X_CreateWindow, BadAlloc, 0);
+        return;
+    }
+
+    window->id = id;
+    window->owner = client;
+    window->x = (int16_t)get16(client, in + 12);
+    window->y = (int16_t)get16(client, in + 14);
+    window->width = width;
+    window->height = height;
+    window->events = events;
+    window->override_redirect = override;
+    wlr_scene_node_set_position(&window->view.tree->node, window->x, window->y);
+    wl_list_insert(client->server->windows.prev, &window->link);
+    client->server->window_count++;
+}
+
+static void window_request(struct x11_client *client, uint8_t opcode, uint32_t id)
+{
+    struct x11_window *window = find_window(client->server, id);
+    if (id == X11_ROOT && opcode == X_MapWindow)
+        return;
+    if (!window) {
+        request_error(client, opcode, BadWindow, id);
+        return;
+    }
+    if (window->owner != client) {
+        request_error(client, opcode, BadAccess, id);
+        return;
+    }
+
+    if (opcode == X_DestroyWindow) {
+        window_destroy(window);
+    } else if (opcode == X_UnmapWindow) {
+        window->mapped = false;
+        x12_window_hide(&window->view);
+    } else if (!window->mapped) {
+        window->mapped = true;
+        wlr_scene_node_set_enabled(&window->view.tree->node, true);
+        if (window->events & ExposureMask) {
+            uint8_t *out = packet(client, Expose);
+            put32(client, out + 4, id);
+            put16(client, out + 12, window->width);
+            put16(client, out + 14, window->height);
+        }
+    }
+}
+
 static void create_gc(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
@@ -203,11 +387,11 @@ static void create_gc(struct x11_client *client, size_t size)
         request_error(client, X_CreateGC, BadLength, 0);
         return;
     }
-    if (drawable != X11_ROOT) {
+    if (drawable != X11_ROOT && !find_window(client->server, drawable)) {
         request_error(client, X_CreateGC, BadDrawable, drawable);
         return;
     }
-    if ((id & ~(uint32_t)X11_ID_MASK) != (client->slot + 1) << 20) {
+    if (!resource_id_available(client, id)) {
         request_error(client, X_CreateGC, BadIDChoice, id);
         return;
     }
@@ -215,10 +399,6 @@ static void create_gc(struct x11_client *client, size_t size)
     struct x11_gc *empty = NULL;
     for (size_t i = 0; i < X11_MAX_GCS; ++i) {
         struct x11_gc *gc = &client->graphics_contexts[i];
-        if (gc->id == id) {
-            request_error(client, X_CreateGC, BadIDChoice, id);
-            return;
-        }
         if (!gc->id && !empty)
             empty = gc;
     }
@@ -296,6 +476,20 @@ static void request(struct x11_client *client, size_t size)
             return;
         }
         break;
+    case X_CreateWindow:
+        if (size >= 32) {
+            create_window(client, size);
+            return;
+        }
+        break;
+    case X_MapWindow:
+    case X_UnmapWindow:
+    case X_DestroyWindow:
+        if (size == 8) {
+            window_request(client, opcode, get32(client, in + 4));
+            return;
+        }
+        break;
     case X_CreateGC:
         if (size >= 16) {
             create_gc(client, size);
@@ -332,7 +526,8 @@ static void request(struct x11_client *client, size_t size)
     case X_ListProperties:
         if (size == 8) {
             uint32_t id = get32(client, in + 4);
-            if (id != X11_ROOT) {
+            struct x11_window *window = find_window(client->server, id);
+            if (id != X11_ROOT && !window) {
                 request_error(client, opcode,
                               opcode == X_GetGeometry ? BadDrawable : BadWindow, id);
                 return;
@@ -346,15 +541,36 @@ static void request(struct x11_client *client, size_t size)
                 put16(client, out + 12, InputOutput);
                 put32(client, out + 16, UINT32_MAX);
                 out[25] = 1;
-                out[26] = IsViewable;
+                out[26] = !window || window->mapped ? IsViewable : IsUnmapped;
+                out[27] = window && window->override_redirect;
                 put32(client, out + 28, X11_COLORMAP);
+                if (window) {
+                    put32(client, out + 32, window->events);
+                    if (window->owner == client)
+                        put32(client, out + 36, window->events);
+                }
             } else if (opcode == X_GetGeometry) {
                 put32(client, out + 8, X11_ROOT);
                 out[1] = 24;
-                put16(client, out + 16, X11_WIDTH);
-                put16(client, out + 18, X11_HEIGHT);
+                if (window) {
+                    put16(client, out + 12, (uint16_t)window->x);
+                    put16(client, out + 14, (uint16_t)window->y);
+                }
+                put16(client, out + 16, window ? window->width : X11_WIDTH);
+                put16(client, out + 18, window ? window->height : X11_HEIGHT);
             } else if (opcode == X_QueryTree) {
                 put32(client, out + 8, X11_ROOT);
+                if (window) {
+                    put32(client, out + 12, X11_ROOT);
+                } else {
+                    put32(client, out + 4, client->server->window_count);
+                    put16(client, out + 16, client->server->window_count);
+                    struct x11_window *child;
+                    wl_list_for_each(child, &client->server->windows, link) {
+                        put32(client, out + client->output_size, child->id);
+                        client->output_size += 4;
+                    }
+                }
             }
             return;
         }
@@ -503,15 +719,18 @@ static int listener_ready(int fd, uint32_t mask, void *data)
     return 0;
 }
 
-struct x12_x11 *x12_x11_create(struct wl_event_loop *loop)
+struct x12_x11 *x12_x11_create(struct x12_server *compositor)
 {
     struct x12_x11 *server = calloc(1, sizeof(*server));
     if (!server)
         return NULL;
+    struct wl_event_loop *loop = wl_display_get_event_loop(compositor->display);
     server->loop = loop;
+    server->compositor = compositor;
     server->fd = server->abstract_fd = -1;
     server->display = -1;
     wl_list_init(&server->clients);
+    wl_list_init(&server->windows);
     server->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (server->fd < 0)
         goto fail;
