@@ -1,4 +1,5 @@
 #include "../core/window.h"
+#include <linux/input-event-codes.h>
 #include <stdlib.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_pointer.h>
@@ -19,13 +20,14 @@ static struct x12_window *window_at(struct x12_server *server,
 {
     struct wlr_scene_node *node = wlr_scene_node_at(
         &server->scene->tree.node, server->cursor->x, server->cursor->y, sx, sy);
-    if (!node || node->type != WLR_SCENE_NODE_BUFFER)
+    if (!node)
         return NULL;
-    struct wlr_scene_surface *hit =
-        wlr_scene_surface_try_from_buffer(wlr_scene_buffer_from_node(node));
-    if (!hit)
-        return NULL;
-    *surface = hit->surface;
+    if (node->type == WLR_SCENE_NODE_BUFFER) {
+        struct wlr_scene_surface *hit =
+            wlr_scene_surface_try_from_buffer(wlr_scene_buffer_from_node(node));
+        if (hit)
+            *surface = hit->surface;
+    }
     for (struct wlr_scene_tree *parent = node->parent; parent;
          parent = parent->node.parent) {
         if (parent->node.data)
@@ -34,12 +36,32 @@ static struct x12_window *window_at(struct x12_server *server,
     return NULL;
 }
 
+static void deliver_input(struct x12_window *window, enum x12_input_kind kind,
+                          uint32_t time, uint32_t code, bool pressed)
+{
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(window->server->seat);
+    const struct x12_input_event event = {
+        .kind = kind,
+        .time = time,
+        .code = code,
+        .pressed = pressed,
+        .modifiers = keyboard ? wlr_keyboard_get_modifiers(keyboard) : 0,
+    };
+    window->input(window, &event);
+}
+
 static void pointer_motion(struct x12_server *server, uint32_t time)
 {
     struct wlr_surface *surface = NULL;
     double sx, sy;
-    window_at(server, &surface, &sx, &sy);
-    if (surface) {
+    struct x12_window *window = window_at(server, &surface, &sx, &sy);
+    if (server->pointer_grab)
+        window = server->pointer_grab;
+    if (window && window->input && !wlr_seat_pointer_has_grab(server->seat)) {
+        wlr_seat_pointer_notify_clear_focus(server->seat);
+        wlr_cursor_set_xcursor(server->cursor, server->cursor_manager, "default");
+        deliver_input(window, X12_POINTER_MOTION, time, 0, false);
+    } else if (surface) {
         wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
         wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
     } else {
@@ -69,15 +91,30 @@ static void button(struct wl_listener *listener, void *data)
 {
     struct x12_server *server = wl_container_of(listener, server, button);
     struct wlr_pointer_button_event *event = data;
-    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED &&
-        !wlr_seat_pointer_has_grab(server->seat)) {
-        struct wlr_surface *surface = NULL;
-        double sx, sy;
-        struct x12_window *window = window_at(server, &surface, &sx, &sy);
-        if (window) {
+    bool pressed = event->state == WL_POINTER_BUTTON_STATE_PRESSED;
+    struct wlr_surface *surface = NULL;
+    double sx, sy;
+    struct x12_window *window = window_at(server, &surface, &sx, &sy);
+    if (server->pointer_grab)
+        window = server->pointer_grab;
+    if (window && window->input && !wlr_seat_pointer_has_grab(server->seat)) {
+        wlr_seat_pointer_notify_clear_focus(server->seat);
+        if (pressed && window->focusable)
             x12_window_focus(window);
-            wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
+        if (event->button >= BTN_LEFT && event->button <= BTN_TASK) {
+            unsigned bit = 1u << (event->button - BTN_LEFT);
+            if (pressed)
+                server->pointer_grab_buttons |= bit;
+            else
+                server->pointer_grab_buttons &= ~bit;
+            server->pointer_grab = server->pointer_grab_buttons ? window : NULL;
         }
+        deliver_input(window, X12_POINTER_BUTTON, event->time_msec, event->button, pressed);
+        return;
+    }
+    if (pressed && window && surface && !wlr_seat_pointer_has_grab(server->seat)) {
+        x12_window_focus(window);
+        wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
     }
     wlr_seat_pointer_notify_button(server->seat, event->time_msec,
                                   event->button, event->state);
@@ -112,6 +149,12 @@ static void key(struct wl_listener *listener, void *data)
     struct x12_keyboard *keyboard = wl_container_of(listener, keyboard, key);
     struct wlr_keyboard_key_event *event = data;
     wlr_seat_set_keyboard(keyboard->server->seat, keyboard->device);
+    struct x12_window *window = keyboard->server->focused;
+    if (window && window->input) {
+        deliver_input(window, X12_KEYBOARD_KEY, event->time_msec, event->keycode,
+                      event->state == WL_KEYBOARD_KEY_STATE_PRESSED);
+        return;
+    }
     wlr_seat_keyboard_notify_key(keyboard->server->seat, event->time_msec,
                                  event->keycode, event->state);
 }

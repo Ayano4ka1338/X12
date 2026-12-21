@@ -1,11 +1,13 @@
 #define _GNU_SOURCE
 #include "server.h"
 #include "../core/window.h"
+#include "../core/pixels.h"
 
 #include <X11/X.h>
 #include <X11/Xatom.h>
 #include <X11/Xproto.h>
 #include <errno.h>
+#include <linux/input-event-codes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -17,6 +19,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
+#include <wlr/types/wlr_cursor.h>
+#include <wlr/util/box.h>
 
 enum {
     X11_ROOT = 0x100,
@@ -28,6 +32,8 @@ enum {
     X11_MAX_CLIENTS = 16,
     X11_MAX_GCS = 32,
     X11_MAX_WINDOWS = 64,
+    X11_MAX_BACKING_PIXELS = 8 * 1024 * 1024,
+    X11_MAX_DRAW_PIXELS = 16 * 1024 * 1024,
     X11_ID_MASK = 0x000fffff,
 };
 
@@ -37,6 +43,7 @@ struct x12_x11 {
     struct wl_list clients, windows;
     struct x12_server *compositor;
     unsigned window_count;
+    size_t backing_pixels;
     unsigned client_count;
     uint32_t slots;
     int fd, abstract_fd, display;
@@ -48,7 +55,9 @@ struct x11_window {
     struct x11_client *owner;
     struct wl_list link;
     struct wlr_scene_rect *background;
-    uint32_t id, events;
+    struct wlr_scene_buffer *content;
+    struct x12_pixels *pixels;
+    uint32_t id, events, background_pixel;
     int16_t x, y;
     uint16_t width, height;
     bool mapped, override_redirect;
@@ -69,7 +78,7 @@ struct x11_client {
     struct x11_gc graphics_contexts[X11_MAX_GCS];
     size_t input_size, output_size, output_sent;
     uint8_t input[X11_MAX_REQUEST];
-    uint8_t output[32 + 4 * X11_MAX_WINDOWS];
+    uint8_t output[4096];
 };
 
 static uint16_t get16(const struct x11_client *client, const uint8_t *p)
@@ -106,6 +115,10 @@ static size_t padded(size_t size)
 static void window_destroy(struct x11_window *window)
 {
     x12_window_hide(&window->view);
+    if (window->pixels) {
+        window->owner->server->backing_pixels -= (size_t)window->width * window->height;
+        wlr_buffer_drop(&window->pixels->buffer);
+    }
     wlr_scene_node_destroy(&window->view.tree->node);
     wl_list_remove(&window->link);
     window->owner->server->window_count--;
@@ -248,6 +261,129 @@ static void pixel_color(uint32_t pixel, float color[4])
     color[3] = 1.0f;
 }
 
+static uint8_t *queue_event(struct x11_client *client, uint8_t type)
+{
+    if (client->closing)
+        return NULL;
+    if (sizeof(client->output) - client->output_size < 32 && client->output_sent) {
+        size_t pending = client->output_size - client->output_sent;
+        memmove(client->output, client->output + client->output_sent, pending);
+        client->output_size = pending;
+        client->output_sent = 0;
+    }
+    if (sizeof(client->output) - client->output_size < 32) {
+        if (type != MotionNotify)
+            client->closing = true;
+        return NULL;
+    }
+    uint8_t *out = client->output + client->output_size;
+    client->output_size += 32;
+    memset(out, 0, 32);
+    out[0] = type;
+    put16(client, out + 2, client->sequence);
+    wl_event_source_fd_update(client->source, WL_EVENT_WRITABLE);
+    return out;
+}
+
+static void window_activate(struct x12_window *view, bool active)
+{
+    struct x11_window *window = wl_container_of(view, window, view);
+    if (window->events & FocusChangeMask) {
+        uint8_t *out = queue_event(window->owner, active ? FocusIn : FocusOut);
+        if (out) {
+            out[1] = NotifyNonlinear;
+            put32(window->owner, out + 4, window->id);
+            out[8] = NotifyNormal;
+        }
+    }
+}
+
+static uint8_t x11_button(uint32_t code)
+{
+    switch (code) {
+    case BTN_LEFT: return 1;
+    case BTN_MIDDLE: return 2;
+    case BTN_RIGHT: return 3;
+    case BTN_SIDE: return 8;
+    case BTN_EXTRA: return 9;
+    default: return 0;
+    }
+}
+
+static int16_t event_coordinate(double value)
+{
+    if (value < INT16_MIN)
+        return INT16_MIN;
+    if (value > INT16_MAX)
+        return INT16_MAX;
+    return (int16_t)value;
+}
+
+static void window_input(struct x12_window *view, const struct x12_input_event *event)
+{
+    struct x11_window *window = wl_container_of(view, window, view);
+    struct x11_client *client = window->owner;
+    unsigned buttons = view->server->pointer_grab_buttons;
+    uint16_t state = event->modifiers;
+    for (unsigned code = BTN_LEFT; code <= BTN_MIDDLE; ++code) {
+        uint8_t button = x11_button(code);
+        if (button && (buttons & (1u << (code - BTN_LEFT))))
+            state |= Button1Mask << (button - 1);
+    }
+
+    uint8_t type, detail = 0;
+    uint32_t mask;
+    switch (event->kind) {
+    case X12_KEYBOARD_KEY:
+        if (event->code > 247)
+            return;
+        type = event->pressed ? KeyPress : KeyRelease;
+        mask = event->pressed ? KeyPressMask : KeyReleaseMask;
+        detail = event->code + 8;
+        break;
+    case X12_POINTER_BUTTON:
+        detail = x11_button(event->code);
+        if (!detail)
+            return;
+        type = event->pressed ? ButtonPress : ButtonRelease;
+        mask = event->pressed ? ButtonPressMask : ButtonReleaseMask;
+        if (detail <= 3)
+            state ^= Button1Mask << (detail - 1);
+        break;
+    case X12_POINTER_MOTION:
+        type = MotionNotify;
+        mask = PointerMotionMask;
+        if (buttons)
+            mask |= ButtonMotionMask;
+        if (state & Button1Mask)
+            mask |= Button1MotionMask;
+        if (state & Button2Mask)
+            mask |= Button2MotionMask;
+        if (state & Button3Mask)
+            mask |= Button3MotionMask;
+        break;
+    default:
+        return;
+    }
+    if (!(window->events & mask))
+        return;
+
+    uint8_t *out = queue_event(client, type);
+    if (!out)
+        return;
+    double x = view->server->cursor->x, y = view->server->cursor->y;
+    out[1] = detail;
+    put32(client, out + 4, event->time);
+    put32(client, out + 8, X11_ROOT);
+    put32(client, out + 12, window->id);
+    put16(client, out + 20, (uint16_t)event_coordinate(x));
+    put16(client, out + 22, (uint16_t)event_coordinate(y));
+    put16(client, out + 24, (uint16_t)event_coordinate(x - window->x));
+    put16(client, out + 26, (uint16_t)event_coordinate(y - window->y));
+    put16(client, out + 28, state);
+    out[30] = 1;
+}
+
 static void create_window(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
@@ -333,7 +469,11 @@ static void create_window(struct x11_client *client, size_t size)
     window->width = width;
     window->height = height;
     window->events = events;
+    window->background_pixel = background;
     window->override_redirect = override;
+    window->view.focusable = !override;
+    window->view.activate = window_activate;
+    window->view.input = window_input;
     wlr_scene_node_set_position(&window->view.tree->node, window->x, window->y);
     wl_list_insert(client->server->windows.prev, &window->link);
     client->server->window_count++;
@@ -431,6 +571,138 @@ static void free_gc(struct x11_client *client, uint32_t id)
     request_error(client, X_FreeGC, BadGC, id);
 }
 
+static struct x12_pixels *copy_window_pixels(struct x11_window *window)
+{
+    size_t count = (size_t)window->width * window->height;
+    if (!window->pixels &&
+        count > X11_MAX_BACKING_PIXELS - window->owner->server->backing_pixels)
+        return NULL;
+
+    struct x12_pixels *pixels = x12_pixels_create(window->width, window->height);
+    if (!pixels)
+        return NULL;
+    if (window->pixels) {
+        memcpy(pixels->data, window->pixels->data, count * sizeof(*pixels->data));
+    } else {
+        for (size_t i = 0; i < count; ++i)
+            pixels->data[i] = window->background_pixel;
+    }
+    return pixels;
+}
+
+static bool publish_pixels(struct x11_window *window, struct x12_pixels *pixels)
+{
+    if (!window->content) {
+        window->content = wlr_scene_buffer_create(window->view.tree, &pixels->buffer);
+        if (!window->content)
+            return false;
+        window->owner->server->backing_pixels += (size_t)window->width * window->height;
+    } else {
+        wlr_scene_buffer_set_buffer(window->content, &pixels->buffer);
+        wlr_buffer_drop(&window->pixels->buffer);
+    }
+    window->pixels = pixels;
+    return true;
+}
+
+static struct wlr_box clipped_rectangle(struct x11_window *window, int x, int y,
+                                        unsigned width, unsigned height)
+{
+    struct wlr_box bounds = {.width = window->width, .height = window->height};
+    struct wlr_box requested = {.x = x, .y = y, .width = width, .height = height};
+    struct wlr_box clipped;
+    if (!wlr_box_intersection(&clipped, &bounds, &requested))
+        return (struct wlr_box){0};
+    return clipped;
+}
+
+static void fill_rectangles(struct x11_client *client, size_t size)
+{
+    const uint8_t *in = client->input;
+    uint32_t drawable = get32(client, in + 4);
+    uint32_t gc_id = get32(client, in + 8);
+    struct x11_window *window = find_window(client->server, drawable);
+    struct x11_gc *gc = find_gc(client, gc_id);
+    if (!window || !gc) {
+        request_error(client, X_PolyFillRectangle, window ? BadGC : BadDrawable,
+                      window ? gc_id : drawable);
+        return;
+    }
+    if (size == 12)
+        return;
+
+    struct x12_pixels *pixels = copy_window_pixels(window);
+    if (!pixels) {
+        request_error(client, X_PolyFillRectangle, BadAlloc, 0);
+        return;
+    }
+    size_t remaining = X11_MAX_DRAW_PIXELS;
+    for (size_t offset = 12; offset < size; offset += 8) {
+        struct wlr_box rect = clipped_rectangle(window,
+            (int16_t)get16(client, in + offset), (int16_t)get16(client, in + offset + 2),
+            get16(client, in + offset + 4), get16(client, in + offset + 6));
+        size_t area = (size_t)rect.width * rect.height;
+        if (area > remaining) {
+            wlr_buffer_drop(&pixels->buffer);
+            request_error(client, X_PolyFillRectangle, BadAlloc, 0);
+            return;
+        }
+        remaining -= area;
+        for (int y = rect.y; y < rect.y + rect.height; ++y) {
+            uint32_t *row = pixels->data + (size_t)y * window->width + rect.x;
+            for (int x = 0; x < rect.width; ++x)
+                row[x] = gc->foreground;
+        }
+    }
+
+    if (!publish_pixels(window, pixels)) {
+        wlr_buffer_drop(&pixels->buffer);
+        request_error(client, X_PolyFillRectangle, BadAlloc, 0);
+    }
+}
+
+static void put_image(struct x11_client *client, size_t size)
+{
+    const uint8_t *in = client->input;
+    uint32_t drawable = get32(client, in + 4), gc_id = get32(client, in + 8);
+    struct x11_window *window = find_window(client->server, drawable);
+    if (!window || !find_gc(client, gc_id)) {
+        request_error(client, X_PutImage, window ? BadGC : BadDrawable,
+                      window ? gc_id : drawable);
+        return;
+    }
+    if (in[1] != ZPixmap || in[20] != 0 || in[21] != 24) {
+        request_error(client, X_PutImage, BadMatch, drawable);
+        return;
+    }
+    unsigned width = get16(client, in + 12), height = get16(client, in + 14);
+    if (!width || !height || (size - 24) / 4 != (uint64_t)width * height) {
+        request_error(client, X_PutImage, BadLength, 0);
+        return;
+    }
+    int x = (int16_t)get16(client, in + 16), y = (int16_t)get16(client, in + 18);
+    struct wlr_box rect = clipped_rectangle(window, x, y, width, height);
+    if (!rect.width || !rect.height)
+        return;
+
+    struct x12_pixels *pixels = copy_window_pixels(window);
+    if (!pixels) {
+        request_error(client, X_PutImage, BadAlloc, 0);
+        return;
+    }
+    for (int row = rect.y; row < rect.y + rect.height; ++row) {
+        const uint8_t *src = in + 24 + 4 * ((size_t)(row - y) * width + (rect.x - x));
+        uint32_t *dst = pixels->data + (size_t)row * window->width + rect.x;
+        /* Image bytes use the server's advertised order, independent of request order. */
+        for (int col = 0; col < rect.width; ++col, src += 4)
+            dst[col] = (uint32_t)src[2] << 16 | (uint32_t)src[1] << 8 | src[0];
+    }
+    if (!publish_pixels(window, pixels)) {
+        wlr_buffer_drop(&pixels->buffer);
+        request_error(client, X_PutImage, BadAlloc, 0);
+    }
+}
+
 static void request(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
@@ -441,6 +713,16 @@ static void request(struct x11_client *client, size_t size)
     case X_NoOperation:
         return;
     case X_GetInputFocus:
+        if (size == 4) {
+            struct x12_window *focused = client->server->compositor->focused;
+            uint8_t *out = packet(client, 1);
+            if (focused && focused->input == window_input) {
+                struct x11_window *window = wl_container_of(focused, window, view);
+                put32(client, out + 8, window->id);
+            }
+            return;
+        }
+        break;
     case X_ListExtensions:
         if (size == 4) {
             packet(client, 1);
@@ -487,6 +769,18 @@ static void request(struct x11_client *client, size_t size)
     case X_DestroyWindow:
         if (size == 8) {
             window_request(client, opcode, get32(client, in + 4));
+            return;
+        }
+        break;
+    case X_PolyFillRectangle:
+        if (size >= 12 && (size - 12) % 8 == 0) {
+            fill_rectangles(client, size);
+            return;
+        }
+        break;
+    case X_PutImage:
+        if (size >= 24) {
+            put_image(client, size);
             return;
         }
         break;
@@ -565,10 +859,14 @@ static void request(struct x11_client *client, size_t size)
                 } else {
                     put32(client, out + 4, client->server->window_count);
                     put16(client, out + 16, client->server->window_count);
-                    struct x11_window *child;
-                    wl_list_for_each(child, &client->server->windows, link) {
-                        put32(client, out + client->output_size, child->id);
-                        client->output_size += 4;
+                    struct wlr_scene_node *node;
+                    wl_list_for_each(node, &client->server->compositor->scene->tree.children, link) {
+                        struct x12_window *view = node->data;
+                        if (view && view->input == window_input) {
+                            struct x11_window *child = wl_container_of(view, child, view);
+                            put32(client, out + client->output_size, child->id);
+                            client->output_size += 4;
+                        }
                     }
                 }
             }

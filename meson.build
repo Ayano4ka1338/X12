@@ -7,6 +7,7 @@ wlroots = dependency('wlroots-0.18', version: '>=0.18.2')
 xkbcommon = dependency('xkbcommon')
 pixman = dependency('pixman-1')
 xproto = dependency('xproto')
+drm = dependency('libdrm')
 scanner = find_program('wayland-scanner', native: true)
 
 xdg_shell = custom_target('xdg-shell-header',
@@ -17,11 +18,12 @@ xdg_shell = custom_target('xdg-shell-header',
 executable('x12',
   'src/server/main.c',
   'src/core/window.c',
+  'src/core/pixels.c',
   'src/input/input.c',
   'src/output/output.c',
   'src/wayland/xdg.c',
   'src/x11/server.c',
   xdg_shell,
   c_args: ['-DWLR_USE_UNSTABLE'],
-  dependencies: [wayland_server, wlroots, xkbcommon, pixman, xproto],
+  dependencies: [wayland_server, wlroots, xkbcommon, pixman, xproto, drm],
   install: true)
