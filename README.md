@@ -23,7 +23,8 @@ meson compile -C build
 ./build/x12
 ```
 
-X12 needs a private writable `XDG_RUNTIME_DIR`. It opens a window on the parent
+X12 needs a private writable `XDG_RUNTIME_DIR`.
+It opens a window on the parent
 Wayland display if `WAYLAND_DISPLAY` is set, or on the parent X11 display if
 `DISPLAY` is set. Use `./build/x12 --headless` to run a virtual 1024×768 output.
 The nested X11 output is a client of the parent X server.
@@ -41,7 +42,98 @@ The prototype supports software compositing, XDG popups, maximization and fullsc
 Wayland clients can exchange regular clipboard and primary selection contents.
 They can use `wp_presentation` to receive feedback from the output backend. On the nested X11 path, wlroots schedules frames through X Present.
 Physical display synchronization depends on the parent display stack.
-Interactive move and resize and direct DRM output are pending.
+## Direct launch from a Linux TTY
+
+Log in on an active VT (for example, switch with Ctrl+Alt+F2) and run
+as your regular user:
+
+```sh
+meson compile -C build
+./build/x12 --tty --x11
+```
+
+### OpenRC with elogind
+
+Log in on the active VT as your regular user. The running elogind service
+must recognize the login as a local session, and libseat must include its
+`logind` backend. Check the session with `loginctl session-status`, then run:
+
+```sh
+./build/x12 --tty --elogind --session foot --debug
+```
+
+To start an application immediately on that VT:
+
+```sh
+./build/x12 --session foot
+```
+
+X12 selects direct output from a local VT when no parent display is set.
+Add `--x11` to expose both sockets. For example,
+`./build/x12 --tty --x11 --session i3` launches i3 on native X11
+and also makes the Wayland socket available to applications it starts.
+When the session command exits, X12 exits.
+
+This mode uses the wlroots DRM/KMS and libinput backends through libseat.
+It needs a KMS capable GPU, a connected output, and seat access through
+the system's logind or seatd setup. The login session must provide a
+writable `XDG_RUNTIME_DIR`.
+
+X12 prints the Wayland socket and native X11 display. From another terminal
+under the same user, with the same runtime directory, open a client using
+the printed values (these names are examples):
+
+```sh
+WAYLAND_DISPLAY=wayland-1 foot
+DISPLAY=:90 xterm
+```
+
+Switch back to the X12 VT to see the windows. Ctrl+Alt+F1 through
+Ctrl+Alt+F12 switch virtual terminals.
+To stop X12, send SIGTERM to its process from another terminal.
+
+The native X11 screen still reports a fixed 1024×768 logical size.
+Use a Wayland client to exercise native display modes.
+
+### Other seat setups and DRM options
+
+You do not need to install seatd if the system
+already provides an active logind session. On systems using seatd, the daemon
+must already be running and your user must be authorized to connect.
+On a Linux system without a running seat service, use the packaged
+`seatd-launch` helper from an active VT:
+
+```sh
+./tools/run-tty --session foot --debug
+./tools/run-tty --x11 --session i3
+```
+
+Run these commands as your regular user. The helper must be installed with
+the permissions provided by your distribution. It starts a temporary seat
+service and launches X12 with your user privileges. The launcher creates a
+private runtime directory if your login did not provide one.
+
+On Linux, libseat can also be built with an embedded seat backend, which
+runs without an external seatd or logind service:
+
+```sh
+./build/x12 --tty --builtin-seat --session foot --debug
+```
+
+This requires an active local VT and permission to open the console, DRM and
+input devices. X12 has no privileged wrapper to grant those permissions.
+Native X12 builds and device handling are currently verified only on Linux.
+
+With several DRM cards, choose the KMS card connected to your monitor:
+
+```sh
+./build/x12 --tty --drm-device /dev/dri/card0 --x11 --debug
+```
+
+Use a `cardN` node from `/dev/dri`. Render nodes such as `renderD128` cannot
+drive a monitor. The debug log shows seat/device errors and reports each enabled
+output and its mode. If the card opens but atomic modesetting fails, add
+`--legacy-kms` to use legacy KMS. This switch does not affect device discovery.
 
 ## Native X11
 

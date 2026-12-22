@@ -1,0 +1,32 @@
+#!/bin/sh
+# Run X12 on the active VT with a seat helper scoped to this session.
+set -eu
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo 'run-tty: run as your regular user, without sudo' >&2
+    exit 1
+fi
+if ! command -v seatd-launch >/dev/null 2>&1; then
+    echo 'run-tty: install the package that provides seatd-launch' >&2
+    exit 1
+fi
+
+project=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+if [ ! -x "$project/build/x12" ]; then
+    echo 'run-tty: build X12 with meson compile -C build first' >&2
+    exit 1
+fi
+
+if [ "$#" -eq 0 ]; then
+    set -- --session foot
+fi
+export LIBSEAT_BACKEND=seatd
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    exec seatd-launch -- "$project/build/x12" --tty "$@"
+fi
+
+umask 077
+runtime=$(mktemp -d /tmp/x12-runtime.XXXXXXXX)
+trap 'rmdir "$runtime" 2>/dev/null || :' EXIT
+export XDG_RUNTIME_DIR="$runtime"
+seatd-launch -- "$project/build/x12" --tty "$@"

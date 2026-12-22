@@ -47,6 +47,8 @@ void x12_window_hide(struct x12_window *window)
 {
     struct x12_server *server = window->server;
     wlr_scene_node_set_enabled(&window->tree->node, false);
+    if (server->pointer_hover == window)
+        server->pointer_hover = NULL;
     if (server->pointer_grab == window) {
         server->pointer_grab = NULL;
         server->pointer_grab_buttons = 0;

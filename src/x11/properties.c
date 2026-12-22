@@ -40,6 +40,13 @@ int x11_property_change(struct wl_list *properties, uint32_t atom, uint32_t type
     if ((!old && wl_list_length(properties) >= X11_MAX_PROPERTIES) ||
         size > X11_MAX_PROPERTY_BYTES - old_size)
         return BadAlloc;
+    size_t total = old_size + size;
+    struct x11_property *entry;
+    wl_list_for_each(entry, properties, link)
+        if (entry != old)
+            total += entry->size;
+    if (total > X11_MAX_WINDOW_PROPERTY_BYTES)
+        return BadAlloc;
     struct x11_property *property = malloc(sizeof(*property) + old_size + size);
     if (!property)
         return BadAlloc;

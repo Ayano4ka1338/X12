@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Run an isolated Xfce session on X12's native X11 server."""
+import os
+from pathlib import Path
+import runpy
+import signal
+import subprocess
+import tempfile
+
+helpers = runpy.run_path(str(Path(__file__).with_name("run-sway")))
+server = Path(__file__).resolve().parents[1] / "build" / "x12"
+processes = []
+
+
+def start(command, environment, **kwargs):
+    process = subprocess.Popen(command, env=environment, start_new_session=True, **kwargs)
+    processes.append(process)
+    return process
+
+
+def run(directory):
+    host = helpers["stage_environment"]()
+    for program in ("xfce4-session", "dbus-run-session"):
+        helpers["require_program"](program)
+    if not host.get("WAYLAND_DISPLAY"):
+        host = helpers["start_xephyr"](start, host, directory, "X12 — Xfce")
+    x12 = start([str(server), "--x11"], host, stdout=subprocess.PIPE, bufsize=0)
+    with x12.stdout as output:
+        helpers["wait_readable"](output, "X12 Wayland socket")
+        wayland = output.readline().decode().strip()
+        helpers["wait_readable"](output, "X12 X11 display")
+        display = output.readline().decode().strip()
+    if not wayland.startswith("WAYLAND_DISPLAY=") or not display.startswith("DISPLAY=:"):
+        raise RuntimeError("X12 did not publish both display sockets")
+    print(f"X12 {wayland} {display}", flush=True)
+    session = dict(host)
+    for name in ("XAUTHORITY", "SESSION_MANAGER", "DBUS_SESSION_BUS_ADDRESS",
+                 "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
+        session.pop(name, None)
+    session.update(DISPLAY=display.partition("=")[2], XDG_SESSION_TYPE="x11",
+                   XDG_CURRENT_DESKTOP="XFCE", GDK_BACKEND="x11",
+                   XDG_CONFIG_HOME=str(directory / "config"),
+                   XDG_CACHE_HOME=str(directory / "cache"),
+                   XDG_DATA_HOME=str(directory / "data"))
+    xfce = start(["dbus-run-session", "--", "xfce4-session"], session)
+    return helpers["monitor"](xfce, x12)
+
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupted)
+    with tempfile.TemporaryDirectory(prefix="x12-xfce-") as temporary:
+        try:
+            raise SystemExit(run(Path(temporary)))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            helpers["stop_processes"](processes)

@@ -2,6 +2,7 @@
 #include "../server/server.h"
 #include <stdlib.h>
 #include <time.h>
+#include <wlr/backend/session.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_presentation_time.h>
@@ -10,13 +11,25 @@
 struct x12_output {
     struct x12_server *server;
     struct wlr_scene_output *scene;
-    struct wl_listener frame, request_state, destroy;
+    struct wl_listener frame, request_state, destroy, session_active;
 };
+
+static void session_active(struct wl_listener *listener, void *data)
+{
+    struct x12_output *output = wl_container_of(listener, output, session_active);
+    (void)data;
+    if (output->server->session->active) {
+        wlr_damage_ring_add_whole(&output->scene->damage_ring);
+        wlr_output_schedule_frame(output->scene->output);
+    }
+}
 
 static void frame(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_output *output = wl_container_of(listener, output, frame);
+    if (output->server->session && !output->server->session->active)
+        return;
     if (wlr_scene_output_commit(output->scene, NULL)) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -35,10 +48,11 @@ static void destroy(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_output *output = wl_container_of(listener, output, destroy);
+    wl_list_remove(&output->session_active.link);
     wl_list_remove(&output->frame.link);
     wl_list_remove(&output->request_state.link);
     wl_list_remove(&output->destroy.link);
-    if (--output->server->output_count == 0)
+    if (--output->server->output_count == 0 && !output->server->session)
         wl_display_terminate(output->server->display);
     free(output);
 }
@@ -57,6 +71,18 @@ static void new_output(struct wl_listener *listener, void *data)
     if (mode)
         wlr_output_state_set_mode(&state, mode);
     bool enabled = wlr_output_commit_state(output, &state);
+    if (!enabled && server->session && mode) {
+        struct wlr_output_mode *fallback;
+        wl_list_for_each(fallback, &output->modes, link) {
+            if (fallback == mode)
+                continue;
+            wlr_output_state_set_mode(&state, fallback);
+            if (wlr_output_commit_state(output, &state)) {
+                enabled = true;
+                break;
+            }
+        }
+    }
     wlr_output_state_finish(&state);
     if (!enabled)
         goto fail;
@@ -83,7 +109,14 @@ static void new_output(struct wl_listener *listener, void *data)
     wl_signal_add(&output->events.frame, &view->frame);
     wl_signal_add(&output->events.request_state, &view->request_state);
     wl_signal_add(&output->events.destroy, &view->destroy);
+    wl_list_init(&view->session_active.link);
+    if (server->session) {
+        view->session_active.notify = session_active;
+        wl_signal_add(&server->session->events.active, &view->session_active);
+    }
     server->output_count++;
+    wlr_log(WLR_INFO, "Output %s enabled at %dx%d (%.3f Hz)",
+            output->name, output->width, output->height, output->refresh / 1000.0);
     return;
 
 fail:
