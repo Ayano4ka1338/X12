@@ -37,7 +37,8 @@ def run(directory):
     for name in ("XAUTHORITY", "SESSION_MANAGER", "DBUS_SESSION_BUS_ADDRESS",
                  "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
         session.pop(name, None)
-    session.update(DISPLAY=display.partition("=")[2], XDG_SESSION_TYPE="x11",
+    session.update(DISPLAY=display.partition("=")[2],
+                   WAYLAND_DISPLAY=wayland.partition("=")[2], XDG_SESSION_TYPE="x11",
                    XDG_CURRENT_DESKTOP="XFCE", GDK_BACKEND="x11",
                    XDG_CONFIG_HOME=str(directory / "config"),
                    XDG_CACHE_HOME=str(directory / "cache"),

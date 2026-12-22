@@ -1,7 +1,13 @@
 #include "../core/window.h"
+#include "../x11/server.h"
 #include "xdg-shell-protocol.h"
 #include <stdlib.h>
 #include <wlr/types/wlr_xdg_shell.h>
+#include <wlr/types/wlr_xdg_decoration_v1.h>
+#include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_seat.h>
+#include <wlr/util/edges.h>
+#include <wlr/xcursor.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/util/box.h>
 
@@ -9,7 +15,17 @@ struct x12_toplevel {
     struct x12_window window;
     struct wlr_xdg_toplevel *xdg;
     struct wl_listener map, unmap, commit, destroy;
-    struct wl_listener maximize, fullscreen, layout_change;
+    struct wl_listener maximize, fullscreen, layout_change, request_move, request_resize, title;
+    struct wlr_box grab_geometry;
+    double grab_x, grab_y;
+    uint32_t resize_edges, resize_serial;
+    int requested_width, requested_height;
+    struct wl_event_source *resize_configure_timer;
+    bool resize_configure_pending;
+    struct wl_event_source *bridge_fit_timer;
+    uint32_t bridge_serial;
+    int bridge_width, bridge_height;
+    int fitted_width, fitted_height;
     bool covers_output;
     int normal_x, normal_y;
 };
@@ -19,6 +35,16 @@ struct x12_xdg_scene {
     struct wlr_scene_tree *tree;
     struct wl_listener destroy, commit;
 };
+
+static int send_resize_configure(void *data)
+{
+    struct x12_toplevel *view = data;
+    view->resize_configure_pending = false;
+    if (view->resize_edges && !view->window.x11_proxy)
+        view->resize_serial = wlr_xdg_toplevel_set_size(view->xdg,
+            view->requested_width, view->requested_height);
+    return 0;
+}
 
 static void xdg_scene_destroy(struct wl_listener *listener, void *data)
 {
@@ -83,14 +109,195 @@ static void activate(struct x12_window *window, bool active)
 {
     struct x12_toplevel *view = wl_container_of(window, view, window);
     wlr_xdg_toplevel_set_activated(view->xdg, active);
+    x12_x11_bridge_focus(window, active);
+}
+
+static bool begin_interactive(struct x12_window *window, uint32_t edges)
+{
+    struct x12_toplevel *view = wl_container_of(window, view, window);
+    if (!window->surface->mapped || view->covers_output ||
+        view->xdg->requested.fullscreen || view->xdg->requested.maximized)
+        return false;
+
+    struct wlr_box geometry;
+    wlr_xdg_surface_get_geometry(view->xdg->base, &geometry);
+    struct wlr_scene_node *node = &window->tree->node;
+    int x = 0, y = 0;
+    wlr_scene_node_coords(node, &x, &y);
+    view->grab_geometry = (struct wlr_box){x, y, geometry.width, geometry.height};
+    view->grab_x = window->server->cursor->x;
+    view->grab_y = window->server->cursor->y;
+    view->resize_edges = edges;
+    view->requested_width = geometry.width;
+    view->requested_height = geometry.height;
+    if (edges)
+        view->resize_serial = wlr_xdg_toplevel_set_resizing(view->xdg, true);
+    wlr_cursor_set_xcursor(window->server->cursor, window->server->cursor_manager,
+                           edges ? wlr_xcursor_get_resize_name(edges) : "move");
+    return true;
+}
+
+static int clamp_size(int size, int minimum, int maximum)
+{
+    if (minimum < 1)
+        minimum = 1;
+    if (size < minimum)
+        return minimum;
+    if (maximum >= minimum && size > maximum)
+        return maximum;
+    return size;
+}
+
+static void update_interactive(struct x12_window *window)
+{
+    struct x12_toplevel *view = wl_container_of(window, view, window);
+    int dx = (int)(window->server->cursor->x - view->grab_x);
+    int dy = (int)(window->server->cursor->y - view->grab_y);
+    struct wlr_box geometry = view->grab_geometry;
+    if (!view->resize_edges) {
+        if (window->x11_proxy)
+            x12_x11_move_bridged_window(window, geometry.x + dx, geometry.y + dy);
+        else
+            wlr_scene_node_set_position(&window->tree->node, geometry.x + dx, geometry.y + dy);
+        return;
+    }
+
+    int width = geometry.width, height = geometry.height;
+    if (view->resize_edges & WLR_EDGE_LEFT)
+        width -= dx;
+    else if (view->resize_edges & WLR_EDGE_RIGHT)
+        width += dx;
+    if (view->resize_edges & WLR_EDGE_TOP)
+        height -= dy;
+    else if (view->resize_edges & WLR_EDGE_BOTTOM)
+        height += dy;
+
+    const struct wlr_xdg_toplevel_state *state = &view->xdg->current;
+    width = clamp_size(width, state->min_width, state->max_width);
+    height = clamp_size(height, state->min_height, state->max_height);
+    if (width == view->requested_width && height == view->requested_height)
+        return;
+    view->requested_width = width;
+    view->requested_height = height;
+    if (window->x11_proxy)
+        x12_x11_resize_bridged_window(window, width, height);
+    else {
+        if (view->resize_configure_timer) {
+            if (!view->resize_configure_pending) {
+                view->resize_configure_pending = true;
+                wl_event_source_timer_update(view->resize_configure_timer, 16);
+            }
+        } else
+            view->resize_serial = wlr_xdg_toplevel_set_size(view->xdg, width, height);
+    }
+}
+
+static void end_interactive(struct x12_window *window)
+{
+    struct x12_toplevel *view = wl_container_of(window, view, window);
+    if (view->resize_configure_timer)
+        wl_event_source_timer_update(view->resize_configure_timer, 0);
+    view->resize_configure_pending = false;
+    if (view->resize_edges && window->surface->mapped) {
+        view->resize_serial = wlr_xdg_toplevel_set_size(view->xdg,
+            view->requested_width, view->requested_height);
+        view->resize_serial = wlr_xdg_toplevel_set_resizing(view->xdg, false);
+    } else {
+        view->resize_edges = 0;
+    }
+    wlr_cursor_set_xcursor(window->server->cursor, window->server->cursor_manager, "default");
+}
+
+static void start_client_interactive(struct x12_toplevel *view,
+                                     struct wlr_seat_client *client, uint32_t serial,
+                                     uint32_t edges)
+{
+    struct wlr_seat *seat = view->window.server->seat;
+    struct wlr_surface *focus = seat->pointer_state.focused_surface;
+    if (client->seat != seat || wlr_seat_pointer_has_grab(seat) || !focus ||
+        wlr_surface_get_root_surface(focus) != view->window.surface ||
+        !wlr_seat_validate_pointer_grab_serial(seat, focus, serial))
+        return;
+
+    x12_window_begin_interactive(&view->window, edges, seat->pointer_state.grab_button);
+}
+
+static void request_move(struct wl_listener *listener, void *data)
+{
+    struct x12_toplevel *view = wl_container_of(listener, view, request_move);
+    struct wlr_xdg_toplevel_move_event *event = data;
+    start_client_interactive(view, event->seat, event->serial, 0);
+}
+
+static void request_resize(struct wl_listener *listener, void *data)
+{
+    struct x12_toplevel *view = wl_container_of(listener, view, request_resize);
+    struct wlr_xdg_toplevel_resize_event *event = data;
+    if (event->edges && xdg_toplevel_resize_edge_is_valid(event->edges, 1))
+        start_client_interactive(view, event->seat, event->serial, event->edges);
 }
 
 static void map(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_toplevel *view = wl_container_of(listener, view, map);
+    struct wlr_box geometry;
+    wlr_xdg_surface_get_geometry(view->xdg->base, &geometry);
+    bool bridged = x12_x11_bridge_window(view->window.server->x11, &view->window,
+        geometry.width, geometry.height, view->xdg->title, view->xdg->app_id);
     wlr_scene_node_set_enabled(&view->window.tree->node, true);
-    x12_window_focus(&view->window);
+    if (!bridged)
+        x12_window_focus(&view->window);
+}
+
+static void update_bridge_surface(struct x12_toplevel *view, bool fit)
+{
+    struct x12_xdg_scene *scene = view->xdg->base->data;
+    if (!scene)
+        return;
+    struct wlr_box geometry;
+    wlr_xdg_surface_get_geometry(view->xdg->base, &geometry);
+    struct wlr_box clip = {
+        .width = view->bridge_width + (geometry.x > 0 ? geometry.x : 0),
+        .height = view->bridge_height + (geometry.y > 0 ? geometry.y : 0),
+    };
+    wlr_scene_subsurface_tree_set_clip(&scene->tree->node,
+                                       fit ? &clip : NULL);
+}
+
+static int fit_bridge_frame(void *data)
+{
+    struct x12_toplevel *view = data;
+    if (!view->window.x11_proxy)
+        return 0;
+    if (!view->bridge_serial) {
+        update_bridge_surface(view, false);
+        return 0;
+    }
+    if (view->window.server->pointer_grab || view->window.server->interactive_window) {
+        wl_event_source_timer_update(view->bridge_fit_timer, 50);
+        return 0;
+    }
+
+    const struct wlr_xdg_surface *base = view->xdg->base;
+    if ((int32_t)(base->current.configure_serial - view->bridge_serial) < 0)
+        return 0;
+
+    view->bridge_serial = 0;
+    struct wlr_box geometry;
+    wlr_xdg_surface_get_geometry(view->xdg->base, &geometry);
+    if (geometry.width <= 0 || geometry.height <= 0 ||
+        (geometry.width == view->bridge_width && geometry.height == view->bridge_height)) {
+        update_bridge_surface(view, false);
+        return 0;
+    }
+
+    view->fitted_width = geometry.width;
+    view->fitted_height = geometry.height;
+    x12_x11_resize_bridged_window(&view->window, geometry.width, geometry.height);
+    /* Restore natural sizing even if the WM declines the correction. */
+    wl_event_source_timer_update(view->bridge_fit_timer, 100);
+    return 0;
 }
 
 static void unmap(struct wl_listener *listener, void *data)
@@ -98,6 +305,11 @@ static void unmap(struct wl_listener *listener, void *data)
     (void)data;
     struct x12_toplevel *view = wl_container_of(listener, view, unmap);
     x12_window_hide(&view->window);
+    x12_x11_unbridge_window(&view->window);
+    view->bridge_serial = 0;
+    view->fitted_width = view->fitted_height = 0;
+    if (view->bridge_fit_timer)
+        wl_event_source_timer_update(view->bridge_fit_timer, 0);
 }
 
 static struct wlr_box output_box(struct x12_toplevel *view)
@@ -118,7 +330,7 @@ static struct wlr_box output_box(struct x12_toplevel *view)
 static void configure_toplevel(struct x12_toplevel *view)
 {
     struct wlr_xdg_toplevel *xdg = view->xdg;
-    if (!xdg->base->initialized)
+    if (!xdg->base->initialized || view->window.x11_proxy)
         return;
 
     struct wlr_box box = output_box(view);
@@ -166,9 +378,20 @@ static void commit(struct wl_listener *listener, void *data)
         configure_toplevel(view);
     }
 
+    if (view->window.x11_proxy) {
+        if (view->bridge_serial)
+            update_bridge_surface(view, true);
+        if (view->bridge_fit_timer && view->bridge_serial &&
+            (int32_t)(xdg->base->current.configure_serial - view->bridge_serial) >= 0)
+            wl_event_source_timer_update(view->bridge_fit_timer, 50);
+        return;
+    }
     struct wlr_scene_node *node = &view->window.tree->node;
     bool covers = xdg->current.fullscreen || xdg->current.maximized;
     if (covers) {
+        if (view->window.server->interactive_window == &view->window)
+            x12_window_end_interactive(view->window.server);
+        view->resize_edges = 0;
         if (!view->covers_output) {
             view->normal_x = node->x;
             view->normal_y = node->y;
@@ -177,6 +400,21 @@ static void commit(struct wl_listener *listener, void *data)
         wlr_scene_node_set_position(node, box.x, box.y);
     } else if (view->covers_output) {
         wlr_scene_node_set_position(node, view->normal_x, view->normal_y);
+    } else if (view->resize_edges) {
+        /* Position left/top edges using the size the client actually committed. */
+        struct wlr_box geometry;
+        wlr_xdg_surface_get_geometry(xdg->base, &geometry);
+        struct wlr_box initial = view->grab_geometry;
+        int x = initial.x, y = initial.y;
+        if (view->resize_edges & WLR_EDGE_LEFT)
+            x += initial.width - geometry.width;
+        if (view->resize_edges & WLR_EDGE_TOP)
+            y += initial.height - geometry.height;
+        wlr_scene_node_set_position(node, x, y);
+        if (view->window.server->interactive_window != &view->window &&
+            (int32_t)(xdg->base->current.configure_serial - view->resize_serial) >= 0) {
+            view->resize_edges = 0;
+        }
     }
     view->covers_output = covers;
 }
@@ -186,6 +424,7 @@ static void destroy(struct wl_listener *listener, void *data)
     (void)data;
     struct x12_toplevel *view = wl_container_of(listener, view, destroy);
     x12_window_hide(&view->window);
+    x12_x11_unbridge_window(&view->window);
     wl_list_remove(&view->map.link);
     wl_list_remove(&view->unmap.link);
     wl_list_remove(&view->commit.link);
@@ -193,8 +432,61 @@ static void destroy(struct wl_listener *listener, void *data)
     wl_list_remove(&view->maximize.link);
     wl_list_remove(&view->fullscreen.link);
     wl_list_remove(&view->layout_change.link);
+    wl_list_remove(&view->request_move.link);
+    wl_list_remove(&view->request_resize.link);
+    wl_list_remove(&view->title.link);
     wlr_scene_node_destroy(&view->window.tree->node);
+    if (view->bridge_fit_timer)
+        wl_event_source_remove(view->bridge_fit_timer);
+    if (view->resize_configure_timer)
+        wl_event_source_remove(view->resize_configure_timer);
     free(view);
+}
+
+static void configure_size(struct x12_window *window, int width, int height)
+{
+    struct x12_toplevel *view = wl_container_of(window, view, window);
+    uint32_t serial = wlr_xdg_toplevel_set_size(view->xdg, width, height);
+    if (width == view->fitted_width && height == view->fitted_height) {
+        view->bridge_serial = 0;
+        view->fitted_width = view->fitted_height = 0;
+        update_bridge_surface(view, false);
+        return;
+    }
+
+    view->fitted_width = view->fitted_height = 0;
+    view->bridge_width = width;
+    view->bridge_height = height;
+    view->bridge_serial = serial;
+    if (!view->bridge_fit_timer)
+        view->bridge_fit_timer = wl_event_loop_add_timer(
+            wl_display_get_event_loop(window->server->display), fit_bridge_frame, view);
+    if (view->bridge_fit_timer) {
+        update_bridge_surface(view, true);
+        wl_event_source_timer_update(view->bridge_fit_timer, 50);
+    }
+}
+
+static void close_window(struct x12_window *window)
+{
+    struct x12_toplevel *view = wl_container_of(window, view, window);
+    wlr_xdg_toplevel_send_close(view->xdg);
+}
+
+static void title_changed(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    struct x12_toplevel *view = wl_container_of(listener, view, title);
+    x12_x11_update_window_title(&view->window, view->xdg->title);
+}
+
+static void new_decoration(struct wl_listener *listener, void *data)
+{
+    struct x12_server *server = wl_container_of(listener, server, new_decoration);
+    struct wlr_xdg_toplevel_decoration_v1 *decoration = data;
+    wlr_xdg_toplevel_decoration_v1_set_mode(decoration,
+        x12_x11_has_wm(server->x11) ? WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE :
+                                     WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
 }
 
 static void new_toplevel(struct wl_listener *listener, void *data)
@@ -215,7 +507,16 @@ static void new_toplevel(struct wl_listener *listener, void *data)
         return;
     }
     view->xdg = xdg;
+    view->resize_configure_timer = wl_event_loop_add_timer(
+        wl_display_get_event_loop(server->display), send_resize_configure, view);
     view->window.activate = activate;
+    view->window.configure_size = configure_size;
+    view->window.close = close_window;
+    view->title.notify = title_changed;
+    wl_signal_add(&xdg->events.set_title, &view->title);
+    view->window.begin_interactive = begin_interactive;
+    view->window.update_interactive = update_interactive;
+    view->window.end_interactive = end_interactive;
     view->map.notify = map;
     view->unmap.notify = unmap;
     view->commit.notify = commit;
@@ -223,6 +524,10 @@ static void new_toplevel(struct wl_listener *listener, void *data)
     view->maximize.notify = maximize;
     view->fullscreen.notify = fullscreen;
     view->layout_change.notify = layout_change;
+    view->request_move.notify = request_move;
+    view->request_resize.notify = request_resize;
+    wl_signal_add(&xdg->events.request_move, &view->request_move);
+    wl_signal_add(&xdg->events.request_resize, &view->request_resize);
     wl_signal_add(&xdg->events.request_maximize, &view->maximize);
     wl_signal_add(&xdg->events.request_fullscreen, &view->fullscreen);
     wl_signal_add(&server->layout->events.change, &view->layout_change);
@@ -235,8 +540,12 @@ static void new_toplevel(struct wl_listener *listener, void *data)
 bool x12_wayland_init(struct x12_server *server)
 {
     struct wlr_xdg_shell *shell = wlr_xdg_shell_create(server->display, 5);
-    if (!shell)
+    struct wlr_xdg_decoration_manager_v1 *decorations =
+        wlr_xdg_decoration_manager_v1_create(server->display);
+    if (!shell || !decorations)
         return false;
+    server->new_decoration.notify = new_decoration;
+    wl_signal_add(&decorations->events.new_toplevel_decoration, &server->new_decoration);
     server->new_toplevel.notify = new_toplevel;
     wl_signal_add(&shell->events.new_toplevel, &server->new_toplevel);
     server->new_popup.notify = new_popup;

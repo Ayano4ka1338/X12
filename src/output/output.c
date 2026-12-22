@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "../server/server.h"
+#include "../x11/server.h"
 #include <stdlib.h>
 #include <time.h>
 #include <wlr/backend/session.h>
@@ -30,6 +31,7 @@ static void frame(struct wl_listener *listener, void *data)
     struct x12_output *output = wl_container_of(listener, output, frame);
     if (output->server->session && !output->server->session->active)
         return;
+    x12_x11_flush_pixels(output->server->x11);
     if (wlr_scene_output_commit(output->scene, NULL)) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);

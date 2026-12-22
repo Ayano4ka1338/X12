@@ -41,7 +41,10 @@ Click an exposed part of a window to raise it and give it keyboard focus.
 The prototype supports software compositing, XDG popups, maximization and fullscreen.
 Wayland clients can exchange regular clipboard and primary selection contents.
 They can use `wp_presentation` to receive feedback from the output backend. On the nested X11 path, wlroots schedules frames through X Present.
-Physical display synchronization depends on the parent display stack.
+X12 submits frames through the normal wlroots output frame callback without
+requesting asynchronous page flips. Direct DRM can synchronize presentation
+to the physical output. For nested sessions, the parent display server
+controls final presentation to the monitor.
 ## Direct launch from a Linux TTY
 
 Log in on an active VT (for example, switch with Ctrl+Alt+F2) and run
@@ -137,6 +140,12 @@ output and its mode. If the card opens but atomic modesetting fails, add
 
 ## Native X11
 
+When an X11 window is resized, X12 retains the overlapping pixels and
+initializes newly exposed pixels from the window background. Clients with
+bit gravity receive Expose events only for the newly exposed regions.
+Client drawing is available on the next normal output frame.
+
+
 Start both protocols in the same process with:
 
 ```sh
@@ -215,6 +224,10 @@ i3 4.24 tiled two native X11 demo clients in one workspace and changed their
 focus through the X11 API. This config avoids core fonts and titlebar rendering.
 Standard i3 decoration drawing and shortcut grabs need additional X11 support.
 Set `X12_X11_DEBUG=1` when starting X12 to log X11 protocol errors.
+
+The experimental native SYNC 3.1 counter, alarm, and fence handlers can be
+activated with `X12_X11_SYNC=1`. They are disabled by default while
+window-manager resize acknowledgement timeouts are being investigated.
 
 With i3 running, open Xeyes on the native X11 display and Foot on the
 Wayland socket reported by the same X12 process:

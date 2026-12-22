@@ -104,7 +104,7 @@ bool x11_atom_intern(struct x11_atoms *atoms, const char *name, size_t length,
     for (uint32_t atom = 1; atom <= XA_LAST_PREDEFINED + atoms->count; ++atom) {
         size_t known_length;
         const char *known = x11_atom_name(atoms, atom, &known_length);
-        if (known_length == length && memcmp(known, name, length) == 0) {
+        if (known && known_length == length && memcmp(known, name, length) == 0) {
             *id = atom;
             return true;
         }

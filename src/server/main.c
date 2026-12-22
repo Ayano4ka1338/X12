@@ -268,6 +268,7 @@ int main(int argc, char **argv)
 
     if (enable_x11) {
         x11 = x12_x11_create(&server);
+        server.x11 = x11;
         if (!x11) {
             fputs("x12: could not create X11 sockets in /tmp/.X11-unix\n", stderr);
             goto cleanup;

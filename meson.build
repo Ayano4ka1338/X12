@@ -1,5 +1,5 @@
 project('x12', 'c', version: '0.3.0',
-  default_options: ['c_std=c17', 'warning_level=3'])
+  default_options: ['c_std=c17', 'warning_level=3', 'buildtype=debugoptimized'])
 
 wayland_server = dependency('wayland-server', version: '>=1.23')
 wayland_protocols = dependency('wayland-protocols')

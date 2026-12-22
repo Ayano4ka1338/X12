@@ -8,6 +8,7 @@
 struct x12_server {
     struct wl_display *display;
     struct wlr_backend *backend;
+    struct x12_x11 *x11;
     struct wlr_session *session;
     struct wlr_renderer *renderer;
     struct wlr_allocator *allocator;
@@ -19,13 +20,15 @@ struct x12_server {
     struct wlr_xcursor_manager *cursor_manager;
     struct x12_window *focused, *pointer_grab, *keyboard_grab, *pointer_hover;
     unsigned pointer_grab_buttons;
+    struct x12_window *interactive_window;
+    uint32_t interactive_button;
     double pointer_grab_x, pointer_grab_y;
     double scroll_remainder[2];
     unsigned next_window;
     unsigned output_count;
     unsigned pointer_count;
     struct wl_list keyboards;
-    struct wl_listener backend_destroy, new_output, new_toplevel, new_popup, new_input;
+    struct wl_listener backend_destroy, new_output, new_toplevel, new_popup, new_input, new_decoration;
     struct wl_listener motion, absolute, button, axis, frame, request_cursor;
     struct wl_listener request_selection, request_primary_selection;
 };
