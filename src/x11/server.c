@@ -66,7 +66,7 @@ struct x12_x11 {
     struct x11_bitmap_font fonts[X11_FONT_COUNT];
     struct xkb_keymap *default_keymap;
     struct x12_server *compositor;
-    struct x11_client *keyboard_grab_owner;
+    struct x11_client *keyboard_grab_owner, *server_grab_owner;
     struct x11_window *root_grab_window;
     struct x11_key_grab *key_grabs;
     uint32_t keyboard_grab_time;
@@ -274,7 +274,7 @@ static struct x11_window *first_child(struct x11_window *window)
     return NULL;
 }
 
-static void window_destroy(struct x11_window *window)
+static void destroy_window_tree(struct x11_window *window, bool notify_unmap)
 {
     for (size_t i = 0; i < X11_MAX_KEY_GRABS; ++i) {
         if (window->owner->server->key_grabs[i].window == window->id)
@@ -282,6 +282,9 @@ static void window_destroy(struct x11_window *window)
     }
     release_pointer_grab(window);
     hide_window(window);
+    if (notify_unmap && window->mapped)
+        structure_event(window, UnmapNotify);
+    window->mapped = false;
     for (size_t i = 0; i < 64; ++i) {
         struct x11_selection *selection = &window->owner->server->selections[i];
         if (selection->owner == window) {
@@ -291,9 +294,7 @@ static void window_destroy(struct x11_window *window)
     }
     struct x11_window *child;
     while ((child = first_child(window)))
-        window_destroy(child);
-    if (window->mapped)
-        structure_event(window, UnmapNotify);
+        destroy_window_tree(child, false);
     structure_event(window, DestroyNotify);
     clear_window_pixels(window);
     pixmap_unref(window->background_tile);
@@ -302,6 +303,11 @@ static void window_destroy(struct x11_window *window)
     wl_list_remove(&window->link);
     window->owner->server->window_count--;
     free(window);
+}
+
+static void window_destroy(struct x11_window *window)
+{
+    destroy_window_tree(window, true);
 }
 
 static void reparent_window(struct x11_window *window, struct x11_window *parent,
@@ -351,9 +357,38 @@ static void pixmap_release_id(struct x11_pixmap *pixmap)
     pixmap_unref(pixmap);
 }
 
+static void client_destroy(struct x11_client *client);
+
+static bool client_requests_allowed(const struct x11_client *client)
+{
+    return !client->server->server_grab_owner || client->server->server_grab_owner == client;
+}
+
+static void update_client_interest(struct x11_client *client)
+{
+    if (client->source)
+        wl_event_source_fd_update(client->source,
+            client->output_sent < client->output_size ? WL_EVENT_WRITABLE :
+            client_requests_allowed(client) ? WL_EVENT_READABLE : 0);
+}
+
+static void set_server_grab(struct x12_x11 *server, struct x11_client *owner)
+{
+    server->server_grab_owner = owner;
+    struct x11_client *client, *next;
+    wl_list_for_each_safe(client, next, &server->clients, link) {
+        if (!owner && !client->source && !client->closing)
+            client_destroy(client);
+        else
+            update_client_interest(client);
+    }
+}
+
 static void client_destroy(struct x11_client *client)
 {
     client->closing = true;
+    if (client->server->server_grab_owner == client)
+        set_server_grab(client->server, NULL);
     if (client->server->root_grab_window &&
         client->server->root_grab_window->active_grab.client == client)
         release_pointer_grab(client->server->root_grab_window);
@@ -407,7 +442,8 @@ static void client_destroy(struct x11_client *client)
     client->server->slots &= ~(UINT32_C(1) << client->slot);
     client->server->client_count--;
     wl_list_remove(&client->link);
-    wl_event_source_remove(client->source);
+    if (client->source)
+        wl_event_source_remove(client->source);
     close(client->fd);
     free(client);
 }
@@ -574,7 +610,7 @@ static void pixel_color(uint32_t pixel, float color[4])
 
 static uint8_t *queue_event(struct x11_client *client, uint8_t type)
 {
-    if (client->closing)
+    if (client->closing || !client->source)
         return NULL;
     if (sizeof(client->output) - client->output_size < 32 && client->output_sent) {
         size_t pending = client->output_size - client->output_sent;
@@ -697,6 +733,13 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
         if (detail <= 3)
             state ^= Button1Mask << (detail - 1);
         break;
+    case X12_POINTER_SCROLL:
+        detail = event->code;
+        type = event->pressed ? ButtonPress : ButtonRelease;
+        mask = event->pressed ? ButtonPressMask : ButtonReleaseMask;
+        if (!event->pressed && detail <= 5)
+            state |= Button1Mask << (detail - 1);
+        break;
     case X12_POINTER_ENTER:
     case X12_POINTER_LEAVE:
         type = event->kind == X12_POINTER_ENTER ? EnterNotify : LeaveNotify;
@@ -813,7 +856,8 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
     }
     uint32_t event_child = None;
     if (!grab.client && (event->kind == X12_POINTER_BUTTON ||
-                         event->kind == X12_POINTER_MOTION)) {
+                         event->kind == X12_POINTER_MOTION ||
+                         event->kind == X12_POINTER_SCROLL)) {
         while (window->parent && !(window_event_mask(window) & mask)) {
             mask &= ~window->dont_propagate;
             if (!mask)
@@ -2467,8 +2511,8 @@ static void cursor_request(struct x11_client *client, uint8_t opcode)
             request_error(client, opcode, BadMatch, 0);
             return;
         }
-        if (get16(client, in + 28) >= bitmap->width ||
-            get16(client, in + 30) >= bitmap->height) {
+        if (get16(client, in + 28) > bitmap->width ||
+            get16(client, in + 30) > bitmap->height) {
             request_error(client, opcode, BadMatch, 0);
             return;
         }
@@ -2734,6 +2778,12 @@ static void property_request(struct x11_client *client, uint8_t opcode, size_t s
             return;
         }
         if (bytes > X11_MAX_PROPERTY_BYTES) {
+            if (client->server->debug) {
+                size_t name_length;
+                const char *name = x11_atom_name(&client->server->atoms, atom, &name_length);
+                fprintf(stderr, "x12: property %.*s exceeds size limit (%llu bytes)\n",
+                        (int)name_length, name, (unsigned long long)bytes);
+            }
             request_error(client, opcode, BadAlloc, 0);
             return;
         }
@@ -2750,10 +2800,23 @@ static void property_request(struct x11_client *client, uint8_t opcode, size_t s
         }
         int error = x11_property_change(properties, atom, type, format, mode, value, bytes);
         free(swapped);
-        if (error != Success)
+        if (error != Success) {
+            if (error == BadAlloc && client->server->debug) {
+                size_t name_length;
+                const char *name = x11_atom_name(&client->server->atoms, atom, &name_length);
+                size_t stored = 0;
+                struct x11_property *entry;
+                wl_list_for_each(entry, properties, link)
+                    stored += entry->size;
+                fprintf(stderr, "x12: ChangeProperty window=%#x atom=%.*s request=%llu bytes "
+                        "existing=%d properties/%zu bytes mode=%u\n",
+                        id, (int)name_length, name, (unsigned long long)bytes,
+                        wl_list_length(properties), stored, mode);
+            }
             request_error(client, opcode, error, 0);
-        else
+        } else {
             property_notify(client->server, window, atom, PropertyNewValue);
+        }
         return;
     }
 
@@ -2966,6 +3029,52 @@ static void key_grab_request(struct x11_client *client, uint8_t opcode)
         .modifiers = modifiers,
         .keycode = keycode,
     };
+}
+
+static void warp_pointer(struct x11_client *client)
+{
+    const uint8_t *in = client->input;
+    uint32_t src_id = get32(client, in + 4), dst_id = get32(client, in + 8);
+    struct x11_window *src = find_window(client->server, src_id);
+    struct x11_window *dst = find_window(client->server, dst_id);
+    bool valid_src = src || src_id == None || src_id == X11_ROOT;
+    bool valid_dst = dst || dst_id == None || dst_id == X11_ROOT;
+    if (!valid_src || !valid_dst) {
+        request_error(client, X_WarpPointer, BadWindow, !valid_src ? src_id : dst_id);
+        return;
+    }
+
+    struct x12_server *server = client->server->compositor;
+    struct wlr_cursor *cursor = server->cursor;
+    if (src_id != None) {
+        if (src && !window_viewable(src))
+            return;
+        int sx = 0, sy = 0;
+        if (src)
+            wlr_scene_node_coords(&src->view.tree->node, &sx, &sy);
+        int width = src ? src->width : X11_WIDTH;
+        int height = src ? src->height : X11_HEIGHT;
+        int left = (int16_t)get16(client, in + 12), top = (int16_t)get16(client, in + 14);
+        int w = get16(client, in + 16), h = get16(client, in + 18);
+        double x = cursor->x - sx, y = cursor->y - sy;
+        if (x < 0 || y < 0 || x >= width || y >= height ||
+            x < left || y < top || (w && x >= left + w) || (h && y >= top + h))
+            return;
+    }
+
+    int dx = 0, dy = 0;
+    if (dst)
+        wlr_scene_node_coords(&dst->view.tree->node, &dx, &dy);
+    double x = (dst_id == None ? cursor->x : dx) + (int16_t)get16(client, in + 20);
+    double y = (dst_id == None ? cursor->y : dy) + (int16_t)get16(client, in + 22);
+    if (cursor->x == x && cursor->y == y)
+        return;
+    wlr_cursor_warp_closest(cursor, NULL, x, y);
+
+    struct timespec now = {0};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint32_t time = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    x12_pointer_motion(server, time);
 }
 
 static void translate_coordinates(struct x11_client *client)
@@ -3670,6 +3779,18 @@ static void request(struct x11_client *client, size_t size)
             return;
         }
         break;
+    case X_GetPointerMapping:
+        if (size == 4) {
+            uint8_t *out = packet(client, 1);
+            out[1] = 9;
+            put32(client, out + 4, 3);
+            memset(out + 32, 0, 12);
+            for (unsigned i = 0; i < 9; ++i)
+                out[32 + i] = i + 1;
+            client->output_size = 44;
+            return;
+        }
+        break;
     case X_GetKeyboardMapping:
     case X_GetModifierMapping:
         if (size == (opcode == X_GetKeyboardMapping ? 8 : 4)) {
@@ -3720,8 +3841,13 @@ static void request(struct x11_client *client, size_t size)
         break;
     case X_GrabServer:
     case X_UngrabServer:
-        if (size == 4)
+        if (size == 4) {
+            if (opcode == X_GrabServer)
+                set_server_grab(client->server, client);
+            else if (client->server->server_grab_owner == client)
+                set_server_grab(client->server, NULL);
             return;
+        }
         break;
     case X_GrabPointer:
     case X_UngrabPointer:
@@ -3762,6 +3888,12 @@ static void request(struct x11_client *client, size_t size)
             if (volume < -100 || volume > 100)
                 request_error(client, opcode, BadValue, (uint32_t)volume);
             /* The nested output has no audible bell device. */
+            return;
+        }
+        break;
+    case X_WarpPointer:
+        if (size == 24) {
+            warp_pointer(client);
             return;
         }
         break;
@@ -4181,7 +4313,8 @@ static int read_message(struct x11_client *client)
 static int client_ready(int fd, uint32_t mask, void *data)
 {
     struct x11_client *client = data;
-    if (mask & WL_EVENT_ERROR)
+    if ((mask & WL_EVENT_ERROR) ||
+        (!client_requests_allowed(client) && (mask & WL_EVENT_HANGUP)))
         goto disconnect;
 
     for (unsigned processed = 0; processed < 32; ++processed) {
@@ -4199,6 +4332,8 @@ static int client_ready(int fd, uint32_t mask, void *data)
             }
         }
         client->output_sent = client->output_size = 0;
+        if (!client_requests_allowed(client))
+            break;
         if (client->closing)
             goto disconnect;
         int result = read_message(client);
@@ -4207,12 +4342,16 @@ static int client_ready(int fd, uint32_t mask, void *data)
         if (result == 0)
             break;
     }
-    wl_event_source_fd_update(client->source,
-        client->output_size ? WL_EVENT_WRITABLE : WL_EVENT_READABLE);
+    update_client_interest(client);
     return 0;
 
 disconnect:
-    client_destroy(client);
+    if (!client_requests_allowed(client)) {
+        wl_event_source_remove(client->source);
+        client->source = NULL;
+    } else {
+        client_destroy(client);
+    }
     return 0;
 }
 
@@ -4250,7 +4389,7 @@ static int listener_ready(int fd, uint32_t mask, void *data)
         while (server->slots & (UINT32_C(1) << client->slot))
             client->slot++;
         client->source = wl_event_loop_add_fd(server->loop, client_fd,
-                                              WL_EVENT_READABLE, client_ready, client);
+            client_requests_allowed(client) ? WL_EVENT_READABLE : 0, client_ready, client);
         if (!client->source) {
             close(client_fd);
             free(client);
@@ -4351,6 +4490,7 @@ void x12_x11_destroy(struct x12_x11 *server)
 {
     if (!server)
         return;
+    server->server_grab_owner = NULL;
     struct x11_client *client, *next;
     wl_list_for_each_safe(client, next, &server->clients, link)
         client_destroy(client);

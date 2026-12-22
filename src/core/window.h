@@ -8,6 +8,7 @@ enum x12_input_kind {
     X12_POINTER_ENTER,
     X12_POINTER_LEAVE,
     X12_POINTER_BUTTON,
+    X12_POINTER_SCROLL,
     X12_KEYBOARD_KEY,
 };
 

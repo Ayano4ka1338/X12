@@ -82,7 +82,7 @@ static void deliver_input(struct x12_window *window, enum x12_input_kind kind,
     window->input(window, &event);
 }
 
-static void pointer_motion(struct x12_server *server, uint32_t time)
+void x12_pointer_motion(struct x12_server *server, uint32_t time)
 {
     struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
     if (pointer->button_count && !wlr_seat_pointer_has_grab(server->seat)) {
@@ -102,6 +102,7 @@ static void pointer_motion(struct x12_server *server, uint32_t time)
             if (server->pointer_hover)
                 deliver_input(server->pointer_hover, X12_POINTER_LEAVE, time, 0, false);
             server->pointer_hover = hover;
+            server->scroll_remainder[0] = server->scroll_remainder[1] = 0;
             if (hover)
                 deliver_input(hover, X12_POINTER_ENTER, time, 0, false);
         }
@@ -128,7 +129,7 @@ static void motion(struct wl_listener *listener, void *data)
     struct wlr_pointer_motion_event *event = data;
     wlr_cursor_move(server->cursor, &event->pointer->base,
                     event->delta_x, event->delta_y);
-    pointer_motion(server, event->time_msec);
+    x12_pointer_motion(server, event->time_msec);
 }
 
 static void absolute(struct wl_listener *listener, void *data)
@@ -136,7 +137,7 @@ static void absolute(struct wl_listener *listener, void *data)
     struct x12_server *server = wl_container_of(listener, server, absolute);
     struct wlr_pointer_motion_absolute_event *event = data;
     wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x, event->y);
-    pointer_motion(server, event->time_msec);
+    x12_pointer_motion(server, event->time_msec);
 }
 
 static void button(struct wl_listener *listener, void *data)
@@ -176,7 +177,7 @@ static void button(struct wl_listener *listener, void *data)
             server->pointer_grab = server->pointer_grab_buttons || window->explicit_pointer_grab ? window : NULL;
             deliver_input(window, X12_POINTER_BUTTON, event->time_msec, event->button, pressed);
             if (!server->pointer_grab)
-                pointer_motion(server, event->time_msec);
+                x12_pointer_motion(server, event->time_msec);
             return;
         }
 
@@ -195,13 +196,45 @@ static void button(struct wl_listener *listener, void *data)
         return;
     wlr_seat_pointer_notify_button(seat, event->time_msec, event->button, event->state);
     if (!pressed && !pointer->button_count)
-        pointer_motion(server, event->time_msec);
+        x12_pointer_motion(server, event->time_msec);
 }
 
 static void axis(struct wl_listener *listener, void *data)
 {
     struct x12_server *server = wl_container_of(listener, server, axis);
     struct wlr_pointer_axis_event *event = data;
+    struct wlr_seat *seat = server->seat;
+    if (!seat->pointer_state.button_count && !wlr_seat_pointer_has_grab(seat)) {
+        struct wlr_surface *surface = NULL;
+        double sx, sy;
+        struct x12_window *window = server->pointer_grab;
+        if (!window)
+            window = window_at(server, &surface, &sx, &sy);
+        if (window && window->input) {
+            bool vertical = event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL;
+            double *remainder = &server->scroll_remainder[vertical ? 0 : 1];
+            if (!event->delta && !event->delta_discrete) {
+                *remainder = 0;
+                return;
+            }
+            /* Translate a wheel detent or about 15 units of smooth motion to one click. */
+            *remainder += event->delta_discrete ?
+                (double)event->delta_discrete / WLR_POINTER_AXIS_DISCRETE_STEP : event->delta / 15.0;
+            if (*remainder > 32)
+                *remainder = 32;
+            else if (*remainder < -32)
+                *remainder = -32;
+            while (*remainder >= 1 || *remainder <= -1) {
+                bool positive = *remainder > 0;
+                uint32_t button = vertical ? (positive ? 5 : 4) : (positive ? 7 : 6);
+                *remainder += positive ? -1 : 1;
+                deliver_input(window, X12_POINTER_SCROLL, event->time_msec, button, true);
+                deliver_input(window, X12_POINTER_SCROLL, event->time_msec, button, false);
+            }
+            return;
+        }
+    }
+    server->scroll_remainder[0] = server->scroll_remainder[1] = 0;
     wlr_seat_pointer_notify_axis(server->seat, event->time_msec, event->orientation,
         event->delta, event->delta_discrete, event->source, event->relative_direction);
 }

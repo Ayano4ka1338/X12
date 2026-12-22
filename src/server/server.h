@@ -20,6 +20,7 @@ struct x12_server {
     struct x12_window *focused, *pointer_grab, *keyboard_grab, *pointer_hover;
     unsigned pointer_grab_buttons;
     double pointer_grab_x, pointer_grab_y;
+    double scroll_remainder[2];
     unsigned next_window;
     unsigned output_count;
     unsigned pointer_count;
@@ -31,6 +32,7 @@ struct x12_server {
 
 bool x12_output_init(struct x12_server *server);
 bool x12_input_init(struct x12_server *server);
+void x12_pointer_motion(struct x12_server *server, uint32_t time);
 bool x12_wayland_init(struct x12_server *server);
 
 #endif

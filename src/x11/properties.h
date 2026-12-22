@@ -6,9 +6,9 @@
 #include <wayland-util.h>
 
 enum {
-    X11_MAX_PROPERTIES = 32,
-    X11_MAX_PROPERTY_BYTES = 64 * 1024,
-    X11_MAX_WINDOW_PROPERTY_BYTES = 128 * 1024,
+    X11_MAX_PROPERTIES = 128,
+    X11_MAX_PROPERTY_BYTES = 256 * 1024,
+    X11_MAX_WINDOW_PROPERTY_BYTES = 512 * 1024,
 };
 
 struct x11_property {
