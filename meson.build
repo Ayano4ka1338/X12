@@ -48,4 +48,3 @@ executable('x12',
   install: true)
 
 install_data('startx12', install_dir: get_option('bindir'), install_mode: 'rwxr-xr-x')
-install_data('x12.desktop', install_dir: get_option('datadir') / 'applications')
