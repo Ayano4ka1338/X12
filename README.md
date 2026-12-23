@@ -64,7 +64,8 @@ Meson build or an installed X12 executable:
 ./startx12 --xephyr --terminal jwm
 ```
 
-The desktop aliases start an independent D-Bus session. Other commands accept
+The Bash launcher starts desktop aliases in an independent D-Bus session.
+For existing labwc XML configurations, it uses Perl with `XML::LibXML`. Other commands accept
 arguments directly. X12 exits when the selected session exits. Without a
 session argument, X12 runs until stopped. Use `--wayland` to disable native X11,
 `--headless` for a virtual output, or `--help` for the full launcher options.

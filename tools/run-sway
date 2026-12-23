@@ -3,7 +3,9 @@
 import argparse
 import os
 from pathlib import Path
-import runpy
+import secrets
+import select
+import struct
 import shutil
 import signal
 import subprocess
@@ -12,9 +14,40 @@ import tempfile
 import time
 
 
-launcher = runpy.run_path(str(Path(__file__).resolve().parents[1] / "startx12"))
-wait_readable = launcher["wait_readable"]
-start_xephyr = launcher["start_xephyr"]
+def wait_readable(fd, description, timeout=10):
+    if not select.select([fd], [], [], timeout)[0]:
+        raise RuntimeError(f"Timed out waiting for {description}")
+
+
+def write_authority(path, number, cookie):
+    fields = (b"", number.encode(), b"MIT-MAGIC-COOKIE-1", cookie)
+    with path.open("wb") as file:
+        file.write(struct.pack("!H", 65535))
+        for field in fields:
+            file.write(struct.pack("!H", len(field)))
+            file.write(field)
+
+
+def start_xephyr(start, environment, temporary, title="X12"):
+    authority = temporary / "Xauthority"
+    cookie = secrets.token_bytes(16)
+    write_authority(authority, "", cookie)
+    read_fd, write_fd = os.pipe()
+    try:
+        try:
+            start(["Xephyr", "-displayfd", str(write_fd), "-screen", "1024x768",
+                   "-display", title, "-nolisten", "tcp", "-auth", str(authority)],
+                  environment, pass_fds=(write_fd,))
+        finally:
+            os.close(write_fd)
+        wait_readable(read_fd, "Xephyr display")
+        number = os.read(read_fd, 32).decode().strip()
+    finally:
+        os.close(read_fd)
+    if not number.isdecimal():
+        raise RuntimeError("Xephyr exited before opening a display")
+    write_authority(authority, number, cookie)
+    return {**environment, "DISPLAY": ":" + number, "XAUTHORITY": str(authority)}
 
 
 def stage_environment():

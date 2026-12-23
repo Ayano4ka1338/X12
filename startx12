@@ -1,332 +1,312 @@
-#!/usr/bin/env python3
-"""Start X12 with an optional desktop session or application."""
-import argparse
-import os
-from pathlib import Path
-import shlex
-import secrets
-import select
-import re
-import time
-import signal
-import struct
-import subprocess
-import tempfile
-import xml.etree.ElementTree as ET
-import shutil
-import sys
+#!/usr/bin/env bash
+# Start X12 with an optional desktop session or application.
+set -euo pipefail
 
+usage() {
+    cat <<'HELP'
+Usage: startx12 [options] [session [arguments...]]
 
-SESSIONS = {
-    "xfce": ("xfce4-session", "XFCE", "x11"),
-    "xfce4": ("xfce4-session", "XFCE", "x11"),
-    "xfce4-session": ("xfce4-session", "XFCE", "x11"),
-    "openbox": ("openbox-session", "Openbox", "x11"),
-    "openbox-session": ("openbox-session", "Openbox", "x11"),
-    "i3": ("i3", "i3", "x11"),
-    "sway": ("sway", "sway", "wayland"),
-    "labwc": ("labwc", "labwc", "wayland"),
+  --x12 PATH          X12 executable
+  --tty               Direct DRM output
+  --headless          Virtual output
+  --xephyr            Run inside an authenticated Xephyr display
+  --grab-input        Capture Xephyr keyboard and mouse (Ctrl+Shift toggles)
+  --drm-device PATH   DRM device
+  --legacy-kms        Use legacy KMS
+  --builtin-seat      Use the built-in seat
+  --elogind           Use elogind
+  --debug             Enable debug logging
+  --wayland           Disable native X11
+  --terminal          Start xfce4-terminal
+  --nested-wayland    Export native X11 windows to a Wayland compositor
+  -h, --help          Show this help
+
+Desktop aliases: xfce, xfce4, xfce4-session, openbox, openbox-session,
+                 i3, sway, labwc
+HELP
 }
 
+fail() { printf 'startx12: %s\n' "$*" >&2; exit 1; }
+require_program() { command -v "$1" >/dev/null || fail "$1 is required on PATH"; }
 
-def wait_readable(fd, description, timeout=10):
-    if not select.select([fd], [], [], timeout)[0]:
-        raise RuntimeError(f"Timed out waiting for {description}")
+# X12 passes the session command to sh -c, so use portable shell quoting.
+quote_command() {
+    local argument
+    for argument in "$@"; do
+        printf "'%s' " "${argument//\'/\'\\\'\'}"
+    done
+}
 
+temporary=
+server_pid=
+xephyr_pid=
+cleanup() {
+    local pid attempt
+    for pid in "$server_pid" "$xephyr_pid"; do
+        [[ -n $pid ]] || continue
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -TERM "$pid" 2>/dev/null || true
+            for ((attempt=0; attempt<50; attempt++)); do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.1
+            done
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+        wait "$pid" 2>/dev/null || true
+    done
+    if [[ -n $temporary ]]; then rm -rf -- "$temporary"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
-def write_authority(path, number, cookie):
-    fields = (b"", number.encode(), b"MIT-MAGIC-COOKIE-1", cookie)
-    with path.open("wb") as file:
-        file.write(struct.pack("!H", 65535))
-        for field in fields:
-            file.write(struct.pack("!H", len(field)))
-            file.write(field)
+make_temporary() {
+    if [[ -z $temporary ]]; then
+        temporary=$(mktemp -d "${TMPDIR:-/tmp}/x12-launcher-XXXXXXXX")
+    fi
+}
 
+mode= override= drm_device= grab_input=false wayland=false terminal=false nested=false
+server_options=()
+while (($#)); do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        --tty|--headless|--xephyr)
+            [[ -z $mode || $mode == "$1" ]] || fail 'choose only one output mode'
+            mode=$1 ;;
+        --x12|--drm-device)
+            (($# >= 2)) || fail "$1 requires a value"
+            if [[ $1 == --x12 ]]; then override=$2; else drm_device=$2; fi
+            shift ;;
+        --x12=*) override=${1#*=} ;;
+        --drm-device=*) drm_device=${1#*=} ;;
+        --legacy-kms|--builtin-seat|--elogind|--debug) server_options+=("$1") ;;
+        --grab-input) grab_input=true ;;
+        --wayland) wayland=true ;;
+        --terminal) terminal=true ;;
+        --nested-wayland) nested=true ;;
+        --) shift; break ;;
+        -*) fail "unknown option: $1" ;;
+        *) break ;;
+    esac
+    shift
+done
 
-def start_xephyr(start, environment, temporary, title="X12"):
-    authority = temporary / "Xauthority"
-    cookie = secrets.token_bytes(16)
-    write_authority(authority, "", cookie)
-    read_fd, write_fd = os.pipe()
-    try:
-        try:
-            start(["Xephyr", "-displayfd", str(write_fd), "-screen", "1024x768",
-                   "-display", title, "-nolisten", "tcp", "-auth", str(authority)],
-                  environment, pass_fds=(write_fd,))
-        finally:
-            os.close(write_fd)
-        wait_readable(read_fd, "Xephyr display")
-        number = os.read(read_fd, 32).decode().strip()
-    finally:
-        os.close(read_fd)
-    if not number.isdecimal():
-        raise RuntimeError("Xephyr exited before opening a display")
-    write_authority(authority, number, cookie)
-    return {**environment, "DISPLAY": ":" + number, "XAUTHORITY": str(authority)}
+if $grab_input; then
+    [[ $mode == --xephyr ]] || fail '--grab-input requires --xephyr'
+    require_program xdotool
+fi
+if [[ $mode == --xephyr ]]; then
+    [[ -n ${DISPLAY:-} ]] || fail '--xephyr requires a parent X11 display'
+    require_program Xephyr
+fi
 
+launcher_dir=$(dirname "$(realpath -- "${BASH_SOURCE[0]}")")
+if [[ -n $override ]]; then
+    server=$(command -v -- "$override") || fail "X12 executable not found: $override"
+elif [[ -x $launcher_dir/build/x12 ]]; then
+    server=$launcher_dir/build/x12
+elif [[ -x $launcher_dir/x12 ]]; then
+    server=$launcher_dir/x12
+else
+    server=$(command -v x12) || fail 'X12 executable not found; build with meson compile -C build or install X12'
+fi
+command=("$server")
+if [[ $mode == --tty || $mode == --headless ]]; then command+=("$mode"); fi
+command+=("${server_options[@]}")
+if [[ -n $drm_device ]]; then command+=(--drm-device "$drm_device"); fi
 
-def run_with_xephyr(command, grab_input=False):
-    processes = []
+requested_nested=$nested
+session=${1:-}
+if (($#)); then shift; fi
+options=("$@")
+executable=$session
+desktop=
+protocol=x11
+case $session in
+    xfce|xfce4|xfce4-session) executable=xfce4-session; desktop=XFCE ;;
+    openbox|openbox-session) executable=openbox-session; desktop=Openbox ;;
+    i3) desktop=i3 ;;
+    sway|labwc) desktop=$session; protocol=wayland; nested=true ;;
+esac
+if [[ -z $desktop ]] && { $wayland || $nested; }; then protocol=wayland; fi
+if $wayland; then nested=false; fi
+if [[ -n $desktop ]] || $requested_nested; then
+    filtered=()
+    for option in "${options[@]}"; do
+        if [[ $option == --terminal ]]; then terminal=true; else filtered+=("$option"); fi
+    done
+    options=("${filtered[@]}")
+fi
+if $terminal; then require_program xfce4-terminal; command+=(--terminal); fi
+if $nested; then command+=(--nested-wayland); elif ! $wayland; then command+=(--x11); fi
 
-    def start(argv, environment, **kwargs):
-        process = subprocess.Popen(argv, env=environment, start_new_session=True, **kwargs)
-        processes.append(process)
-        return process
+# Preserve user Sway settings and disable its separate Xwayland server.
+sway_config() {
+    local base= option index
+    local -a rest=()
+    for ((index=0; index<${#options[@]}; index++)); do
+        option=${options[index]}
+        case $option in
+            -c|--config)
+                ((index+1 < ${#options[@]})) || fail "$option requires a file"
+                index=$((index+1)); base=${options[index]} ;;
+            --config=*) base=${option#*=} ;;
+            *) rest+=("$option") ;;
+        esac
+    done
+    if [[ -z $base ]]; then
+        for option in "${XDG_CONFIG_HOME:-$HOME/.config}/sway/config" "$HOME/.sway/config" /etc/sway/config; do
+            if [[ -f $option ]]; then base=$option; break; fi
+        done
+    fi
+    make_temporary
+    if [[ -n $base ]]; then
+        base=$(realpath -- "$base") || fail 'cannot resolve Sway config'
+        printf 'include "%s"\n' "${base//\"/\\\"}" > "$temporary/sway.conf"
+    else
+        : > "$temporary/sway.conf"
+    fi
+    printf 'xwayland disable\n' >> "$temporary/sway.conf"
+    options=(-c "$temporary/sway.conf" "${rest[@]}")
+}
 
-    def interrupted(*_):
-        raise KeyboardInterrupt
+# XML-aware editing preserves existing labwc settings and comments.
+labwc_config() {
+    local base= config_dir= option index
+    local -a rest=()
+    for ((index=0; index<${#options[@]}; index++)); do
+        option=${options[index]}
+        case $option in
+            -c|--config|-C|--config-dir)
+                ((index+1 < ${#options[@]})) || fail "$option requires a value"
+                index=$((index+1))
+                if [[ $option == -c || $option == --config ]]; then
+                    base=${options[index]}
+                else
+                    config_dir=${options[index]}; rest+=("$option" "$config_dir")
+                fi ;;
+            --config=*) base=${option#*=} ;;
+            --config-dir=*) config_dir=${option#*=}; rest+=("$option") ;;
+            *) rest+=("$option") ;;
+        esac
+    done
+    if [[ -z $base ]]; then
+        if [[ -n $config_dir ]]; then
+            [[ ! -f $config_dir/rc.xml ]] || base=$config_dir/rc.xml
+        else
+            for option in "${XDG_CONFIG_HOME:-$HOME/.config}/labwc/rc.xml" /etc/xdg/labwc/rc.xml; do
+                if [[ -f $option ]]; then base=$option; break; fi
+            done
+        fi
+    fi
+    make_temporary
+    if [[ -z $base ]]; then
+        printf '<labwc_config><core><xwaylandPersistence>no</xwaylandPersistence></core></labwc_config>\n' > "$temporary/rc.xml"
+    else
+        require_program perl
+        perl -MXML::LibXML -e '
+            my ($source, $destination) = @ARGV;
+            my $document = XML::LibXML->load_xml(location => $source, no_network => 1);
+            my $root = $document->documentElement;
+            my ($core) = $root->findnodes("./core");
+            $core ||= $root->appendChild($document->createElement("core"));
+            my ($persistence) = $core->findnodes("./xwaylandPersistence");
+            $persistence ||= $core->appendChild($document->createElement("xwaylandPersistence"));
+            $persistence->removeChildNodes;
+            $persistence->appendText("no");
+            $document->toFile($destination);
+        ' "$base" "$temporary/rc.xml" || fail 'cannot prepare labwc config (requires Perl XML::LibXML)'
+    fi
+    options=(-c "$temporary/rc.xml" "${rest[@]}")
+}
 
-    previous = signal.signal(signal.SIGTERM, interrupted)
-    try:
-        with tempfile.TemporaryDirectory(prefix="x12-xephyr-") as directory:
-            try:
-                host = dict(os.environ)
-                host.pop("WAYLAND_DISPLAY", None)
-                host.pop("WAYLAND_SOCKET", None)
-                title = f"X12 [{os.getpid()}]" if grab_input else "X12"
-                environment = start_xephyr(start, host, Path(directory), title)
-                server = start(command, environment)
-                if grab_input:
-                    # Allow the host window manager to finish mapping/reparenting Xephyr.
-                    time.sleep(0.5)
-                    try:
-                        window = subprocess.check_output(
-                            ["xdotool", "search", "--onlyvisible", "--name",
-                             "^Xephyr on " + re.escape(title) + r"\.[0-9]+"], env=host, text=True,
-                            timeout=5).splitlines()[0]
-                        subprocess.run(["xdotool", "windowfocus", "--sync", window,
-                                        "mousemove", "--window", window, "200", "200"],
-                                       env=host, check=True, timeout=5)
-                        for _ in range(10):
-                            current_title = subprocess.check_output(
-                                ["xdotool", "getwindowname", window], env=host, text=True, timeout=5)
-                            if "releases mouse and keyboard" in current_title:
-                                break
-                            subprocess.run(["xdotool", "key", "--window", window,
-                                            "ctrl+shift"], env=host, check=True, timeout=5)
-                            time.sleep(0.25)
-                        else:
-                            print("startx12: automatic capture failed; press Ctrl+Shift in Xephyr.",
-                                  file=sys.stderr)
-                    except (subprocess.SubprocessError, IndexError) as error:
-                        print(f"startx12: automatic capture failed ({error}); press Ctrl+Shift in Xephyr.",
-                              file=sys.stderr)
-                print("startx12: Ctrl+Shift toggles Xephyr mouse and keyboard capture.",
-                      file=sys.stderr)
-                while processes[0].poll() is None:
-                    try:
-                        return server.wait(timeout=0.25)
-                    except subprocess.TimeoutExpired:
-                        pass
-                return server.poll() if server.poll() is not None else 1
-            finally:
-                for process in reversed(processes):
-                    if process.poll() is None:
-                        process.terminate()
-                        try:
-                            process.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait()
-    except KeyboardInterrupt:
-        return 130
-    finally:
-        signal.signal(signal.SIGTERM, previous)
+if [[ -n $session ]]; then
+    if $wayland && [[ $protocol == x11 ]]; then fail "$session requires native X11"; fi
+    require_program "$executable"
+    environment=(env -u XAUTHORITY -u SESSION_MANAGER -u WAYLAND_SOCKET -u SWAYSOCK -u I3SOCK)
+    if [[ -n $desktop ]]; then
+        require_program dbus-run-session
+        environment+=(-u DBUS_SESSION_BUS_ADDRESS -u DBUS_SESSION_BUS_PID
+                      "XDG_CURRENT_DESKTOP=$desktop" "GDK_BACKEND=$protocol")
+        if [[ $protocol == wayland ]]; then environment+=(WLR_BACKENDS=wayland WLR_RENDERER=pixman); fi
+    fi
+    environment+=("XDG_SESSION_TYPE=$protocol")
+    if [[ -n $desktop ]]; then environment+=(dbus-run-session --); fi
+    if [[ $session == sway ]]; then sway_config; fi
+    if [[ $session == labwc ]] && $nested; then labwc_config; fi
+    command+=(--session "$(quote_command "${environment[@]}" "$executable" "${options[@]}")")
+fi
 
+# Write a FamilyWild MIT-MAGIC-COOKIE-1 record. Xephyr initially reads the
+# record with an empty display number; clients get the allocated number later.
+write_authority() {
+    local number=$1 length
+    printf -v length '%03o' "${#number}"
+    {
+        printf '\377\377\000\000\000'
+        printf '%b' "\\$length"
+        printf '%s' "$number"
+        printf '\000\022MIT-MAGIC-COOKIE-1\000\020'
+        cat "$temporary/cookie"
+    } > "$temporary/Xauthority"
+}
 
-def sway_bridge_config(directory, arguments, base=None):
-    # Only disable the external compositor's Xwayland; X12 discovers the socket itself.
-    options = list(arguments)
-    for index, option in enumerate(options):
-        if option in ("-c", "--config") and index + 1 < len(options):
-            base = Path(options[index + 1])
-            del options[index:index + 2]
-            break
-        if option.startswith("--config="):
-            base = Path(option.partition("=")[2])
-            del options[index]
-            break
-    if base is None:
-        config_home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-        base = next((p for p in (config_home / "sway/config", Path.home() / ".sway/config", Path("/etc/sway/config")) if p.is_file()), None)
-    config = directory / "sway.conf"
-    lines = []
-    if base is not None:
-        lines.append(f'include "{base.resolve()}"')
-    lines.append("xwayland disable")
-    config.write_text("\n".join(lines) + "\n")
-    return ["-c", str(config), *options]
+grab_xephyr_input() {
+    local window title attempt
+    sleep 0.5
+    window=$(timeout 5 xdotool search --onlyvisible --name "^Xephyr on X12 \\[$$\\]\.[0-9]+") || return 1
+    window=${window%%$'\n'*}
+    timeout 5 xdotool windowfocus --sync "$window" mousemove --window "$window" 200 200 || return 1
+    for ((attempt=0; attempt<10; attempt++)); do
+        title=$(timeout 5 xdotool getwindowname "$window") || return 1
+        [[ $title != *'releases mouse and keyboard'* ]] || return 0
+        timeout 5 xdotool key --window "$window" ctrl+shift || return 1
+        sleep 0.25
+    done
+    return 1
+}
 
+if [[ $mode == --xephyr ]]; then
+    make_temporary
+    head -c 16 /dev/urandom > "$temporary/cookie"
+    write_authority ''
+    mkfifo "$temporary/displayfd"
+    exec {display_fd}<> "$temporary/displayfd"
+    title=X12
+    if $grab_input; then title="X12 [$$]"; fi
+    unset WAYLAND_DISPLAY WAYLAND_SOCKET
+    setsid Xephyr -displayfd "$display_fd" -screen 1024x768 -display "$title" \
+        -nolisten tcp -auth "$temporary/Xauthority" &
+    xephyr_pid=$!
+    if ! IFS= read -r -t 10 -u "$display_fd" number || [[ ! $number =~ ^[0-9]+$ ]]; then
+        fail 'Xephyr did not open a display'
+    fi
+    exec {display_fd}>&-
+    write_authority "$number"
+    DISPLAY=":$number" XAUTHORITY="$temporary/Xauthority" setsid "${command[@]}" &
+    server_pid=$!
+    if $grab_input && ! grab_xephyr_input; then
+        printf 'startx12: automatic capture failed; press Ctrl+Shift in Xephyr.\n' >&2
+    fi
+    printf 'startx12: Ctrl+Shift toggles Xephyr mouse and keyboard capture.\n' >&2
+    while kill -0 "$server_pid" 2>/dev/null && kill -0 "$xephyr_pid" 2>/dev/null; do
+        sleep 0.25
+    done
+    if ! kill -0 "$server_pid" 2>/dev/null; then
+        status=0
+        wait "$server_pid" || status=$?
+        server_pid=
+        exit "$status"
+    fi
+    wait "$xephyr_pid" || true
+    xephyr_pid=
+    exit 1
+fi
 
-def labwc_session_config(directory, arguments):
-    """Keep a distribution labwc's own Xwayland lazy, preserving user settings."""
-    options = list(arguments)
-    base = None
-    config_dir = None
-    index = 0
-    while index < len(options):
-        option = options[index]
-        if option in ("-c", "--config") and index + 1 < len(options):
-            base = Path(options[index + 1])
-            del options[index:index + 2]
-            continue
-        if option.startswith("--config="):
-            base = Path(option.partition("=")[2])
-            del options[index]
-            continue
-        if option in ("-C", "--config-dir") and index + 1 < len(options):
-            config_dir = Path(options[index + 1])
-            index += 2
-            continue
-        if option.startswith("--config-dir="):
-            config_dir = Path(option.partition("=")[2])
-        index += 1
-    if base is None:
-        home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-        candidates = [config_dir / "rc.xml"] if config_dir else [home / "labwc/rc.xml", Path("/etc/xdg/labwc/rc.xml")]
-        base = next((candidate for candidate in candidates if candidate.is_file()), None)
-    if base is None:
-        root = ET.Element("labwc_config")
-        tree = ET.ElementTree(root)
-    else:
-        tree = ET.parse(base, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
-        root = tree.getroot()
-    core = root.find("core")
-    if core is None:
-        core = ET.SubElement(root, "core")
-    persistence = core.find("xwaylandPersistence")
-    if persistence is None:
-        persistence = ET.SubElement(core, "xwaylandPersistence")
-    persistence.text = "no"
-    config = directory / "rc.xml"
-    tree.write(config, encoding="utf-8", xml_declaration=True)
-    return ["-c", str(config), *options]
-
-
-def run_session(command, xephyr, grab_input=False):
-    if xephyr:
-        return run_with_xephyr(command, grab_input)
-    process = subprocess.Popen(command, start_new_session=True)
-    def interrupted(*_):
-        raise KeyboardInterrupt
-    previous = signal.signal(signal.SIGTERM, interrupted)
-    try:
-        return process.wait()
-    except KeyboardInterrupt:
-        return 130
-    finally:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        signal.signal(signal.SIGTERM, previous)
-
-
-def find_server(override):
-    if override:
-        return shutil.which(override)
-    directory = Path(__file__).resolve().parent
-    for candidate in (directory / "build" / "x12", directory / "x12"):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return shutil.which("x12")
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--x12", help="path to X12 executable")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--tty", action="store_true", help="use direct DRM output")
-    mode.add_argument("--headless", action="store_true", help="use a virtual output")
-    mode.add_argument("--xephyr", action="store_true", help="run inside an authenticated Xephyr display")
-    parser.add_argument("--grab-input", action="store_true", help="capture host keyboard and mouse at Xephyr startup (Ctrl+Shift releases them)")
-    parser.add_argument("--drm-device")
-    parser.add_argument("--legacy-kms", action="store_true")
-    parser.add_argument("--builtin-seat", action="store_true")
-    parser.add_argument("--elogind", action="store_true")
-    parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--wayland", action="store_true", help="start a Wayland-only server")
-    parser.add_argument("--terminal", action="store_true", help="open xfce4-terminal automatically")
-    parser.add_argument("--nested-wayland", action="store_true", help="export native X11 windows to the launched Wayland compositor")
-    parser.add_argument("session", nargs=argparse.REMAINDER,
-                        help="desktop alias or executable followed by its arguments")
-    args = parser.parse_args()
-    if args.grab_input and not args.xephyr:
-        parser.error("--grab-input requires --xephyr")
-    if args.grab_input and not shutil.which("xdotool"):
-        parser.error("--grab-input requires xdotool on PATH")
-    if args.xephyr:
-        if not os.environ.get("DISPLAY"):
-            parser.error("--xephyr requires a parent X11 display")
-        if not shutil.which("Xephyr"):
-            parser.error("--xephyr requires Xephyr on PATH")
-    server = find_server(args.x12)
-    if not server:
-        parser.error("X12 executable not found; build with meson compile -C build or install X12")
-    command = [server]
-    for option in ("tty", "headless", "legacy_kms", "builtin_seat", "elogind", "debug"):
-        if getattr(args, option):
-            command.append("--" + option.replace("_", "-"))
-    if args.drm_device:
-        command.extend(("--drm-device", args.drm_device))
-    session = args.session
-    if session and session[0] == "--":
-        session = session[1:]
-    known = SESSIONS.get(session[0]) if session else None
-    nested_wayland = known is not None and known[2] == "wayland"
-    sway_session = bool(session and session[0] == "sway")
-    nested_native = (nested_wayland or args.nested_wayland) and not args.wayland
-    if (known or args.nested_wayland) and "--terminal" in session[1:]:
-        args.terminal = True
-        session.remove("--terminal")
-    if args.terminal:
-        if not shutil.which("xfce4-terminal"):
-            parser.error("--terminal requires xfce4-terminal")
-        command.append("--terminal")
-    if nested_native:
-        command.append("--nested-wayland")
-    elif not args.wayland:
-        command.append("--x11")
-    if session:
-        executable, desktop, protocol = known or (session[0], None, "wayland" if args.wayland or nested_native else "x11")
-        if args.wayland and protocol == "x11":
-            parser.error(f"{session[0]} requires native X11")
-        if not shutil.which(executable):
-            parser.error(f"session executable not found: {executable}")
-        environment = ["env", "-u", "XAUTHORITY", "-u", "SESSION_MANAGER", "-u", "WAYLAND_SOCKET",
-                       "-u", "SWAYSOCK", "-u", "I3SOCK"]
-        if known:
-            if not shutil.which("dbus-run-session"):
-                parser.error("desktop sessions require dbus-run-session")
-            environment.extend(("-u", "DBUS_SESSION_BUS_ADDRESS", "-u", "DBUS_SESSION_BUS_PID",
-                                f"XDG_CURRENT_DESKTOP={desktop}", f"GDK_BACKEND={protocol}"))
-            if protocol == "wayland":
-                environment.extend(("WLR_BACKENDS=wayland", "WLR_RENDERER=pixman"))
-        environment.append(f"XDG_SESSION_TYPE={protocol}")
-        if known:
-            environment.extend(("dbus-run-session", "--"))
-        if sway_session or (nested_native and session[0] == "labwc"):
-            try:
-                with tempfile.TemporaryDirectory(prefix="x12-nested-") as temporary:
-                    options = (sway_bridge_config(Path(temporary), session[1:]) if sway_session
-                               else labwc_session_config(Path(temporary), session[1:]))
-                    command.extend(("--session", shlex.join(environment + [executable] + options)))
-                    return run_session(command, args.xephyr, args.grab_input)
-            except (OSError, RuntimeError, subprocess.SubprocessError, ET.ParseError) as error:
-                print(f"startx12: {error}", file=sys.stderr)
-                return 1
-        command.extend(("--session", shlex.join(environment + [executable] + session[1:])))
-    try:
-        if args.xephyr:
-            return run_with_xephyr(command, args.grab_input)
-        os.execv(server, command)
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-        print(f"startx12: {error}", file=sys.stderr)
-        return 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+if [[ -z $temporary ]]; then exec "${command[@]}"; fi
+setsid "${command[@]}" &
+server_pid=$!
+status=0
+wait "$server_pid" || status=$?
+server_pid=
+exit "$status"
