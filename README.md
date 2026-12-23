@@ -69,7 +69,11 @@ arguments directly. X12 exits when the selected session exits. Without a
 session argument, X12 runs until stopped. Use `--wayland` to disable native X11,
 `--headless` for a virtual output, or `--help` for the full launcher options.
 Use `--xephyr` on an X11 host without shared pixmaps or DRI3 support.
-Xephyr is closed automatically with X12. `--terminal` starts xfce4-terminal
+Xephyr is closed automatically with X12. Press Ctrl+Shift inside the Xephyr
+window to capture or release the host keyboard and mouse. Capture lets nested
+window managers receive shortcuts that the host would otherwise intercept.
+Use `./startx12 --xephyr --grab-input sway` to capture input at startup
+(requires `xdotool`). `--terminal` starts xfce4-terminal
 from X12 itself. Super+Enter is a server shortcut in every session.
 After `meson install -C build`, the launcher is available as `startx12` on PATH
 when the installation prefix's binary directory is on PATH.

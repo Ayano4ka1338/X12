@@ -6,6 +6,8 @@ from pathlib import Path
 import shlex
 import secrets
 import select
+import re
+import time
 import signal
 import struct
 import subprocess
@@ -49,7 +51,7 @@ def start_xephyr(start, environment, temporary, title="X12"):
     try:
         try:
             start(["Xephyr", "-displayfd", str(write_fd), "-screen", "1024x768",
-                   "-title", title, "-nolisten", "tcp", "-auth", str(authority)],
+                   "-display", title, "-nolisten", "tcp", "-auth", str(authority)],
                   environment, pass_fds=(write_fd,))
         finally:
             os.close(write_fd)
@@ -63,7 +65,7 @@ def start_xephyr(start, environment, temporary, title="X12"):
     return {**environment, "DISPLAY": ":" + number, "XAUTHORITY": str(authority)}
 
 
-def run_with_xephyr(command):
+def run_with_xephyr(command, grab_input=False):
     processes = []
 
     def start(argv, environment, **kwargs):
@@ -81,8 +83,36 @@ def run_with_xephyr(command):
                 host = dict(os.environ)
                 host.pop("WAYLAND_DISPLAY", None)
                 host.pop("WAYLAND_SOCKET", None)
-                environment = start_xephyr(start, host, Path(directory))
+                title = f"X12 [{os.getpid()}]" if grab_input else "X12"
+                environment = start_xephyr(start, host, Path(directory), title)
                 server = start(command, environment)
+                if grab_input:
+                    # Allow the host window manager to finish mapping/reparenting Xephyr.
+                    time.sleep(0.5)
+                    try:
+                        window = subprocess.check_output(
+                            ["xdotool", "search", "--onlyvisible", "--name",
+                             "^Xephyr on " + re.escape(title) + r"\.[0-9]+"], env=host, text=True,
+                            timeout=5).splitlines()[0]
+                        subprocess.run(["xdotool", "windowfocus", "--sync", window,
+                                        "mousemove", "--window", window, "200", "200"],
+                                       env=host, check=True, timeout=5)
+                        for _ in range(10):
+                            current_title = subprocess.check_output(
+                                ["xdotool", "getwindowname", window], env=host, text=True, timeout=5)
+                            if "releases mouse and keyboard" in current_title:
+                                break
+                            subprocess.run(["xdotool", "key", "--window", window,
+                                            "ctrl+shift"], env=host, check=True, timeout=5)
+                            time.sleep(0.25)
+                        else:
+                            print("startx12: automatic capture failed; press Ctrl+Shift in Xephyr.",
+                                  file=sys.stderr)
+                    except (subprocess.SubprocessError, IndexError) as error:
+                        print(f"startx12: automatic capture failed ({error}); press Ctrl+Shift in Xephyr.",
+                              file=sys.stderr)
+                print("startx12: Ctrl+Shift toggles Xephyr mouse and keyboard capture.",
+                      file=sys.stderr)
                 while processes[0].poll() is None:
                     try:
                         return server.wait(timeout=0.25)
@@ -173,9 +203,9 @@ def labwc_session_config(directory, arguments):
     return ["-c", str(config), *options]
 
 
-def run_session(command, xephyr):
+def run_session(command, xephyr, grab_input=False):
     if xephyr:
-        return run_with_xephyr(command)
+        return run_with_xephyr(command, grab_input)
     process = subprocess.Popen(command, start_new_session=True)
     def interrupted(*_):
         raise KeyboardInterrupt
@@ -212,6 +242,7 @@ def main():
     mode.add_argument("--tty", action="store_true", help="use direct DRM output")
     mode.add_argument("--headless", action="store_true", help="use a virtual output")
     mode.add_argument("--xephyr", action="store_true", help="run inside an authenticated Xephyr display")
+    parser.add_argument("--grab-input", action="store_true", help="capture host keyboard and mouse at Xephyr startup (Ctrl+Shift releases them)")
     parser.add_argument("--drm-device")
     parser.add_argument("--legacy-kms", action="store_true")
     parser.add_argument("--builtin-seat", action="store_true")
@@ -223,6 +254,10 @@ def main():
     parser.add_argument("session", nargs=argparse.REMAINDER,
                         help="desktop alias or executable followed by its arguments")
     args = parser.parse_args()
+    if args.grab_input and not args.xephyr:
+        parser.error("--grab-input requires --xephyr")
+    if args.grab_input and not shutil.which("xdotool"):
+        parser.error("--grab-input requires xdotool on PATH")
     if args.xephyr:
         if not os.environ.get("DISPLAY"):
             parser.error("--xephyr requires a parent X11 display")
@@ -279,16 +314,16 @@ def main():
                     options = (sway_bridge_config(Path(temporary), session[1:]) if sway_session
                                else labwc_session_config(Path(temporary), session[1:]))
                     command.extend(("--session", shlex.join(environment + [executable] + options)))
-                    return run_session(command, args.xephyr)
-            except (OSError, RuntimeError, ET.ParseError) as error:
+                    return run_session(command, args.xephyr, args.grab_input)
+            except (OSError, RuntimeError, subprocess.SubprocessError, ET.ParseError) as error:
                 print(f"startx12: {error}", file=sys.stderr)
                 return 1
         command.extend(("--session", shlex.join(environment + [executable] + session[1:])))
     try:
         if args.xephyr:
-            return run_with_xephyr(command)
+            return run_with_xephyr(command, args.grab_input)
         os.execv(server, command)
-    except (OSError, RuntimeError) as error:
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"startx12: {error}", file=sys.stderr)
         return 1
 
