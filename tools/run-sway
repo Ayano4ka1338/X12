@@ -3,54 +3,18 @@
 import argparse
 import os
 from pathlib import Path
-import secrets
-import select
+import runpy
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
 import time
 
 
-def wait_readable(fd, description, timeout=10):
-    if not select.select([fd], [], [], timeout)[0]:
-        raise RuntimeError(f"Timed out waiting for {description}")
-
-
-def write_authority(path, number, cookie):
-    # FamilyWild works for both forms of the local X11 Unix socket.
-    fields = (b"", number.encode(), b"MIT-MAGIC-COOKIE-1", cookie)
-    with path.open("wb") as file:
-        file.write(struct.pack("!H", 65535))
-        for field in fields:
-            file.write(struct.pack("!H", len(field)))
-            file.write(field)
-
-
-def start_xephyr(start, environment, temporary, title="X12 — Sway"):
-    authority = temporary / "Xauthority"
-    cookie = secrets.token_bytes(16)
-    write_authority(authority, "", cookie)
-
-    read_fd, write_fd = os.pipe()
-    try:
-        try:
-            start(["Xephyr", "-displayfd", str(write_fd), "-screen", "1024x768",
-                   "-title", title, "-nolisten", "tcp", "-auth", str(authority)],
-                  environment, pass_fds=(write_fd,))
-        finally:
-            os.close(write_fd)
-        wait_readable(read_fd, "Xephyr display")
-        number = os.read(read_fd, 32).decode().strip()
-    finally:
-        os.close(read_fd)
-    if not number.isdecimal():
-        raise RuntimeError("Xephyr exited before opening a display")
-
-    write_authority(authority, number, cookie)
-    return {**environment, "DISPLAY": ":" + number, "XAUTHORITY": str(authority)}
+launcher = runpy.run_path(str(Path(__file__).resolve().parents[1] / "startx12"))
+wait_readable = launcher["wait_readable"]
+start_xephyr = launcher["start_xephyr"]
 
 
 def stage_environment():
@@ -89,7 +53,7 @@ def run(args, temporary, processes):
     if use_xephyr:
         require_program("Xephyr")
     if args.terminal:
-        require_program("foot")
+        require_program("xfce4-terminal")
 
     def start(command, env, **kwargs):
         process = subprocess.Popen(command, env=env, start_new_session=True, **kwargs)
@@ -98,34 +62,13 @@ def run(args, temporary, processes):
 
     if use_xephyr:
         environment = start_xephyr(start, environment, temporary)
-    x12 = start([str(args.x12.resolve()), "--x11"], environment, stdout=subprocess.PIPE, bufsize=0)
-    assert x12.stdout is not None
-    with x12.stdout as output:
-        wait_readable(output.fileno(), "the X12 socket")
-        line = output.readline().decode().strip()
-        name, _, display = line.partition("=")
-        if name != "WAYLAND_DISPLAY" or not display:
-            raise RuntimeError("X12 exited before publishing its Wayland socket")
-        wait_readable(output.fileno(), "the X12 display")
-        print(f"X12 {line} {output.readline().decode().strip()}", flush=True)
-
-    config = temporary / "sway.conf"
-    commands = ["xwayland disable", "output WL-1 mode --custom 900x650",
-                "bindsym Mod4+Shift+e exit"]
+    command = [str(Path(__file__).resolve().parents[1] / "startx12"), "--x12", str(args.x12.resolve())]
     if args.terminal:
-        commands += ["bindsym Mod4+Return exec foot", "exec foot"]
-    config.write_text("\n".join(commands) + "\n")
-
-    sway = start(["sway", "-c", str(config)], {**environment, "WAYLAND_DISPLAY": display,
-                 "WLR_BACKENDS": "wayland", "WLR_RENDERER": "pixman", "WLR_WL_OUTPUTS": "1"})
-    ipc = Path(environment["XDG_RUNTIME_DIR"]) / f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
-    deadline = time.monotonic() + 10
-    while sway.poll() is None and x12.poll() is None and time.monotonic() < deadline:
-        if ipc.is_socket():
-            print(f"Sway IPC socket: {ipc}", flush=True)
-            return monitor(sway, x12)
-        time.sleep(0.1)
-    raise RuntimeError("Sway could not start inside X12")
+        command.append("--terminal")
+    config = temporary / "base-sway.conf"
+    config.write_text("xwayland disable\noutput WL-1 mode --custom 900x650\nbindsym Mod4+Shift+e exit\n")
+    sway = start([*command, "sway", "-c", str(config)], environment)
+    return sway.wait()
 
 
 def monitor(sway, x12):
@@ -141,7 +84,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--x12", type=Path,
                         default=Path(__file__).resolve().parents[1] / "build" / "x12")
-    parser.add_argument("--terminal", action="store_true", help="open Foot inside Sway")
+    parser.add_argument("--terminal", action="store_true", help="open xfce4-terminal inside Sway")
     args = parser.parse_args()
     processes = []
 

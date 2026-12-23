@@ -2,12 +2,16 @@
 #define X12_X11_SERVER_H
 
 #include <stdbool.h>
+#include <sys/types.h>
 
 struct wl_event_loop;
 struct x12_x11;
 struct x12_server;
 struct x12_window;
 
+const char *x12_x11_export_display(const struct x12_x11 *server);
+bool x12_x11_export_ready(const struct x12_x11 *server);
+bool x12_x11_export_session(struct x12_x11 *server, pid_t session_pid);
 void x12_x11_flush_pixels(struct x12_x11 *server);
 void x12_x11_bridge_focus(struct x12_window *window, bool active);
 bool x12_x11_has_wm(struct x12_x11 *server);

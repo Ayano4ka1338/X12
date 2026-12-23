@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=X12
+Comment=X11 and Wayland display server
+Exec=startx12
+Icon=video-display
+Terminal=false
+Categories=System;

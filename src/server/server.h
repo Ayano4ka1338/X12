@@ -27,11 +27,19 @@ struct x12_server {
     unsigned next_window;
     unsigned output_count;
     unsigned pointer_count;
-    struct wl_list keyboards;
+    struct wl_list keyboards, terminals;
+    struct wl_event_source *terminal_timer;
+    const char *terminal_socket;
+    bool nested_wayland;
     struct wl_listener backend_destroy, new_output, new_toplevel, new_popup, new_input, new_decoration;
     struct wl_listener motion, absolute, button, axis, frame, request_cursor;
     struct wl_listener request_selection, request_primary_selection;
 };
+
+bool x12_terminal_init(struct x12_server *server, const char *socket, bool autostart);
+void x12_terminal_reap(struct x12_server *server);
+bool x12_terminal_open(struct x12_server *server);
+void x12_terminal_finish(struct x12_server *server);
 
 bool x12_output_init(struct x12_server *server);
 bool x12_input_init(struct x12_server *server);

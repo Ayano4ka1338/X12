@@ -2,6 +2,7 @@ project('x12', 'c', version: '0.3.0',
   default_options: ['c_std=c17', 'warning_level=3', 'buildtype=debugoptimized'])
 
 wayland_server = dependency('wayland-server', version: '>=1.23')
+wayland_client = dependency('wayland-client')
 wayland_protocols = dependency('wayland-protocols')
 wlroots = dependency('wlroots-0.18', version: '>=0.18.2')
 xkbcommon = dependency('xkbcommon')
@@ -16,13 +17,25 @@ xdg_shell = custom_target('xdg-shell-header',
   output: 'xdg-shell-protocol.h',
   command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
 
+xdg_client_header = custom_target('xdg-shell-client-header',
+  input: wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/xdg-shell/xdg-shell.xml',
+  output: 'xdg-shell-client-protocol.h',
+  command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+xdg_client_code = custom_target('xdg-shell-client-code',
+  input: wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/xdg-shell/xdg-shell.xml',
+  output: 'xdg-shell-client-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+
 executable('x12',
   'src/server/main.c',
+  'src/server/terminal.c',
   'src/core/window.c',
   'src/core/pixels.c',
   'src/input/input.c',
   'src/output/output.c',
   'src/wayland/xdg.c',
+  'src/wayland/export.c',
+  xdg_client_header, xdg_client_code,
   'src/x11/server.c',
   'src/x11/atoms.c',
   'src/x11/colors.c',
@@ -31,5 +44,8 @@ executable('x12',
   'src/x11/properties.c',
   xdg_shell,
   c_args: ['-DWLR_USE_UNSTABLE'],
-  dependencies: [wayland_server, wlroots, xkbcommon, pixman, xproto, drm, freetype],
+  dependencies: [wayland_server, wayland_client, wlroots, xkbcommon, pixman, xproto, drm, freetype],
   install: true)
+
+install_data('startx12', install_dir: get_option('bindir'), install_mode: 'rwxr-xr-x')
+install_data('x12.desktop', install_dir: get_option('datadir') / 'applications')

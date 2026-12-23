@@ -2,6 +2,7 @@
 #include "../x11/server.h"
 #include "xdg-shell-protocol.h"
 #include <stdlib.h>
+#include <string.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_cursor.h>
@@ -26,7 +27,7 @@ struct x12_toplevel {
     uint32_t bridge_serial;
     int bridge_width, bridge_height;
     int fitted_width, fitted_height;
-    bool covers_output;
+    bool covers_output, nested_output;
     int normal_x, normal_y;
 };
 
@@ -334,7 +335,7 @@ static void configure_toplevel(struct x12_toplevel *view)
         return;
 
     struct wlr_box box = output_box(view);
-    bool fullscreen = xdg->requested.fullscreen && box.width && box.height;
+    bool fullscreen = (view->nested_output || xdg->requested.fullscreen) && box.width && box.height;
     bool maximized = !fullscreen && xdg->requested.maximized && box.width && box.height;
     wlr_xdg_toplevel_set_fullscreen(xdg, fullscreen);
     wlr_xdg_toplevel_set_maximized(xdg, maximized);
@@ -360,7 +361,7 @@ static void layout_change(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_toplevel *view = wl_container_of(listener, view, layout_change);
-    if (view->xdg->requested.fullscreen || view->xdg->requested.maximized)
+    if (view->nested_output || view->xdg->requested.fullscreen || view->xdg->requested.maximized)
         configure_toplevel(view);
 }
 
@@ -370,6 +371,12 @@ static void commit(struct wl_listener *listener, void *data)
     struct x12_toplevel *view = wl_container_of(listener, view, commit);
     struct wlr_xdg_toplevel *xdg = view->xdg;
     if (xdg->base->initial_commit) {
+        /* The private parent display is reserved for the nested compositor.
+         * Fill the output rather than leaving its desktop in a floating window. */
+        const char *private_socket = getenv("X12_PARENT_SOCKET");
+        if (private_socket && *private_socket && xdg->app_id &&
+            (!strcmp(xdg->app_id, "wlroots") || !strcmp(xdg->app_id, "sway")))
+            view->nested_output = true;
         struct wlr_box box = output_box(view);
         wlr_xdg_toplevel_set_bounds(xdg, box.width, box.height);
         wlr_xdg_toplevel_set_wm_capabilities(xdg,

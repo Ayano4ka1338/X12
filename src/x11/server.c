@@ -7,6 +7,7 @@
 #include "properties.h"
 #include "../core/window.h"
 #include "../core/pixels.h"
+#include "../wayland/export.h"
 
 #include <X11/X.h>
 #include <X11/Xproto.h>
@@ -96,6 +97,8 @@ struct x12_x11 {
     struct x11_client *keyboard_grab_owner, *server_grab_owner;
     struct x11_window *root_grab_window;
     struct x11_client *bridge_owner;
+    struct x12_export *export;
+    uint32_t export_focus, export_hover;
     uint32_t next_bridge_id;
     struct x11_key_grab *key_grabs;
     uint32_t keyboard_grab_time;
@@ -137,13 +140,14 @@ struct x11_window {
     struct x12_pixels *pixels;
     struct x11_pixmap *background_tile;
     uint32_t id, background_pixel, save_set, dont_propagate;
+    uint64_t export_generation;
     uint32_t events[X11_MAX_CLIENTS];
     struct x11_button_grab grabs[32], active_grab;
     int16_t x, y;
     uint16_t width, height;
     uint16_t border_width;
     uint8_t bit_gravity, win_gravity;
-    bool mapped, override_redirect, input_only, background_none, pixels_pending;
+    bool mapped, override_redirect, input_only, background_none, pixels_pending, exported;
 };
 
 struct x11_pixmap {
@@ -259,6 +263,13 @@ static void clear_window_pixels(struct x11_window *window)
     window->pixels_pending = false;
 }
 
+static void export_damage(struct x11_window *window)
+{
+    if (!window) return;
+    while (window->parent) window = window->parent;
+    window->export_generation++;
+}
+
 static bool window_descends_from(const struct x11_window *window,
                                   const struct x11_window *ancestor)
 {
@@ -326,6 +337,9 @@ static struct x11_window *first_child(struct x11_window *window)
 
 static void destroy_window_tree(struct x11_window *window, bool notify_unmap)
 {
+    struct x12_x11 *server = window->owner->server;
+    if (server->export_focus == window->id) x12_x11_export_focus(server, 0);
+    if (server->export_hover == window->id) server->export_hover = 0;
     if (window->wayland) {
         struct x12_window *wayland = window->wayland;
         x12_window_hide(wayland);
@@ -792,14 +806,14 @@ static void release_pointer_grab(struct x11_window *window)
 static void window_input(struct x12_window *view, const struct x12_input_event *event)
 {
     struct x11_window *window = wl_container_of(view, window, view);
-    if (event->kind != X12_KEYBOARD_KEY && window->active_grab.confine_root) {
+    if (!event->forwarded && event->kind != X12_KEYBOARD_KEY && window->active_grab.confine_root) {
         struct wlr_cursor *cursor = view->server->cursor;
         double x = cursor->x < 0 ? 0 : cursor->x >= X11_WIDTH ? X11_WIDTH - 1 : cursor->x;
         double y = cursor->y < 0 ? 0 : cursor->y >= X11_HEIGHT ? X11_HEIGHT - 1 : cursor->y;
         if (x != cursor->x || y != cursor->y)
             wlr_cursor_warp_closest(cursor, NULL, x, y);
     }
-    unsigned buttons = view->server->pointer_grab_buttons;
+    unsigned buttons = event->forwarded ? event->buttons : view->server->pointer_grab_buttons;
     uint16_t state = core_modifiers(window->owner->server, event->modifiers);
     for (unsigned code = BTN_LEFT; code <= BTN_MIDDLE; ++code) {
         uint8_t button = x11_button(code);
@@ -902,7 +916,7 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
         release_pointer_grab(window);
     if (event->kind == X12_KEYBOARD_KEY || type == EnterNotify || type == LeaveNotify)
         grab.client = NULL;
-    if (grab.client && grab.owner_events) {
+    if (!event->forwarded && grab.client && grab.owner_events) {
         double x = view->server->cursor->x, y = view->server->cursor->y, sx, sy;
         struct wlr_scene_node *node =
             wlr_scene_node_at(&view->server->scene->tree.node, x, y, &sx, &sy);
@@ -923,7 +937,7 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
     }
     struct x11_client *keyboard_owner = event->kind == X12_KEYBOARD_KEY ?
         window->owner->server->keyboard_grab_owner : NULL;
-    if (event->kind == X12_KEYBOARD_KEY && !keyboard_owner) {
+    if (!event->forwarded && event->kind == X12_KEYBOARD_KEY && !keyboard_owner) {
         double sx, sy;
         struct wlr_scene_node *hit = wlr_scene_node_at(&view->server->scene->tree.node,
             view->server->cursor->x, view->server->cursor->y, &sx, &sy);
@@ -977,7 +991,8 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
         uint8_t *out = queue_event(client, type);
         if (!out)
             continue;
-        double x = view->server->cursor->x, y = view->server->cursor->y;
+        double x = event->forwarded ? event->root_x : view->server->cursor->x;
+        double y = event->forwarded ? event->root_y : view->server->cursor->y;
         int window_x, window_y;
         wlr_scene_node_coords(&view->tree->node, &window_x, &window_y);
         out[1] = detail;
@@ -1109,6 +1124,7 @@ static void structure_parent_event(struct x11_window *window,
 
 static void structure_event(struct x11_window *window, uint8_t type)
 {
+    export_damage(window);
     if (type != CreateNotify) {
         struct x11_client *client;
         wl_list_for_each(client, &window->owner->server->clients, link) {
@@ -1123,6 +1139,7 @@ static void reparent_window(struct x11_window *window, struct x11_window *parent
                             int16_t x, int16_t y)
 {
     struct x11_window *previous = window->parent;
+    export_damage(window);
     if (window->mapped) {
         hide_window(window);
         structure_event(window, UnmapNotify);
@@ -1365,6 +1382,7 @@ static void change_window_attributes(struct x11_client *client, size_t size)
         if (mask & (CWBackPixel | CWBackPixmap)) {
             float color[4];
             pixel_color(background, color);
+            export_damage(window);
             window->background_pixel = background;
             window->background_none = background_none;
             if (tile != window->background_tile) {
@@ -1729,6 +1747,13 @@ static void configure_window(struct x11_client *client, size_t size)
         return;
     }
 
+    if (window->exported && !window->parent && (mask & (CWWidth | CWHeight))) {
+        /* The nested compositor owns the tile geometry. Report the actual
+         * dimensions when a client asks to resize itself. */
+        width = window->width;
+        height = window->height;
+        structure_event(window, ConfigureNotify);
+    }
     bool resized = width != window->width || height != window->height;
     bool moved = x != window->x || y != window->y;
     struct wlr_box preserved = {0};
@@ -2044,6 +2069,7 @@ static void replace_window_pixels(struct x11_window *window, struct x12_pixels *
 
 static bool publish_pixels(struct x11_window *window, struct x12_pixels *pixels)
 {
+    export_damage(window);
     if (pixels == window->pixels)
         return true;
     if (!window->content) {
@@ -3120,6 +3146,7 @@ static void send_property_event(struct x11_client *client, uint32_t id,
 static void property_notify(struct x12_x11 *server, struct x11_window *window,
                             uint32_t atom, uint8_t state)
 {
+    export_damage(window);
     struct x11_client *client;
     wl_list_for_each(client, &server->clients, link) {
         uint32_t mask = window ? window->events[client->slot] : client->root_events;
@@ -3582,6 +3609,8 @@ static void set_input_focus(struct x11_client *client)
         return;
     }
     if (id == None) {
+        if (client->server->export_focus)
+            x12_x11_export_focus(client->server, 0);
         if (compositor->focused && compositor->focused->input == window_input)
             x12_window_set_focus(compositor, NULL);
         return;
@@ -3594,6 +3623,12 @@ static void set_input_focus(struct x11_client *client)
     }
     if (!window_viewable(window)) {
         request_error(client, X_SetInputFocus, BadMatch, id);
+        return;
+    }
+    struct x11_window *root = window;
+    while (root->parent) root = root->parent;
+    if (root->exported) {
+        if (client->server->export_focus) x12_x11_export_focus(client->server, window->id);
         return;
     }
     x12_window_set_focus(compositor, window->wayland ? window->wayland : &window->view);
@@ -4772,7 +4807,9 @@ static void request(struct x11_client *client, size_t size)
         if (size == 4) {
             struct x12_window *focused = client->server->compositor->focused;
             uint8_t *out = packet(client, 1);
-            if (focused && focused->x11_proxy) {
+            if (client->server->export_focus) {
+                put32(client, out + 8, client->server->export_focus);
+            } else if (focused && focused->x11_proxy) {
                 put32(client, out + 8, focused->x11_proxy->id);
             } else if (focused && focused->input == window_input) {
                 struct x11_window *window = wl_container_of(focused, window, view);
@@ -5359,6 +5396,23 @@ fail:
     return NULL;
 }
 
+const char *x12_x11_export_display(const struct x12_x11 *server)
+{
+    return server ? x12_export_display(server->export) : NULL;
+}
+
+bool x12_x11_export_ready(const struct x12_x11 *server)
+{
+    return server && x12_export_ready(server->export);
+}
+
+bool x12_x11_export_session(struct x12_x11 *server, pid_t session_pid)
+{
+    if (!server || server->export) return false;
+    server->export = x12_export_create(server, server->loop, session_pid);
+    return server->export != NULL;
+}
+
 void x12_x11_bridge_focus(struct x12_window *window, bool active)
 {
     if (window->x11_proxy)
@@ -5500,6 +5554,8 @@ void x12_x11_destroy(struct x12_x11 *server)
 {
     if (!server)
         return;
+    x12_export_destroy(server->export);
+    server->export = NULL;
     server->server_grab_owner = NULL;
     struct x11_client *client, *next;
     wl_list_for_each_safe(client, next, &server->clients, link)
@@ -5526,4 +5582,180 @@ void x12_x11_destroy(struct x12_x11 *server)
     free(server->root_grab_window);
     free(server->bridge_owner);
     free(server);
+}
+
+static struct x11_property *export_property(struct x11_window *window, const char *name)
+{
+    uint32_t atom;
+    if (!x11_atom_intern(&window->owner->server->atoms, name, strlen(name), true, &atom))
+        return NULL;
+    return x11_property_find(&window->properties, atom);
+}
+
+void x12_x11_export_refresh(struct x12_x11 *server, struct x12_export *bridge)
+{
+    struct x11_window *window;
+    wl_list_for_each(window, &server->windows, link) {
+        if (window->parent || !window->mapped || window->input_only || window->override_redirect || window->wayland) {
+            if (window->exported) {
+                window->exported = false;
+                wlr_scene_node_set_enabled(&window->view.tree->node, window->mapped);
+            }
+            continue;
+        }
+        window->exported = true;
+        wlr_scene_node_set_enabled(&window->view.tree->node, false);
+        char title[256] = "X11 window", app_id[256] = "x12-x11";
+        struct x11_property *name = export_property(window, "_NET_WM_NAME");
+        if (!name) name = export_property(window, "WM_NAME");
+        if (name && name->format == 8) snprintf(title, sizeof(title), "%.*s", (int)(name->size < 255 ? name->size : 255), name->value);
+        struct x11_property *class = export_property(window, "WM_CLASS");
+        if (class && class->format == 8 && class->size) {
+            size_t first = strnlen((char *)class->value, class->size);
+            if (first + 1 < class->size)
+                snprintf(app_id, sizeof(app_id), "%.*s", (int)(class->size - first - 1 < 255 ? class->size - first - 1 : 255), class->value + first + 1);
+            else snprintf(app_id, sizeof(app_id), "%.*s", (int)(first < 255 ? first : 255), class->value);
+        }
+        x12_export_window(bridge, window->id, window->width, window->height, title, app_id, window->export_generation);
+    }
+}
+
+void x12_x11_export_restore(struct x12_x11 *server)
+{
+    x12_x11_export_focus(server, 0);
+    struct x11_window *window;
+    wl_list_for_each(window, &server->windows, link) {
+        if (window->exported) {
+            window->exported = false;
+            wlr_scene_node_set_enabled(&window->view.tree->node, window->mapped);
+        }
+    }
+}
+
+static void export_draw_window(struct x11_window *window, uint32_t *data, int stride,
+                               int x, int y, const struct wlr_box *clip)
+{
+    if (!window->mapped || window->input_only) return;
+    struct wlr_box area = {x, y, window->width, window->height}, visible;
+    if (!wlr_box_intersection(&visible, clip, &area)) return;
+    for (int row = visible.y; row < visible.y + visible.height; ++row) {
+        uint32_t *dest = data + (size_t)row * stride;
+        if (window->pixels) {
+            memcpy(dest + visible.x, window->pixels->data + (size_t)(row - y) * window->width + visible.x - x,
+                   (size_t)visible.width * 4);
+        } else if (!window->background_none) {
+            for (int col = visible.x; col < visible.x + visible.width; ++col)
+                dest[col] = window->background_pixel;
+        }
+    }
+    struct wlr_scene_node *node;
+    wl_list_for_each(node, &window->view.tree->children, link) {
+        struct x12_window *view = node->data;
+        if (view && view->input == window_input) {
+            struct x11_window *child = wl_container_of(view, child, view);
+            if (child->parent == window)
+                export_draw_window(child, data, stride, x + child->x + child->border_width,
+                                   y + child->y + child->border_width, &visible);
+        }
+    }
+}
+
+bool x12_x11_export_draw(struct x12_x11 *server, uint32_t id, uint32_t *data, int width, int height)
+{
+    struct x11_window *window = find_window(server, id);
+    if (!window || !window->mapped || width != window->width || height != window->height) return false;
+    memset(data, 0, (size_t)width * height * 4);
+    struct wlr_box clip = {0, 0, width, height};
+    export_draw_window(window, data, width, 0, 0, &clip);
+    return true;
+}
+
+void x12_x11_export_resize(struct x12_x11 *server, uint32_t id, int width, int height)
+{
+    struct x11_window *window = find_window(server, id);
+    if (!window || !window->exported || width <= 0 || height <= 0 || width > UINT16_MAX || height > UINT16_MAX ||
+        (uint64_t)width * height > X11_MAX_BACKING_PIXELS || (width == window->width && height == window->height)) return;
+    struct wlr_box preserved = {0};
+    if (!resize_window_pixels(window, width, height, 0, 0, &preserved)) return;
+    resize_children(window, 0, 0, width - window->width, height - window->height);
+    window->width = width; window->height = height;
+    if (window->background) wlr_scene_rect_set_size(window->background, width, height);
+    if (window->border) wlr_scene_rect_set_size(window->border, width + 2 * window->border_width, height + 2 * window->border_width);
+    structure_event(window, ConfigureNotify);
+    expose_window_damage(window, window->bit_gravity == ForgetGravity ? NULL : &preserved);
+}
+
+void x12_x11_export_focus(struct x12_x11 *server, uint32_t id)
+{
+    if (server->export_focus == id) return;
+    struct x11_window *old = find_window(server, server->export_focus), *next = find_window(server, id);
+    if (old) window_activate(&old->view, false);
+    server->export_focus = next ? id : 0;
+    if (next) window_activate(&next->view, true);
+}
+
+void x12_x11_export_close(struct x12_x11 *server, uint32_t id)
+{
+    struct x11_window *window = find_window(server, id);
+    if (!window) return;
+    uint32_t protocol, delete;
+    if (x11_atom_intern(&server->atoms, "WM_PROTOCOLS", 12, true, &protocol) &&
+        x11_atom_intern(&server->atoms, "WM_DELETE_WINDOW", 16, true, &delete)) {
+        struct x11_property *property = x11_property_find(&window->properties, protocol);
+        if (property && property->format == 32) {
+            for (size_t offset = 0; offset + 4 <= property->size; offset += 4) {
+                uint32_t atom; memcpy(&atom, property->value + offset, 4);
+                if (atom == delete) {
+                    uint8_t *event = queue_event(window->owner, ClientMessage | 128);
+                    if (event) {
+                        event[1] = 32; put32(window->owner, event + 4, id);
+                        put32(window->owner, event + 8, protocol); put32(window->owner, event + 12, delete);
+                        put32(window->owner, event + 16, monotonic_ms());
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    client_destroy(window->owner);
+}
+
+static struct x11_window *export_hit(struct x11_window *window, double x, double y)
+{
+    struct wlr_scene_node *node;
+    wl_list_for_each_reverse(node, &window->view.tree->children, link) {
+        struct x12_window *view = node->data;
+        if (!view || view->input != window_input) continue;
+        struct x11_window *child = wl_container_of(view, child, view);
+        double cx = x - child->x - child->border_width, cy = y - child->y - child->border_width;
+        if (child->parent == window && child->mapped && cx >= 0 && cy >= 0 && cx < child->width && cy < child->height)
+            return export_hit(child, cx, cy);
+    }
+    return window;
+}
+
+void x12_x11_export_input(struct x12_x11 *server, uint32_t id, enum x12_input_kind kind, uint32_t time,
+                          uint32_t code, bool pressed, double x, double y, uint32_t mods, unsigned buttons)
+{
+    struct x11_window *root = find_window(server, id);
+    if (!root || !root->exported) return;
+    struct x11_window *target = kind == X12_KEYBOARD_KEY ? find_window(server, server->export_focus) : export_hit(root, x, y);
+    if (!target) target = root;
+    int rx = 0, ry = 0;
+    wlr_scene_node_coords(&root->view.tree->node, &rx, &ry);
+    struct x12_input_event event = {.kind = kind, .time = time ? time : monotonic_ms(), .code = code, .pressed = pressed,
+        .modifiers = mods, .forwarded = true, .root_x = rx + x, .root_y = ry + y, .buttons = buttons};
+    if (kind == X12_POINTER_MOTION || kind == X12_POINTER_ENTER || kind == X12_POINTER_LEAVE) {
+        struct x11_window *previous = find_window(server, server->export_hover);
+        if (kind == X12_POINTER_LEAVE || previous != target) {
+            if (previous) { event.kind = X12_POINTER_LEAVE; window_input(&previous->view, &event); }
+            server->export_hover = 0;
+            if (kind == X12_POINTER_LEAVE) return;
+            event.kind = X12_POINTER_ENTER; window_input(&target->view, &event);
+            server->export_hover = target->id;
+        }
+        if (kind == X12_POINTER_ENTER) return;
+        event.kind = X12_POINTER_MOTION;
+    }
+    window_input(&target->view, &event);
 }

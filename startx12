@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Start X12 with an optional desktop session or application."""
+import argparse
+import os
+from pathlib import Path
+import shlex
+import secrets
+import select
+import signal
+import struct
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+import shutil
+import sys
+
+
+SESSIONS = {
+    "xfce": ("xfce4-session", "XFCE", "x11"),
+    "xfce4": ("xfce4-session", "XFCE", "x11"),
+    "xfce4-session": ("xfce4-session", "XFCE", "x11"),
+    "openbox": ("openbox-session", "Openbox", "x11"),
+    "openbox-session": ("openbox-session", "Openbox", "x11"),
+    "i3": ("i3", "i3", "x11"),
+    "sway": ("sway", "sway", "wayland"),
+    "labwc": ("labwc", "labwc", "wayland"),
+}
+
+
+def wait_readable(fd, description, timeout=10):
+    if not select.select([fd], [], [], timeout)[0]:
+        raise RuntimeError(f"Timed out waiting for {description}")
+
+
+def write_authority(path, number, cookie):
+    fields = (b"", number.encode(), b"MIT-MAGIC-COOKIE-1", cookie)
+    with path.open("wb") as file:
+        file.write(struct.pack("!H", 65535))
+        for field in fields:
+            file.write(struct.pack("!H", len(field)))
+            file.write(field)
+
+
+def start_xephyr(start, environment, temporary, title="X12"):
+    authority = temporary / "Xauthority"
+    cookie = secrets.token_bytes(16)
+    write_authority(authority, "", cookie)
+    read_fd, write_fd = os.pipe()
+    try:
+        try:
+            start(["Xephyr", "-displayfd", str(write_fd), "-screen", "1024x768",
+                   "-title", title, "-nolisten", "tcp", "-auth", str(authority)],
+                  environment, pass_fds=(write_fd,))
+        finally:
+            os.close(write_fd)
+        wait_readable(read_fd, "Xephyr display")
+        number = os.read(read_fd, 32).decode().strip()
+    finally:
+        os.close(read_fd)
+    if not number.isdecimal():
+        raise RuntimeError("Xephyr exited before opening a display")
+    write_authority(authority, number, cookie)
+    return {**environment, "DISPLAY": ":" + number, "XAUTHORITY": str(authority)}
+
+
+def run_with_xephyr(command):
+    processes = []
+
+    def start(argv, environment, **kwargs):
+        process = subprocess.Popen(argv, env=environment, start_new_session=True, **kwargs)
+        processes.append(process)
+        return process
+
+    def interrupted(*_):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, interrupted)
+    try:
+        with tempfile.TemporaryDirectory(prefix="x12-xephyr-") as directory:
+            try:
+                host = dict(os.environ)
+                host.pop("WAYLAND_DISPLAY", None)
+                host.pop("WAYLAND_SOCKET", None)
+                environment = start_xephyr(start, host, Path(directory))
+                server = start(command, environment)
+                while processes[0].poll() is None:
+                    try:
+                        return server.wait(timeout=0.25)
+                    except subprocess.TimeoutExpired:
+                        pass
+                return server.poll() if server.poll() is not None else 1
+            finally:
+                for process in reversed(processes):
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def sway_bridge_config(directory, arguments, base=None):
+    # Only disable the external compositor's Xwayland; X12 discovers the socket itself.
+    options = list(arguments)
+    for index, option in enumerate(options):
+        if option in ("-c", "--config") and index + 1 < len(options):
+            base = Path(options[index + 1])
+            del options[index:index + 2]
+            break
+        if option.startswith("--config="):
+            base = Path(option.partition("=")[2])
+            del options[index]
+            break
+    if base is None:
+        config_home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+        base = next((p for p in (config_home / "sway/config", Path.home() / ".sway/config", Path("/etc/sway/config")) if p.is_file()), None)
+    config = directory / "sway.conf"
+    lines = []
+    if base is not None:
+        lines.append(f'include "{base.resolve()}"')
+    lines.append("xwayland disable")
+    config.write_text("\n".join(lines) + "\n")
+    return ["-c", str(config), *options]
+
+
+def labwc_session_config(directory, arguments):
+    """Keep a distribution labwc's own Xwayland lazy, preserving user settings."""
+    options = list(arguments)
+    base = None
+    config_dir = None
+    index = 0
+    while index < len(options):
+        option = options[index]
+        if option in ("-c", "--config") and index + 1 < len(options):
+            base = Path(options[index + 1])
+            del options[index:index + 2]
+            continue
+        if option.startswith("--config="):
+            base = Path(option.partition("=")[2])
+            del options[index]
+            continue
+        if option in ("-C", "--config-dir") and index + 1 < len(options):
+            config_dir = Path(options[index + 1])
+            index += 2
+            continue
+        if option.startswith("--config-dir="):
+            config_dir = Path(option.partition("=")[2])
+        index += 1
+    if base is None:
+        home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+        candidates = [config_dir / "rc.xml"] if config_dir else [home / "labwc/rc.xml", Path("/etc/xdg/labwc/rc.xml")]
+        base = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if base is None:
+        root = ET.Element("labwc_config")
+        tree = ET.ElementTree(root)
+    else:
+        tree = ET.parse(base, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+        root = tree.getroot()
+    core = root.find("core")
+    if core is None:
+        core = ET.SubElement(root, "core")
+    persistence = core.find("xwaylandPersistence")
+    if persistence is None:
+        persistence = ET.SubElement(core, "xwaylandPersistence")
+    persistence.text = "no"
+    config = directory / "rc.xml"
+    tree.write(config, encoding="utf-8", xml_declaration=True)
+    return ["-c", str(config), *options]
+
+
+def run_session(command, xephyr):
+    if xephyr:
+        return run_with_xephyr(command)
+    process = subprocess.Popen(command, start_new_session=True)
+    def interrupted(*_):
+        raise KeyboardInterrupt
+    previous = signal.signal(signal.SIGTERM, interrupted)
+    try:
+        return process.wait()
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        signal.signal(signal.SIGTERM, previous)
+
+
+def find_server(override):
+    if override:
+        return shutil.which(override)
+    directory = Path(__file__).resolve().parent
+    for candidate in (directory / "build" / "x12", directory / "x12"):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which("x12")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--x12", help="path to X12 executable")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--tty", action="store_true", help="use direct DRM output")
+    mode.add_argument("--headless", action="store_true", help="use a virtual output")
+    mode.add_argument("--xephyr", action="store_true", help="run inside an authenticated Xephyr display")
+    parser.add_argument("--drm-device")
+    parser.add_argument("--legacy-kms", action="store_true")
+    parser.add_argument("--builtin-seat", action="store_true")
+    parser.add_argument("--elogind", action="store_true")
+    parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--wayland", action="store_true", help="start a Wayland-only server")
+    parser.add_argument("--terminal", action="store_true", help="open xfce4-terminal automatically")
+    parser.add_argument("--nested-wayland", action="store_true", help="export native X11 windows to the launched Wayland compositor")
+    parser.add_argument("session", nargs=argparse.REMAINDER,
+                        help="desktop alias or executable followed by its arguments")
+    args = parser.parse_args()
+    if args.xephyr:
+        if not os.environ.get("DISPLAY"):
+            parser.error("--xephyr requires a parent X11 display")
+        if not shutil.which("Xephyr"):
+            parser.error("--xephyr requires Xephyr on PATH")
+    server = find_server(args.x12)
+    if not server:
+        parser.error("X12 executable not found; build with meson compile -C build or install X12")
+    command = [server]
+    for option in ("tty", "headless", "legacy_kms", "builtin_seat", "elogind", "debug"):
+        if getattr(args, option):
+            command.append("--" + option.replace("_", "-"))
+    if args.drm_device:
+        command.extend(("--drm-device", args.drm_device))
+    session = args.session
+    if session and session[0] == "--":
+        session = session[1:]
+    known = SESSIONS.get(session[0]) if session else None
+    nested_wayland = known is not None and known[2] == "wayland"
+    sway_session = bool(session and session[0] == "sway")
+    nested_native = (nested_wayland or args.nested_wayland) and not args.wayland
+    if (known or args.nested_wayland) and "--terminal" in session[1:]:
+        args.terminal = True
+        session.remove("--terminal")
+    if args.terminal:
+        if not shutil.which("xfce4-terminal"):
+            parser.error("--terminal requires xfce4-terminal")
+        command.append("--terminal")
+    if nested_native:
+        command.append("--nested-wayland")
+    elif not args.wayland:
+        command.append("--x11")
+    if session:
+        executable, desktop, protocol = known or (session[0], None, "wayland" if args.wayland or nested_native else "x11")
+        if args.wayland and protocol == "x11":
+            parser.error(f"{session[0]} requires native X11")
+        if not shutil.which(executable):
+            parser.error(f"session executable not found: {executable}")
+        environment = ["env", "-u", "XAUTHORITY", "-u", "SESSION_MANAGER", "-u", "WAYLAND_SOCKET",
+                       "-u", "SWAYSOCK", "-u", "I3SOCK"]
+        if known:
+            if not shutil.which("dbus-run-session"):
+                parser.error("desktop sessions require dbus-run-session")
+            environment.extend(("-u", "DBUS_SESSION_BUS_ADDRESS", "-u", "DBUS_SESSION_BUS_PID",
+                                f"XDG_CURRENT_DESKTOP={desktop}", f"GDK_BACKEND={protocol}"))
+            if protocol == "wayland":
+                environment.extend(("WLR_BACKENDS=wayland", "WLR_RENDERER=pixman"))
+        environment.append(f"XDG_SESSION_TYPE={protocol}")
+        if known:
+            environment.extend(("dbus-run-session", "--"))
+        if sway_session or (nested_native and session[0] == "labwc"):
+            try:
+                with tempfile.TemporaryDirectory(prefix="x12-nested-") as temporary:
+                    options = (sway_bridge_config(Path(temporary), session[1:]) if sway_session
+                               else labwc_session_config(Path(temporary), session[1:]))
+                    command.extend(("--session", shlex.join(environment + [executable] + options)))
+                    return run_session(command, args.xephyr)
+            except (OSError, RuntimeError, ET.ParseError) as error:
+                print(f"startx12: {error}", file=sys.stderr)
+                return 1
+        command.extend(("--session", shlex.join(environment + [executable] + session[1:])))
+    try:
+        if args.xephyr:
+            return run_with_xephyr(command)
+        os.execv(server, command)
+    except (OSError, RuntimeError) as error:
+        print(f"startx12: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

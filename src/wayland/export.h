@@ -1,0 +1,26 @@
+#ifndef X12_WAYLAND_EXPORT_H
+#define X12_WAYLAND_EXPORT_H
+#include <stdbool.h>
+#include <stdint.h>
+#include <sys/types.h>
+#include "../core/input_event.h"
+
+struct x12_x11;
+struct x12_export;
+struct wl_event_loop;
+
+struct x12_export *x12_export_create(struct x12_x11 *x11, struct wl_event_loop *loop, pid_t session_pid);
+const char *x12_export_display(const struct x12_export *bridge);
+bool x12_export_ready(const struct x12_export *bridge);
+void x12_export_destroy(struct x12_export *bridge);
+void x12_export_window(struct x12_export *bridge, uint32_t id, int width, int height,
+                       const char *title, const char *app_id, uint64_t generation);
+void x12_x11_export_refresh(struct x12_x11 *x11, struct x12_export *bridge);
+void x12_x11_export_restore(struct x12_x11 *x11);
+bool x12_x11_export_draw(struct x12_x11 *x11, uint32_t id, uint32_t *data, int width, int height);
+void x12_x11_export_resize(struct x12_x11 *x11, uint32_t id, int width, int height);
+void x12_x11_export_focus(struct x12_x11 *x11, uint32_t id);
+void x12_x11_export_close(struct x12_x11 *x11, uint32_t id);
+void x12_x11_export_input(struct x12_x11 *x11, uint32_t id, enum x12_input_kind kind, uint32_t time,
+                          uint32_t code, bool pressed, double x, double y, uint32_t mods, unsigned buttons);
+#endif

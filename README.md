@@ -45,6 +45,35 @@ X12 submits frames through the normal wlroots output frame callback without
 requesting asynchronous page flips. Direct DRM can synchronize presentation
 to the physical output. For nested sessions, the parent display server
 controls final presentation to the monitor.
+## Universal session launcher
+
+Run X12 with both native X11 and Wayland enabled. The launcher finds the local
+Meson build or an installed X12 executable:
+
+```sh
+./startx12
+./startx12 xfce4
+./startx12 openbox
+./startx12 i3
+./startx12 sway
+./startx12 labwc
+./startx12 foot
+./startx12 xterm -fn fixed
+./startx12 --tty --elogind xfce4
+./startx12 --xephyr jwm
+./startx12 --xephyr --terminal jwm
+```
+
+The desktop aliases start an independent D-Bus session. Other commands accept
+arguments directly. X12 exits when the selected session exits. Without a
+session argument, X12 runs until stopped. Use `--wayland` to disable native X11,
+`--headless` for a virtual output, or `--help` for the full launcher options.
+Use `--xephyr` on an X11 host without shared pixmaps or DRI3 support.
+Xephyr is closed automatically with X12. `--terminal` starts xfce4-terminal
+from X12 itself. Super+Enter is a server shortcut in every session.
+After `meson install -C build`, the launcher is available as `startx12` on PATH
+when the installation prefix's binary directory is on PATH.
+
 ## Direct launch from a Linux TTY
 
 Log in on an active VT (for example, switch with Ctrl+Alt+F2) and run
@@ -182,7 +211,7 @@ The X11 protocol handlers are part of X12. X.Org and XLibre serve as
 references for request behavior and window lifecycle. The build uses standard
 X11 protocol headers for constants.
 
-## Run Sway inside X12
+## Native X11 in nested Wayland sessions
 
 After building X12, use the launch script from a graphical session:
 
@@ -191,23 +220,48 @@ After building X12, use the launch script from a graphical session:
 ```
 
 The script uses Python 3 and Sway. On an X11 desktop it opens Xephyr, which
-provides shared pixmaps for the nested X12 output. Install Foot if using
-`--terminal`. Mod+Enter opens another Foot window and Mod+Shift+E closes
-the nested session. The script prints the X12 display addresses and Sway IPC
-socket.
+provides shared pixmaps for the nested X12 output. Install xfce4-terminal if using
+`--terminal`. Super+Enter is handled by X12. Sway retains its own other
+keyboard bindings, including workspace switching and closing windows.
 
-For a manual launch, start X12 with a visible parent display and pass the
-Wayland socket name it prints to Sway:
+For a normal Sway configuration, run:
 
 ```sh
-printf '%s\n' 'xwayland disable' 'output WL-1 mode --custom 500x400' > x12-sway.conf
-WAYLAND_DISPLAY=wayland-0 WLR_BACKENDS=wayland WLR_RENDERER=pixman \
-  sway -c "$PWD/x12-sway.conf"
+./startx12 sway
+./startx12 --xephyr sway
+./startx12 --xephyr sway --terminal
 ```
 
-Use Sway's own Wayland socket for applications inside the nested session.
-This configuration was verified with `weston-simple-shm` while a native X11
-window was mapped on the same X12 output.
+The launcher enables native X11 and disables Sway's Xwayland integration.
+X12 discovers the Wayland socket of the compositor it starts and exports each
+ordinary X11 toplevel as an independent `xdg_toplevel`. The nested compositor
+manages placement and focus; X12 handles X11 requests, drawable rendering and
+input forwarding. Both protocols can share a workspace. The launcher reports
+`WAYLAND_DISPLAY` for applications and `X12_PARENT_WAYLAND_DISPLAY` for the
+nested compositor itself. The same server bridge can be used with other
+compositors, for example:
+
+```sh
+./startx12 --xephyr labwc --terminal
+./startx12 --nested-wayland <compositor-command>
+```
+
+A nested compositor must preserve X12's `DISPLAY` for transparent native X11
+application launching. Distribution labwc builds with built-in Xwayland can
+replace `DISPLAY`; the launcher disables its persistent Xwayland startup, and
+X12's terminal always exports the native display. Other launchers in such a
+labwc session can select the native display using `DISPLAY="$X12_NATIVE_DISPLAY"`.
+A labwc build with Xwayland disabled avoids this external compositor limitation.
+Open `xterm` from Sway to try it:
+
+```sh
+swaymsg exec xterm
+swaymsg exec foot
+```
+
+The bridge currently covers ordinary X11 toplevels and their child windows.
+Override-redirect menus, clipboard synchronization across the nested
+compositor, and advanced X11 window-manager hints remain experimental.
 
 ## Run i3 on X12
 

@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <time.h>
 #include <wlr/backend/session.h>
+#include <wlr/backend/wayland.h>
+#include <wlr/backend/x11.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_presentation_time.h>
@@ -63,6 +65,12 @@ static void new_output(struct wl_listener *listener, void *data)
 {
     struct x12_server *server = wl_container_of(listener, server, new_output);
     struct wlr_output *output = data;
+    if (wlr_output_is_wl(output)) {
+        wlr_wl_output_set_title(output, "X12");
+        wlr_wl_output_set_app_id(output, "x12");
+    } else if (wlr_output_is_x11(output)) {
+        wlr_x11_output_set_title(output, "X12");
+    }
     if (!wlr_output_init_render(output, server->allocator, server->renderer))
         goto fail;
 

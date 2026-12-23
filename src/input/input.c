@@ -23,6 +23,7 @@ struct x12_keyboard {
     struct wl_list link;
     struct wl_listener key, modifiers, destroy;
     bool vt_keys[KEY_CNT];
+    bool terminal_key;
 };
 
 struct x12_pointer {
@@ -301,6 +302,19 @@ static void key(struct wl_listener *listener, void *data)
     struct wlr_keyboard_key_event *event = data;
     bool pressed = event->state == WL_KEYBOARD_KEY_STATE_PRESSED;
     uint32_t code = event->keycode;
+    if (code == KEY_ENTER) {
+        if (!pressed && keyboard->terminal_key) {
+            keyboard->terminal_key = false;
+            return;
+        }
+        uint32_t mods = wlr_keyboard_get_modifiers(keyboard->device);
+        if (pressed && (mods & (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL | WLR_MODIFIER_SHIFT)) == WLR_MODIFIER_LOGO) {
+            if (!keyboard->terminal_key)
+                x12_terminal_open(keyboard->server);
+            keyboard->terminal_key = true;
+            return;
+        }
+    }
     if (!pressed && code < KEY_CNT && keyboard->vt_keys[code]) {
         keyboard->vt_keys[code] = false;
         return;

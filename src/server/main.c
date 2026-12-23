@@ -28,6 +28,7 @@ extern char **environ;
 
 struct startup_session {
     struct wl_display *display;
+    struct x12_server *server;
     pid_t pid;
     int status;
 };
@@ -36,6 +37,7 @@ static int session_exited(int signal_number, void *data)
 {
     (void)signal_number;
     struct startup_session *session = data;
+    x12_terminal_reap(session->server);
     int status;
     if (session->pid > 0 && waitpid(session->pid, &status, WNOHANG) == session->pid) {
         session->pid = 0;
@@ -48,12 +50,14 @@ static int session_exited(int signal_number, void *data)
 static bool start_session(struct startup_session *session, const char *command,
                           const char *socket, struct x12_x11 *x11)
 {
-    char wayland[128], display[32];
+    char wayland[128], display[32], native_display[48];
     snprintf(wayland, sizeof(wayland), "WAYLAND_DISPLAY=%s", socket);
     snprintf(display, sizeof(display), "DISPLAY=:%d",
              x11 ? x12_x11_display_number(x11) : 0);
-    char *args[] = {"env", "-u", "WAYLAND_SOCKET", "-u", "DISPLAY", wayland,
+    snprintf(native_display, sizeof(native_display), "X12_NATIVE_DISPLAY=:%d", x11 ? x12_x11_display_number(x11) : 0);
+    char *args[] = {"env", "-u", "WAYLAND_SOCKET", "-u", "DISPLAY", "-u", "X12_PARENT_SOCKET", wayland,
                     x11 ? display : "XDG_SESSION_TYPE=wayland",
+                    x11 ? native_display : "X12_NATIVE_DISPLAY=",
                     "sh", "-c", (char *)command, NULL};
     posix_spawnattr_t attributes;
     int error = posix_spawnattr_init(&attributes);
@@ -142,6 +146,8 @@ int main(int argc, char **argv)
 {
     bool headless = false;
     bool enable_x11 = false;
+    bool nested_wayland = false;
+    bool terminal = false;
     bool tty = false;
     bool debug = false;
     bool legacy_kms = false;
@@ -166,12 +172,21 @@ int main(int argc, char **argv)
             legacy_kms = true;
         } else if (strcmp(argv[i], "--debug") == 0) {
             debug = true;
+        } else if (strcmp(argv[i], "--nested-wayland") == 0) {
+            nested_wayland = true;
+            enable_x11 = true;
+        } else if (strcmp(argv[i], "--terminal") == 0) {
+            terminal = true;
         } else if (strcmp(argv[i], "--x11") == 0) {
             enable_x11 = true;
         } else {
-            fputs("Usage: x12 [--headless | --tty [--drm-device PATH] [--legacy-kms] [--builtin-seat | --elogind]] [--x11] [--session COMMAND] [--debug]\n", stderr);
+            fputs("Usage: x12 [--headless | --tty [--drm-device PATH] [--legacy-kms] [--builtin-seat | --elogind]] [--x11 | --nested-wayland] [--session COMMAND] [--terminal] [--debug]\n", stderr);
             return EXIT_FAILURE;
         }
+    }
+    if (nested_wayland && !session_command) {
+        fputs("x12: --nested-wayland requires --session COMMAND\n", stderr);
+        return EXIT_FAILURE;
     }
     if (!headless && !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY") &&
         !getenv("WAYLAND_SOCKET") && isatty(STDIN_FILENO))
@@ -201,7 +216,8 @@ int main(int argc, char **argv)
     if (tty && !configure_tty(drm_device))
         return EXIT_FAILURE;
 
-    struct x12_server server = {0};
+    struct x12_server server = {.nested_wayland = nested_wayland};
+    wl_list_init(&server.terminals);
     server.display = wl_display_create();
     if (!server.display)
         return EXIT_FAILURE;
@@ -213,10 +229,9 @@ int main(int argc, char **argv)
         wl_event_loop_add_signal(loop, SIGINT, stop_server, server.display);
     struct wl_event_source *terminate =
         wl_event_loop_add_signal(loop, SIGTERM, stop_server, server.display);
-    struct startup_session startup = {.display = server.display};
-    struct wl_event_source *child = session_command ?
-        wl_event_loop_add_signal(loop, SIGCHLD, session_exited, &startup) : NULL;
-    if (!interrupt || !terminate || (session_command && !child))
+    struct startup_session startup = {.display = server.display, .server = &server};
+    struct wl_event_source *child = wl_event_loop_add_signal(loop, SIGCHLD, session_exited, &startup);
+    if (!interrupt || !terminate || !child)
         goto cleanup;
 
     server.backend = tty ? wlr_backend_autocreate(loop, &server.session) :
@@ -246,7 +261,15 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
-    const char *socket = wl_display_add_socket_auto(server.display);
+    char private_name[64];
+    if (nested_wayland) {
+        snprintf(private_name, sizeof(private_name), "x12-parent-%ld", (long)getpid());
+        setenv("X12_PARENT_SOCKET", private_name, 1);
+    }
+    const char *private_socket = getenv("X12_PARENT_SOCKET");
+    const char *socket = private_socket && *private_socket ?
+        (wl_display_add_socket(server.display, private_socket) == 0 ? private_socket : NULL) :
+        wl_display_add_socket_auto(server.display);
     if (!socket) {
         fputs("x12: could not create a Wayland socket in XDG_RUNTIME_DIR\n", stderr);
         goto cleanup;
@@ -275,16 +298,21 @@ int main(int argc, char **argv)
         }
     }
 
-    printf("WAYLAND_DISPLAY=%s\n", socket);
+    printf("%s=%s\n", private_socket && *private_socket ? "X12_PARENT_WAYLAND_DISPLAY" : "WAYLAND_DISPLAY", socket);
     if (x11)
         printf("DISPLAY=:%d\n", x12_x11_display_number(x11));
     fflush(stdout);
     if (session_command && !start_session(&startup, session_command, socket, x11))
         goto cleanup;
+    if (nested_wayland && !x12_x11_export_session(x11, startup.pid))
+        goto cleanup;
+    if (!x12_terminal_init(&server, socket, terminal))
+        goto cleanup;
     wl_display_run(server.display);
     status = startup.status;
 
 cleanup:
+    x12_terminal_finish(&server);
     if (child)
         wl_event_source_remove(child);
     if (startup.pid > 0)
