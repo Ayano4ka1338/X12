@@ -7,11 +7,8 @@ import secrets
 import select
 import struct
 import shutil
-import signal
 import subprocess
 import sys
-import tempfile
-import time
 
 
 def wait_readable(fd, description, timeout=10):
@@ -77,33 +74,6 @@ def stop_processes(processes):
                 process.wait()
 
 
-def run(args, temporary, processes):
-    environment = stage_environment()
-    use_xephyr = not environment.get("WAYLAND_DISPLAY")
-    if use_xephyr:
-        environment.pop("WAYLAND_DISPLAY", None)
-    require_program("sway")
-    if use_xephyr:
-        require_program("Xephyr")
-    if args.terminal:
-        require_program("xfce4-terminal")
-
-    def start(command, env, **kwargs):
-        process = subprocess.Popen(command, env=env, start_new_session=True, **kwargs)
-        processes.append(process)
-        return process
-
-    if use_xephyr:
-        environment = start_xephyr(start, environment, temporary)
-    command = [str(Path(__file__).resolve().parents[1] / "startx12"), "--x12", str(args.x12.resolve())]
-    if args.terminal:
-        command.append("--terminal")
-    config = temporary / "base-sway.conf"
-    config.write_text("xwayland disable\noutput WL-1 mode --custom 900x650\nbindsym Mod4+Shift+e exit\n")
-    sway = start([*command, "sway", "-c", str(config)], environment)
-    return sway.wait()
-
-
 def monitor(sway, x12):
     while x12.poll() is None:
         try:
@@ -118,23 +88,24 @@ def main():
     parser.add_argument("--x12", type=Path,
                         default=Path(__file__).resolve().parents[1] / "build" / "x12")
     parser.add_argument("--terminal", action="store_true", help="open xfce4-terminal inside Sway")
+    parser.add_argument("--grab-input", action="store_true", help="capture input on an X11 host")
     args = parser.parse_args()
-    processes = []
-
-    def interrupted(*_):
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGTERM, interrupted)
-    with tempfile.TemporaryDirectory(prefix="x12-sway-") as directory:
-        try:
-            return run(args, Path(directory), processes)
-        except KeyboardInterrupt:
-            return 0
-        except (OSError, RuntimeError) as error:
-            print(f"run-sway: {error}", file=sys.stderr)
-            return 1
-        finally:
-            stop_processes(processes)
+    try:
+        environment = stage_environment()
+        launcher = Path(__file__).resolve().parents[1] / "startx12"
+        command = [str(launcher), "--x12", str(args.x12.resolve())]
+        if not environment.get("WAYLAND_DISPLAY"):
+            command.append("--xephyr")
+        elif args.grab_input:
+            parser.error("--grab-input requires an X11 host")
+        if args.grab_input:
+            command.append("--grab-input")
+        if args.terminal:
+            command.append("--terminal")
+        os.execve(launcher, [*command, "sway"], environment)
+    except (OSError, RuntimeError) as error:
+        print(f"run-sway: {error}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -229,12 +229,14 @@ provides shared pixmaps for the nested X12 output. Install xfce4-terminal if usi
 `--terminal`. Super+Enter is handled by X12. Sway retains its own other
 keyboard bindings, including workspace switching and closing windows.
 
-For a normal Sway configuration, run:
+Both launchers load your Sway configuration or the system default. On an
+X11 host, use `./tools/run-sway --grab-input --terminal` to send host-level
+shortcuts to the nested session. To launch via `startx12`, run:
 
 ```sh
 ./startx12 sway
 ./startx12 --xephyr sway
-./startx12 --xephyr sway --terminal
+./startx12 --xephyr --grab-input sway --terminal
 ```
 
 The launcher enables native X11 and disables Sway's Xwayland integration.
