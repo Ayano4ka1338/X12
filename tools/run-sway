@@ -88,7 +88,6 @@ def main():
     parser.add_argument("--x12", type=Path,
                         default=Path(__file__).resolve().parents[1] / "build" / "x12")
     parser.add_argument("--terminal", action="store_true", help="open xfce4-terminal inside Sway")
-    parser.add_argument("--grab-input", action="store_true", help="capture input on an X11 host")
     args = parser.parse_args()
     try:
         environment = stage_environment()
@@ -96,10 +95,6 @@ def main():
         command = [str(launcher), "--x12", str(args.x12.resolve())]
         if not environment.get("WAYLAND_DISPLAY"):
             command.append("--xephyr")
-        elif args.grab_input:
-            parser.error("--grab-input requires an X11 host")
-        if args.grab_input:
-            command.append("--grab-input")
         if args.terminal:
             command.append("--terminal")
         os.execve(launcher, [*command, "sway"], environment)

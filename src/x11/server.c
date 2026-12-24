@@ -479,7 +479,10 @@ static void client_destroy(struct x11_client *client)
             selection->client = NULL;
         }
     }
+    bool was_wm = client->root_events & SubstructureRedirectMask;
     client->root_events = 0;
+    if (was_wm)
+        x12_wayland_set_window_manager(client->server->compositor, false);
     struct x11_window *window;
     wl_list_for_each(window, &client->server->windows, link) {
         window->events[client->slot] = 0;
@@ -803,6 +806,29 @@ static void release_pointer_grab(struct x11_window *window)
         server->pointer_grab = NULL;
 }
 
+static bool activate_key_grab(struct x11_window *window, uint8_t keycode, uint16_t state)
+{
+    struct x12_x11 *server = window->owner->server;
+    if (server->keyboard_grab_owner)
+        return false;
+    for (size_t i = 0; i < X11_MAX_KEY_GRABS; ++i) {
+        struct x11_key_grab *grab = &server->key_grabs[i];
+        if (!grab->client ||
+            (grab->keycode && grab->keycode != keycode) ||
+            (grab->modifiers != AnyModifier && grab->modifiers != (state & 0xff)) ||
+            (grab->window != X11_ROOT &&
+             !window_descends_from(window, find_window(server, grab->window))))
+            continue;
+        server->keyboard_grab_owner = grab->client;
+        server->keyboard_grab_window = grab->window;
+        server->keyboard_grab_keycode = keycode;
+        server->keyboard_passive_grab = true;
+        server->compositor->keyboard_grab = &window->view;
+        return true;
+    }
+    return false;
+}
+
 static void window_input(struct x12_window *view, const struct x12_input_event *event)
 {
     struct x11_window *window = wl_container_of(view, window, view);
@@ -878,27 +904,8 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
             }
         }
     }
-    if (event->kind == X12_KEYBOARD_KEY && event->pressed &&
-        !window->owner->server->keyboard_grab_owner) {
-        struct x12_x11 *server = window->owner->server;
-        uint8_t keycode = event->code + X11_MIN_KEYCODE;
-        for (size_t i = 0; i < X11_MAX_KEY_GRABS; ++i) {
-            struct x11_key_grab *key_grab = &server->key_grabs[i];
-            if (!key_grab->client ||
-                (key_grab->keycode && key_grab->keycode != keycode) ||
-                (key_grab->modifiers != AnyModifier &&
-                 key_grab->modifiers != (state & 0xff)) ||
-                (key_grab->window != X11_ROOT &&
-                 !window_descends_from(window, find_window(server, key_grab->window))))
-                continue;
-            server->keyboard_grab_owner = key_grab->client;
-            server->keyboard_grab_window = key_grab->window;
-            server->keyboard_grab_keycode = keycode;
-            server->keyboard_passive_grab = true;
-            server->compositor->keyboard_grab = view;
-            break;
-        }
-    }
+    if (event->kind == X12_KEYBOARD_KEY && event->pressed)
+        activate_key_grab(window, detail, state);
     struct x11_client *crossing_owner = NULL;
     if (type == EnterNotify || type == LeaveNotify) {
         struct x12_window *held = view->server->pointer_grab;
@@ -1371,7 +1378,11 @@ static void change_window_attributes(struct x11_client *client, size_t size)
         request_error(client, X_ChangeWindowAttributes, BadAccess, id);
         return;
     }
+    bool wm_changed = !window && ((*target ^ selected) & SubstructureRedirectMask);
     *target = selected;
+    if (wm_changed)
+        x12_wayland_set_window_manager(client->server->compositor,
+                                       selected & SubstructureRedirectMask);
     if (window) {
         window->view.cursor_name = cursor_name;
         window->override_redirect = override;
@@ -5451,7 +5462,8 @@ void x12_x11_update_window_title(struct x12_window *window, const char *title)
 }
 
 bool x12_x11_bridge_window(struct x12_x11 *server, struct x12_window *window,
-                           int width, int height, const char *title, const char *app_id)
+                           int width, int height, const char *title, const char *app_id,
+                           bool server_decorated)
 {
     if (!x12_x11_has_wm(server) || server->window_count >= X11_MAX_WINDOWS ||
         width <= 0 || width > UINT16_MAX || height <= 0 || height > UINT16_MAX)
@@ -5489,6 +5501,16 @@ bool x12_x11_bridge_window(struct x12_x11 *server, struct x12_window *window,
     class[len] = 0;
     memcpy(class + len + 1, class, len + 1);
     bridge_property(proxy, "WM_CLASS", 31, 8, class, 2 * (len + 1));
+    if (!server_decorated) {
+        static const char name[] = "_MOTIF_WM_HINTS";
+        uint32_t atom;
+        if (x11_atom_intern(&server->atoms, name, sizeof(name) - 1, false, &atom)) {
+            /* MWM_HINTS_DECORATIONS with no WM decorations requested. */
+            uint8_t hints[5 * 4] = {0};
+            put32(server->bridge_owner, hints, 1u << 1);
+            bridge_property(proxy, name, atom, 32, hints, sizeof(hints));
+        }
+    }
     uint32_t delete_window;
     if (x11_atom_intern(&server->atoms, "WM_DELETE_WINDOW", 16, false, &delete_window)) {
         uint8_t value[4];
@@ -5497,6 +5519,26 @@ bool x12_x11_bridge_window(struct x12_x11 *server, struct x12_window *window,
     }
     structure_event(proxy, CreateNotify);
     window_request(server->bridge_owner, X_MapWindow, proxy->id);
+    return true;
+}
+
+bool x12_x11_bridge_key(struct x12_window *window, uint32_t time, uint32_t code)
+{
+    struct x11_window *proxy = window->x11_proxy;
+    if (!proxy || code > X11_MAX_KEYCODE - X11_MIN_KEYCODE)
+        return false;
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(window->server->seat);
+    const struct x12_input_event event = {
+        .kind = X12_KEYBOARD_KEY,
+        .time = time,
+        .code = code,
+        .modifiers = keyboard ? wlr_keyboard_get_modifiers(keyboard) : 0,
+        .pressed = true,
+    };
+    if (!activate_key_grab(proxy, code + X11_MIN_KEYCODE,
+                           core_modifiers(proxy->owner->server, event.modifiers)))
+        return false;
+    window_input(&proxy->view, &event);
     return true;
 }
 

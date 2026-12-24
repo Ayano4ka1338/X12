@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "export.h"
+#include "xdg-decoration-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #include <wayland-client.h>
 #include <wayland-server-core.h>
@@ -26,6 +27,7 @@ struct x12_export {
     struct wl_compositor *compositor;
     struct wl_shm *shm;
     struct xdg_wm_base *shell;
+    struct zxdg_decoration_manager_v1 *decoration_manager;
     struct wl_seat *seat;
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
@@ -43,6 +45,7 @@ struct export_view {
     struct wl_surface *surface;
     struct xdg_surface *xdg;
     struct xdg_toplevel *toplevel;
+    struct zxdg_toplevel_decoration_v1 *decoration;
     int width, height, requested_width, requested_height;
     char *title, *app_id;
     uint64_t generation;
@@ -90,6 +93,20 @@ static void toplevel_close(void *data, struct xdg_toplevel *toplevel)
 }
 static const struct xdg_toplevel_listener toplevel_listener = {
     .configure = toplevel_configure, .close = toplevel_close,
+};
+
+static void decoration_configure(void *data, struct zxdg_toplevel_decoration_v1 *decoration,
+                                 uint32_t mode)
+{
+    (void)data;
+    (void)decoration;
+    (void)mode;
+    // The bridge exports X11 client contents at the configured size.
+    // Decoration changes are acknowledged with the associated xdg_surface configure.
+}
+
+static const struct zxdg_toplevel_decoration_v1_listener decoration_listener = {
+    .configure = decoration_configure,
 };
 
 static void ping(void *data, struct xdg_wm_base *shell, uint32_t serial)
@@ -207,6 +224,10 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     else if (!strcmp(interface, "xdg_wm_base")) {
         bridge->shell = wl_registry_bind(registry, name, &xdg_wm_base_interface, 1);
         xdg_wm_base_add_listener(bridge->shell, &shell_listener, bridge);
+    } else if (!strcmp(interface, zxdg_decoration_manager_v1_interface.name) &&
+               !bridge->decoration_manager) {
+        bridge->decoration_manager = wl_registry_bind(registry, name,
+            &zxdg_decoration_manager_v1_interface, 1);
     } else if (!strcmp(interface, "wl_seat") && !bridge->seat) {
         bridge->seat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
         wl_seat_add_listener(bridge->seat, &seat_listener, bridge);
@@ -223,6 +244,8 @@ static void view_destroy(struct export_view *view)
     if (bridge->keyboard_view == view) { bridge->keyboard_view = NULL; x12_x11_export_focus(bridge->x11, 0); }
     struct export_buffer *buffer;
     wl_list_for_each(buffer, &bridge->buffers, link) if (buffer->view == view) buffer->view = NULL;
+    if (view->decoration)
+        zxdg_toplevel_decoration_v1_destroy(view->decoration);
     xdg_toplevel_destroy(view->toplevel); xdg_surface_destroy(view->xdg); wl_surface_destroy(view->surface);
     wl_list_remove(&view->link); free(view->title); free(view->app_id); free(view);
 }
@@ -242,6 +265,16 @@ void x12_export_window(struct x12_export *bridge, uint32_t id, int width, int he
         xdg_surface_add_listener(view->xdg, &surface_listener, view);
         view->toplevel = xdg_surface_get_toplevel(view->xdg);
         xdg_toplevel_add_listener(view->toplevel, &toplevel_listener, view);
+        if (bridge->decoration_manager) {
+            view->decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(
+                bridge->decoration_manager, view->toplevel);
+            if (view->decoration) {
+                zxdg_toplevel_decoration_v1_add_listener(view->decoration,
+                    &decoration_listener, view);
+                zxdg_toplevel_decoration_v1_set_mode(view->decoration,
+                    ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+            }
+        }
         wl_list_insert(&bridge->views, &view->link);
         wl_surface_commit(view->surface);
     }
@@ -376,6 +409,8 @@ void x12_export_destroy(struct x12_export *bridge)
     if (bridge->keyboard) wl_keyboard_destroy(bridge->keyboard);
     if (bridge->pointer) wl_pointer_destroy(bridge->pointer);
     if (bridge->seat) wl_seat_destroy(bridge->seat);
+    if (bridge->decoration_manager)
+        zxdg_decoration_manager_v1_destroy(bridge->decoration_manager);
     if (bridge->shell) xdg_wm_base_destroy(bridge->shell);
     if (bridge->shm) wl_shm_destroy(bridge->shm);
     if (bridge->compositor) wl_compositor_destroy(bridge->compositor);

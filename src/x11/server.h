@@ -2,6 +2,7 @@
 #define X12_X11_SERVER_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <sys/types.h>
 
 struct wl_event_loop;
@@ -16,7 +17,9 @@ void x12_x11_flush_pixels(struct x12_x11 *server);
 void x12_x11_bridge_focus(struct x12_window *window, bool active);
 bool x12_x11_has_wm(struct x12_x11 *server);
 bool x12_x11_bridge_window(struct x12_x11 *server, struct x12_window *window,
-                           int width, int height, const char *title, const char *app_id);
+                           int width, int height, const char *title, const char *app_id,
+                           bool server_decorated);
+bool x12_x11_bridge_key(struct x12_window *window, uint32_t time, uint32_t code);
 void x12_x11_unbridge_window(struct x12_window *window);
 void x12_x11_update_window_title(struct x12_window *window, const char *title);
 void x12_x11_move_bridged_window(struct x12_window *window, int x, int y);

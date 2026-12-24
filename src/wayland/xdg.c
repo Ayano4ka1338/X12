@@ -5,6 +5,7 @@
 #include <string.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
+#include <wlr/types/wlr_server_decoration.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/util/edges.h>
@@ -238,6 +239,21 @@ static void request_resize(struct wl_listener *listener, void *data)
         start_client_interactive(view, event->seat, event->serial, event->edges);
 }
 
+static bool server_decorated(struct x12_toplevel *view)
+{
+    struct wlr_xdg_toplevel_decoration_v1 *decoration;
+    wl_list_for_each(decoration, &view->window.server->decorations->decorations, link) {
+        if (decoration->toplevel == view->xdg)
+            return decoration->current.mode == WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+    }
+    struct wlr_server_decoration *legacy;
+    wl_list_for_each(legacy, &view->window.server->legacy_decorations->decorations, link) {
+        if (legacy->surface == view->xdg->base->surface)
+            return legacy->mode == WLR_SERVER_DECORATION_MANAGER_MODE_SERVER;
+    }
+    return false;
+}
+
 static void map(struct wl_listener *listener, void *data)
 {
     (void)data;
@@ -245,7 +261,8 @@ static void map(struct wl_listener *listener, void *data)
     struct wlr_box geometry;
     wlr_xdg_surface_get_geometry(view->xdg->base, &geometry);
     bool bridged = x12_x11_bridge_window(view->window.server->x11, &view->window,
-        geometry.width, geometry.height, view->xdg->title, view->xdg->app_id);
+        geometry.width, geometry.height, view->xdg->title, view->xdg->app_id,
+        server_decorated(view));
     wlr_scene_node_set_enabled(&view->window.tree->node, true);
     if (!bridged)
         x12_window_focus(&view->window);
@@ -544,15 +561,24 @@ static void new_toplevel(struct wl_listener *listener, void *data)
     wl_signal_add(&xdg->events.destroy, &view->destroy);
 }
 
+void x12_wayland_set_window_manager(struct x12_server *server, bool present)
+{
+    if (server->legacy_decorations)
+        wlr_server_decoration_manager_set_default_mode(server->legacy_decorations,
+            present ? WLR_SERVER_DECORATION_MANAGER_MODE_SERVER :
+                      WLR_SERVER_DECORATION_MANAGER_MODE_CLIENT);
+}
+
 bool x12_wayland_init(struct x12_server *server)
 {
     struct wlr_xdg_shell *shell = wlr_xdg_shell_create(server->display, 5);
-    struct wlr_xdg_decoration_manager_v1 *decorations =
-        wlr_xdg_decoration_manager_v1_create(server->display);
-    if (!shell || !decorations)
+    server->decorations = wlr_xdg_decoration_manager_v1_create(server->display);
+    server->legacy_decorations = wlr_server_decoration_manager_create(server->display);
+    if (!shell || !server->decorations || !server->legacy_decorations)
         return false;
+    x12_wayland_set_window_manager(server, false);
     server->new_decoration.notify = new_decoration;
-    wl_signal_add(&decorations->events.new_toplevel_decoration, &server->new_decoration);
+    wl_signal_add(&server->decorations->events.new_toplevel_decoration, &server->new_decoration);
     server->new_toplevel.notify = new_toplevel;
     wl_signal_add(&shell->events.new_toplevel, &server->new_toplevel);
     server->new_popup.notify = new_popup;

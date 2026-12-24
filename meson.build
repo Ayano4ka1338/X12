@@ -26,6 +26,16 @@ xdg_client_code = custom_target('xdg-shell-client-code',
   output: 'xdg-shell-client-protocol.c',
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 
+xdg_decoration_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/xdg-decoration/xdg-decoration-unstable-v1.xml'
+xdg_decoration_header = custom_target('xdg-decoration-client-header',
+  input: xdg_decoration_xml,
+  output: 'xdg-decoration-client-protocol.h',
+  command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+xdg_decoration_code = custom_target('xdg-decoration-client-code',
+  input: xdg_decoration_xml,
+  output: 'xdg-decoration-client-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+
 executable('x12',
   'src/server/main.c',
   'src/server/terminal.c',
@@ -36,6 +46,7 @@ executable('x12',
   'src/wayland/xdg.c',
   'src/wayland/export.c',
   xdg_client_header, xdg_client_code,
+  xdg_decoration_header, xdg_decoration_code,
   'src/x11/server.c',
   'src/x11/atoms.c',
   'src/x11/colors.c',

@@ -3,6 +3,7 @@
 #include <linux/input-event-codes.h>
 #include <stdlib.h>
 #include <wlr/backend/session.h>
+#include <wlr/backend/x11.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_primary_selection.h>
@@ -16,6 +17,7 @@
 #include <wlr/util/edges.h>
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
+#include <xkbcommon/xkbcommon-names.h>
 
 struct x12_keyboard {
     struct x12_server *server;
@@ -23,6 +25,7 @@ struct x12_keyboard {
     struct wl_list link;
     struct wl_listener key, modifiers, destroy;
     bool vt_keys[KEY_CNT];
+    bool wayland_keys[KEY_CNT];
     bool terminal_key;
 };
 
@@ -349,8 +352,18 @@ static void key(struct wl_listener *listener, void *data)
     if (window && window->input) {
         deliver_input(window, X12_KEYBOARD_KEY, event->time_msec, event->keycode,
                       event->state == WL_KEYBOARD_KEY_STATE_PRESSED);
+        // A grab may start after the Wayland client saw a modifier press.
+        if (!pressed && code < KEY_CNT && keyboard->wayland_keys[code]) {
+            keyboard->wayland_keys[code] = false;
+            wlr_seat_keyboard_notify_key(keyboard->server->seat, event->time_msec,
+                                         code, event->state);
+        }
         return;
     }
+    if (pressed && window && x12_x11_bridge_key(window, event->time_msec, code))
+        return;
+    if (code < KEY_CNT)
+        keyboard->wayland_keys[code] = pressed && keyboard->server->seat->keyboard_state.focused_surface;
     wlr_seat_keyboard_notify_key(keyboard->server->seat, event->time_msec,
                                  event->keycode, event->state);
 }
@@ -359,11 +372,19 @@ static void modifiers(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_keyboard *keyboard = wl_container_of(listener, keyboard, modifiers);
+    struct wlr_keyboard_modifiers *state = &keyboard->device->modifiers;
+    if (wlr_backend_is_x11(keyboard->server->backend)) {
+        // Xephyr can leave a lock key down when mirroring a host lock.
+        // Preserve the lock without sending it as a held shortcut modifier.
+        const char *const locks[] = { XKB_MOD_NAME_NUM, XKB_MOD_NAME_CAPS };
+        for (size_t i = 0; i < sizeof(locks) / sizeof(locks[0]); ++i) {
+            xkb_mod_index_t index = xkb_keymap_mod_get_index(keyboard->device->keymap, locks[i]);
+            if (index < sizeof(xkb_mod_mask_t) * 8)
+                state->depressed &= ~(state->locked & ((xkb_mod_mask_t)1 << index));
+        }
+    }
     wlr_seat_set_keyboard(keyboard->server->seat, keyboard->device);
-    if (keyboard->server->keyboard_grab)
-        return;
-    wlr_seat_keyboard_notify_modifiers(keyboard->server->seat,
-                                      &keyboard->device->modifiers);
+    wlr_seat_keyboard_notify_modifiers(keyboard->server->seat, state);
 }
 
 static void keyboard_destroy(struct wl_listener *listener, void *data)

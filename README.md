@@ -73,10 +73,7 @@ Use `--xephyr` on an X11 host without shared pixmaps or DRI3 support.
 Xephyr is closed automatically with X12. Press Ctrl+Shift inside the Xephyr
 window to capture or release the host keyboard and mouse. Capture lets nested
 window managers receive shortcuts that the host would otherwise intercept.
-Nested Wayland sessions such as Sway and labwc capture input at startup when
-`xdotool` is available. Use `--no-grab-input` to leave capture off at startup
-or `--grab-input` to request capture for another session. `--terminal` starts xfce4-terminal
-from X12 itself. Super+Enter is a server shortcut in every session.
+`--terminal` starts xfce4-terminal from X12 itself. Super+Enter is a server shortcut in every session.
 After `meson install -C build`, the launcher is available as `startx12` on PATH
 when the installation prefix's binary directory is on PATH.
 

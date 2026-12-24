@@ -10,8 +10,6 @@ Usage: startx12 [options] [session [arguments...]]
   --tty               Direct DRM output
   --headless          Virtual output
   --xephyr            Run inside an authenticated Xephyr display
-  --grab-input        Capture Xephyr keyboard and mouse (Ctrl+Shift toggles)
-  --no-grab-input     Skip automatic input capture for nested Wayland sessions
   --drm-device PATH   DRM device
   --legacy-kms        Use legacy KMS
   --builtin-seat      Use the built-in seat
@@ -66,7 +64,7 @@ make_temporary() {
     fi
 }
 
-mode= override= drm_device= grab_input=auto wayland=false terminal=false nested=false
+mode= override= drm_device= wayland=false terminal=false nested=false
 server_options=()
 while (($#)); do
     case $1 in
@@ -81,8 +79,6 @@ while (($#)); do
         --x12=*) override=${1#*=} ;;
         --drm-device=*) drm_device=${1#*=} ;;
         --legacy-kms|--builtin-seat|--elogind|--debug) server_options+=("$1") ;;
-        --grab-input) grab_input=true ;;
-        --no-grab-input) grab_input=false ;;
         --wayland) wayland=true ;;
         --terminal) terminal=true ;;
         --nested-wayland) nested=true ;;
@@ -93,10 +89,6 @@ while (($#)); do
     shift
 done
 
-if [[ $grab_input == true ]]; then
-    [[ $mode == --xephyr ]] || fail '--grab-input requires --xephyr'
-    require_program xdotool
-fi
 if [[ $mode == --xephyr ]]; then
     [[ -n ${DISPLAY:-} ]] || fail '--xephyr requires a parent X11 display'
     require_program Xephyr
@@ -131,17 +123,6 @@ case $session in
     sway|labwc) desktop=$session; protocol=wayland; nested=true ;;
 esac
 if [[ -z $desktop ]] && { $wayland || $nested; }; then protocol=wayland; fi
-if [[ $grab_input == auto ]]; then
-    grab_input=false
-    if [[ $mode == --xephyr && $protocol == wayland && -n $session ]] &&
-        { [[ -n $desktop ]] || $requested_nested; }; then
-        if command -v xdotool >/dev/null; then
-            grab_input=true
-        else
-            printf 'startx12: install xdotool for automatic Xephyr input capture.\n' >&2
-        fi
-    fi
-fi
 if $wayland; then nested=false; fi
 if [[ -n $desktop ]] || $requested_nested; then
     filtered=()
@@ -264,31 +245,14 @@ write_authority() {
     } > "$temporary/Xauthority"
 }
 
-grab_xephyr_input() {
-    local window title attempt
-    sleep 0.5
-    window=$(timeout 5 xdotool search --onlyvisible --name "^Xephyr on X12 \\[$$\\]\.[0-9]+") || return 1
-    window=${window%%$'\n'*}
-    timeout 5 xdotool windowfocus --sync "$window" mousemove --window "$window" 200 200 || return 1
-    for ((attempt=0; attempt<10; attempt++)); do
-        title=$(timeout 5 xdotool getwindowname "$window") || return 1
-        [[ $title != *'releases mouse and keyboard'* ]] || return 0
-        timeout 5 xdotool key --window "$window" ctrl+shift || return 1
-        sleep 0.25
-    done
-    return 1
-}
-
 if [[ $mode == --xephyr ]]; then
     make_temporary
     head -c 16 /dev/urandom > "$temporary/cookie"
     write_authority ''
     mkfifo "$temporary/displayfd"
     exec {display_fd}<> "$temporary/displayfd"
-    title=X12
-    if $grab_input; then title="X12 [$$]"; fi
     unset WAYLAND_DISPLAY WAYLAND_SOCKET
-    setsid Xephyr -displayfd "$display_fd" -screen 1024x768 -display "$title" \
+    setsid Xephyr -displayfd "$display_fd" -screen 1024x768 -display X12 \
         -nolisten tcp -auth "$temporary/Xauthority" &
     xephyr_pid=$!
     if ! IFS= read -r -t 10 -u "$display_fd" number || [[ ! $number =~ ^[0-9]+$ ]]; then
@@ -298,9 +262,6 @@ if [[ $mode == --xephyr ]]; then
     write_authority "$number"
     DISPLAY=":$number" XAUTHORITY="$temporary/Xauthority" setsid "${command[@]}" &
     server_pid=$!
-    if $grab_input && ! grab_xephyr_input; then
-        printf 'startx12: automatic capture failed; press Ctrl+Shift in Xephyr.\n' >&2
-    fi
     printf 'startx12: Ctrl+Shift toggles Xephyr mouse and keyboard capture.\n' >&2
     while kill -0 "$server_pid" 2>/dev/null && kill -0 "$xephyr_pid" 2>/dev/null; do
         sleep 0.25

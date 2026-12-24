@@ -16,6 +16,8 @@ struct x12_server {
     struct wlr_output_layout *layout;
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_seat *seat;
+    struct wlr_xdg_decoration_manager_v1 *decorations;
+    struct wlr_server_decoration_manager *legacy_decorations;
     struct wlr_cursor *cursor;
     struct wlr_xcursor_manager *cursor_manager;
     struct x12_window *focused, *pointer_grab, *keyboard_grab, *pointer_hover;
@@ -35,6 +37,8 @@ struct x12_server {
     struct wl_listener motion, absolute, button, axis, frame, request_cursor;
     struct wl_listener request_selection, request_primary_selection;
 };
+
+void x12_wayland_set_window_manager(struct x12_server *server, bool present);
 
 bool x12_terminal_init(struct x12_server *server, const char *socket, bool autostart);
 void x12_terminal_reap(struct x12_server *server);
