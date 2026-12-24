@@ -11,6 +11,7 @@ Usage: startx12 [options] [session [arguments...]]
   --headless          Virtual output
   --xephyr            Run inside an authenticated Xephyr display
   --grab-input        Capture Xephyr keyboard and mouse (Ctrl+Shift toggles)
+  --no-grab-input     Skip automatic input capture for nested Wayland sessions
   --drm-device PATH   DRM device
   --legacy-kms        Use legacy KMS
   --builtin-seat      Use the built-in seat
@@ -65,7 +66,7 @@ make_temporary() {
     fi
 }
 
-mode= override= drm_device= grab_input=false wayland=false terminal=false nested=false
+mode= override= drm_device= grab_input=auto wayland=false terminal=false nested=false
 server_options=()
 while (($#)); do
     case $1 in
@@ -81,6 +82,7 @@ while (($#)); do
         --drm-device=*) drm_device=${1#*=} ;;
         --legacy-kms|--builtin-seat|--elogind|--debug) server_options+=("$1") ;;
         --grab-input) grab_input=true ;;
+        --no-grab-input) grab_input=false ;;
         --wayland) wayland=true ;;
         --terminal) terminal=true ;;
         --nested-wayland) nested=true ;;
@@ -91,7 +93,7 @@ while (($#)); do
     shift
 done
 
-if $grab_input; then
+if [[ $grab_input == true ]]; then
     [[ $mode == --xephyr ]] || fail '--grab-input requires --xephyr'
     require_program xdotool
 fi
@@ -129,6 +131,17 @@ case $session in
     sway|labwc) desktop=$session; protocol=wayland; nested=true ;;
 esac
 if [[ -z $desktop ]] && { $wayland || $nested; }; then protocol=wayland; fi
+if [[ $grab_input == auto ]]; then
+    grab_input=false
+    if [[ $mode == --xephyr && $protocol == wayland && -n $session ]] &&
+        { [[ -n $desktop ]] || $requested_nested; }; then
+        if command -v xdotool >/dev/null; then
+            grab_input=true
+        else
+            printf 'startx12: install xdotool for automatic Xephyr input capture.\n' >&2
+        fi
+    fi
+fi
 if $wayland; then nested=false; fi
 if [[ -n $desktop ]] || $requested_nested; then
     filtered=()
