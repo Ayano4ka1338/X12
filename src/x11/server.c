@@ -99,6 +99,7 @@ struct x12_x11 {
     struct x11_client *bridge_owner;
     struct x12_export *export;
     uint32_t export_focus, export_hover;
+    double export_pointer_x, export_pointer_y;
     uint32_t next_bridge_id;
     struct x11_key_grab *key_grabs;
     uint32_t keyboard_grab_time;
@@ -141,6 +142,8 @@ struct x11_window {
     struct x11_pixmap *background_tile;
     uint32_t id, background_pixel, save_set, dont_propagate;
     uint64_t export_generation;
+    double export_pointer_offset_x, export_pointer_offset_y;
+    bool export_pointer_offset_valid;
     uint32_t events[X11_MAX_CLIENTS];
     struct x11_button_grab grabs[32], active_grab;
     int16_t x, y;
@@ -3572,11 +3575,32 @@ static void query_pointer(struct x11_client *client, uint32_t id)
     }
     struct x12_server *compositor = client->server->compositor;
     double x = compositor->cursor->x, y = compositor->cursor->y;
+    struct x11_window *hover = find_window(client->server, client->server->export_hover);
+    struct x11_window *toplevel = window;
+    while (toplevel && toplevel->parent)
+        toplevel = toplevel->parent;
+    struct x11_window *hover_toplevel = hover;
+    while (hover_toplevel && hover_toplevel->parent)
+        hover_toplevel = hover_toplevel->parent;
+    bool over_export = hover && (!toplevel || hover_toplevel == toplevel);
+    if (over_export) {
+        x = client->server->export_pointer_x;
+        y = client->server->export_pointer_y;
+    } else if (toplevel && toplevel->exported) {
+        if (toplevel->export_pointer_offset_valid) {
+            x += toplevel->export_pointer_offset_x;
+            y += toplevel->export_pointer_offset_y;
+        }
+    }
     double sx, sy;
-    struct wlr_scene_node *node =
-        wlr_scene_node_at(&compositor->scene->tree.node, x, y, &sx, &sy);
+    struct wlr_scene_tree *hit_tree = over_export ? hover->view.tree : NULL;
+    if (!over_export && (!toplevel || !toplevel->exported)) {
+        struct wlr_scene_node *node =
+            wlr_scene_node_at(&compositor->scene->tree.node, x, y, &sx, &sy);
+        hit_tree = node ? node->parent : NULL;
+    }
     uint32_t child = None;
-    for (struct wlr_scene_tree *parent = node ? node->parent : NULL;
+    for (struct wlr_scene_tree *parent = hit_tree;
          parent; parent = parent->node.parent) {
         struct x12_window *view = parent->node.data;
         if (view && view->input == window_input) {
@@ -5641,6 +5665,7 @@ void x12_x11_export_refresh(struct x12_x11 *server, struct x12_export *bridge)
         if (window->parent || !window->mapped || window->input_only || window->override_redirect || window->wayland) {
             if (window->exported) {
                 window->exported = false;
+                window->export_pointer_offset_valid = false;
                 wlr_scene_node_set_enabled(&window->view.tree->node, window->mapped);
             }
             continue;
@@ -5669,6 +5694,7 @@ void x12_x11_export_restore(struct x12_x11 *server)
     wl_list_for_each(window, &server->windows, link) {
         if (window->exported) {
             window->exported = false;
+            window->export_pointer_offset_valid = false;
             wlr_scene_node_set_enabled(&window->view.tree->node, window->mapped);
         }
     }
@@ -5788,6 +5814,14 @@ void x12_x11_export_input(struct x12_x11 *server, uint32_t id, enum x12_input_ki
     struct x12_input_event event = {.kind = kind, .time = time ? time : monotonic_ms(), .code = code, .pressed = pressed,
         .modifiers = mods, .forwarded = true, .root_x = rx + x, .root_y = ry + y, .buttons = buttons};
     if (kind == X12_POINTER_MOTION || kind == X12_POINTER_ENTER || kind == X12_POINTER_LEAVE) {
+        if (kind != X12_POINTER_LEAVE) {
+            // Retain the surface origin in compositor coordinates after wl_pointer.leave.
+            root->export_pointer_offset_x = event.root_x - server->compositor->cursor->x;
+            root->export_pointer_offset_y = event.root_y - server->compositor->cursor->y;
+            root->export_pointer_offset_valid = true;
+        }
+        server->export_pointer_x = event.root_x;
+        server->export_pointer_y = event.root_y;
         struct x11_window *previous = find_window(server, server->export_hover);
         if (kind == X12_POINTER_LEAVE || previous != target) {
             if (previous) { event.kind = X12_POINTER_LEAVE; window_input(&previous->view, &event); }
