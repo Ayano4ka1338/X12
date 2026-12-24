@@ -1,15 +1,19 @@
 #define _POSIX_C_SOURCE 200809L
 #include "server.h"
+#include "../output/fbdev.h"
 #include "../x11/server.h"
 #include <glob.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <wlr/backend.h>
 #include <wlr/backend/headless.h>
 #include <wlr/backend/session.h>
@@ -23,6 +27,64 @@
 #include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/util/log.h>
+
+static FILE *startup_log;
+static bool debug_console;
+static struct timespec log_start;
+
+static void write_log_line(FILE *stream, const char *prefix,
+                           const char *format, va_list args)
+{
+    va_list copy;
+    va_copy(copy, args);
+    fputs(prefix, stream);
+    vfprintf(stream, format, copy);
+    fputc('\n', stream);
+    va_end(copy);
+}
+
+static void server_log(enum wlr_log_importance importance, const char *format, va_list args)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long long ms = (now.tv_sec - log_start.tv_sec) * 1000LL +
+                   (now.tv_nsec - log_start.tv_nsec) / 1000000;
+    const char *level = importance == WLR_ERROR ? "ERROR" :
+                        importance == WLR_DEBUG ? "DEBUG" : "INFO";
+    char prefix[96];
+    snprintf(prefix, sizeof(prefix), "%02lld:%02lld:%02lld.%03lld [%s] ",
+        ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000, level);
+    if (debug_console || importance <= WLR_INFO)
+        write_log_line(stderr, prefix, format, args);
+    if (startup_log) {
+        fprintf(startup_log, "(%s) ", importance == WLR_ERROR ? "EE" :
+                                      importance == WLR_DEBUG ? "DD" : "II");
+        write_log_line(startup_log, prefix, format, args);
+    }
+}
+
+static void open_startup_log(char *path)
+{
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        perror("x12: create startup log");
+        return;
+    }
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        perror("x12: set close-on-exec on startup log");
+        close(fd);
+        unlink(path);
+        return;
+    }
+    startup_log = fdopen(fd, "w");
+    if (!startup_log) {
+        perror("x12: open startup log");
+        close(fd);
+        unlink(path);
+        return;
+    }
+    setvbuf(startup_log, NULL, _IOLBF, 0);
+}
 
 extern char **environ;
 
@@ -108,6 +170,27 @@ static struct wlr_backend *create_backend(struct wl_event_loop *loop, bool headl
     return NULL;
 }
 
+static bool check_active_vt(void)
+{
+    const char *terminal = ttyname(STDIN_FILENO);
+    if (terminal && strncmp(terminal, "/dev/tty", 8) == 0 &&
+            terminal[8] >= '1' && terminal[8] <= '9') {
+        FILE *console = fopen("/sys/class/tty/tty0/active", "r");
+        if (console) {
+            char active[32];
+            bool different = fscanf(console, "%31s", active) == 1 &&
+                             strcmp(terminal + 5, active) != 0;
+            fclose(console);
+            if (different) {
+                fprintf(stderr, "x12: %s is inactive (active VT: %s); switch to %s before launching X12\n",
+                        terminal, active, terminal + 5);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool configure_tty(const char *device)
 {
     if (device) {
@@ -124,10 +207,24 @@ static bool configure_tty(const char *device)
     } else if (!getenv("WLR_DRM_DEVICES")) {
         glob_t cards = {0};
         int result = glob("/dev/dri/card[0-9]*", 0, NULL, &cards);
+        if (result == 0 && cards.gl_pathc == 1) {
+            struct stat info;
+            const char *card = cards.gl_pathv[0];
+            if (stat(card, &info) == 0 && S_ISCHR(info.st_mode) &&
+                setenv("WLR_DRM_DEVICES", card, 1) < 0) {
+                perror("x12: setenv WLR_DRM_DEVICES");
+                globfree(&cards);
+                return false;
+            }
+        }
         globfree(&cards);
         if (result == GLOB_NOMATCH) {
             fputs("x12: no /dev/dri/card* nodes; the current environment does not expose a KMS display device\n",
                   stderr);
+            return false;
+        }
+        if (result != 0) {
+            fputs("x12: could not enumerate /dev/dri/card* nodes\n", stderr);
             return false;
         }
     }
@@ -137,8 +234,23 @@ static bool configure_tty(const char *device)
         return false;
     }
     const char *selection = getenv("WLR_DRM_DEVICES");
-    if (selection)
+    if (selection) {
         wlr_log(WLR_INFO, "Requested KMS device path(s): %s", selection);
+        const char *name = strrchr(selection, '/');
+        if (name && strncmp(name + 1, "card", 4) == 0 &&
+                name[5] && strspn(name + 5, "0123456789") == strlen(name + 5) &&
+                !strchr(selection, ':')) {
+            char pattern[64];
+            if (snprintf(pattern, sizeof(pattern), "/sys/class/drm/%s-*", name + 1) <
+                    (int)sizeof(pattern)) {
+                glob_t connectors = {0};
+                if (glob(pattern, 0, NULL, &connectors) == GLOB_NOMATCH)
+                    wlr_log(WLR_INFO, "No KMS connectors exposed for %s; check the kernel driver's modesetting configuration",
+                            selection);
+                globfree(&connectors);
+            }
+        }
+    }
     return true;
 }
 
@@ -149,6 +261,7 @@ int main(int argc, char **argv)
     bool nested_wayland = false;
     bool terminal = false;
     bool tty = false;
+    bool use_fbdev = false;
     bool debug = false;
     bool legacy_kms = false;
     bool builtin_seat = false;
@@ -160,6 +273,8 @@ int main(int argc, char **argv)
             headless = true;
         } else if (strcmp(argv[i], "--tty") == 0) {
             tty = true;
+        } else if (strcmp(argv[i], "--fbdev") == 0) {
+            use_fbdev = true;
         } else if (strcmp(argv[i], "--session") == 0 && i + 1 < argc) {
             session_command = argv[++i];
         } else if (strcmp(argv[i], "--drm-device") == 0 && i + 1 < argc) {
@@ -180,7 +295,7 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--x11") == 0) {
             enable_x11 = true;
         } else {
-            fputs("Usage: x12 [--headless | --tty [--drm-device PATH] [--legacy-kms] [--builtin-seat | --elogind]] [--x11 | --nested-wayland] [--session COMMAND] [--terminal] [--debug]\n", stderr);
+            fputs("Usage: x12 [--headless | --fbdev | --tty [--drm-device PATH] [--legacy-kms]] [--builtin-seat | --elogind] [--x11 | --nested-wayland] [--session COMMAND] [--terminal] [--debug]\n", stderr);
             return EXIT_FAILURE;
         }
     }
@@ -188,22 +303,57 @@ int main(int argc, char **argv)
         fputs("x12: --nested-wayland requires --session COMMAND\n", stderr);
         return EXIT_FAILURE;
     }
-    if (!headless && !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY") &&
+    if (!headless && !use_fbdev && !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY") &&
         !getenv("WAYLAND_SOCKET") && isatty(STDIN_FILENO))
         tty = true;
     if (headless && tty) {
         fputs("x12: --headless and --tty are mutually exclusive\n", stderr);
         return EXIT_FAILURE;
     }
+    if (use_fbdev && (tty || headless || drm_device || legacy_kms)) {
+        fputs("x12: --fbdev is a separate output mode from DRM and headless\n", stderr);
+        return EXIT_FAILURE;
+    }
     if (builtin_seat && elogind) {
         fputs("x12: --elogind and --builtin-seat are mutually exclusive\n", stderr);
         return EXIT_FAILURE;
     }
-    if ((drm_device || legacy_kms || builtin_seat || elogind) && !tty) {
-        fputs("x12: DRM and seat options require direct TTY mode\n", stderr);
+    if ((drm_device || legacy_kms || builtin_seat || elogind) && !tty && !use_fbdev) {
+        fputs("x12: device and seat options require --tty or --fbdev\n", stderr);
         return EXIT_FAILURE;
     }
-    wlr_log_init(debug ? WLR_DEBUG : WLR_INFO, NULL);
+    /* mkstemp requires the placeholder at the end. */
+    char log_template[] = "/tmp/X12.log.XXXXXX";
+    open_startup_log(log_template);
+    debug_console = debug;
+    clock_gettime(CLOCK_MONOTONIC, &log_start);
+    wlr_log_init(startup_log || debug ? WLR_DEBUG : WLR_INFO, server_log);
+    struct utsname system;
+    bool have_system = uname(&system) == 0;
+    const char *backend = use_fbdev ? "fbdev" : tty ? "DRM/KMS" : headless ? "headless" :
+            getenv("WAYLAND_DISPLAY") || getenv("WAYLAND_SOCKET") ? "nested Wayland" :
+            getenv("DISPLAY") ? "nested X11" : "auto";
+    time_t started = time(NULL);
+    struct tm local;
+    char timestamp[64] = "unknown";
+    if (localtime_r(&started, &local))
+        strftime(timestamp, sizeof(timestamp), "%a %b %e %T %Y", &local);
+    FILE *logs[] = {stderr, startup_log};
+    for (size_t i = 0; i < sizeof(logs) / sizeof(*logs) && logs[i]; ++i) {
+        FILE *stream = logs[i];
+        fprintf(stream, "\nX12 Graphics Server %s\n", X12_VERSION);
+        if (have_system)
+            fprintf(stream, "Current Operating System: %s %s %s\n",
+                    system.sysname, system.release, system.machine);
+        fputs("Markers: (--) probed, (**) from config file, (==) default setting,\n"
+              "         (++) from command line, (!!) notice, (II) informational,\n"
+              "         (WW) warning, (EE) error, (NI) not implemented, (?" "?) unknown,\n"
+              "         (DD) debug.\n", stream);
+        if (startup_log)
+            fprintf(stream, "(==) Log file: \"%s\", Time: %s\n", log_template, timestamp);
+        fprintf(stream, "(II) Output backend: %s\n(II) Client protocols: %s\n\n",
+                backend, enable_x11 ? "Wayland, native X11" : "Wayland");
+    }
     if (legacy_kms && setenv("WLR_DRM_NO_ATOMIC", "1", 1) < 0) {
         perror("x12: setenv WLR_DRM_NO_ATOMIC");
         return EXIT_FAILURE;
@@ -213,6 +363,8 @@ int main(int argc, char **argv)
         perror("x12: setenv LIBSEAT_BACKEND");
         return EXIT_FAILURE;
     }
+    if ((tty || use_fbdev) && !check_active_vt())
+        return EXIT_FAILURE;
     if (tty && !configure_tty(drm_device))
         return EXIT_FAILURE;
 
@@ -223,6 +375,7 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
 
     int status = EXIT_FAILURE;
+    struct x12_fbdev *fbdev = NULL;
     struct x12_x11 *x11 = NULL;
     struct wl_event_loop *loop = wl_display_get_event_loop(server.display);
     struct wl_event_source *interrupt =
@@ -234,8 +387,14 @@ int main(int argc, char **argv)
     if (!interrupt || !terminate || !child)
         goto cleanup;
 
-    server.backend = tty ? wlr_backend_autocreate(loop, &server.session) :
-                           create_backend(loop, headless);
+    if (use_fbdev) {
+        fbdev = x12_fbdev_create(&server, loop);
+        if (!fbdev)
+            goto cleanup;
+    } else {
+        server.backend = tty ? wlr_backend_autocreate(loop, &server.session) :
+                               create_backend(loop, headless);
+    }
     if (!server.backend) {
         fputs(tty ? "x12: could not initialize the TTY backend; see the seat, DRM and libinput messages above\n" :
                     "x12: could not open parent display (use --tty or --headless)\n", stderr);
@@ -278,7 +437,10 @@ int main(int argc, char **argv)
         fputs("x12: could not start the display and input backend\n", stderr);
         goto cleanup;
     }
-    if (headless)
+    if (use_fbdev) {
+        if (!x12_fbdev_add_output(fbdev))
+            goto cleanup;
+    } else if (headless)
         wlr_headless_add_output(server.backend, 1024, 768);
     else if (wlr_backend_is_wl(server.backend))
         wlr_wl_output_create(server.backend);
@@ -321,6 +483,7 @@ cleanup:
     wl_display_destroy_clients(server.display);
     if (server.backend)
         wlr_backend_destroy(server.backend);
+    x12_fbdev_destroy(fbdev);
     if (server.session)
         wlr_session_destroy(server.session);
     if (server.cursor)
@@ -338,5 +501,7 @@ cleanup:
     if (interrupt)
         wl_event_source_remove(interrupt);
     wl_display_destroy(server.display);
+    if (startup_log)
+        fclose(startup_log);
     return status;
 }

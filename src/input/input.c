@@ -1,7 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include "../core/window.h"
 #include "../x11/server.h"
 #include <linux/input-event-codes.h>
 #include <stdlib.h>
+#include <time.h>
 #include <wlr/backend/session.h>
 #include <wlr/backend/x11.h>
 #include <wlr/types/wlr_cursor.h>
@@ -27,6 +29,9 @@ struct x12_keyboard {
     bool vt_keys[KEY_CNT];
     bool wayland_keys[KEY_CNT];
     bool terminal_key;
+    struct wl_event_source *repeat_timer;
+    struct x12_window *repeat_window;
+    uint32_t repeat_key;
 };
 
 struct x12_pointer {
@@ -95,13 +100,15 @@ static void deliver_input(struct x12_window *window, enum x12_input_kind kind,
         .time = time,
         .code = code,
         .pressed = pressed,
-        .modifiers = keyboard ? wlr_keyboard_get_modifiers(keyboard) : 0,
+        .modifiers = keyboard ? keyboard->modifiers.depressed |
+            keyboard->modifiers.latched | keyboard->modifiers.locked : 0,
     };
     window->input(window, &event);
 }
 
 void x12_pointer_motion(struct x12_server *server, uint32_t time)
 {
+    x12_screen_saver_set(server, false);
     if (server->interactive_window) {
         server->interactive_window->update_interactive(server->interactive_window);
         return;
@@ -165,6 +172,7 @@ static void absolute(struct wl_listener *listener, void *data)
 static void button(struct wl_listener *listener, void *data)
 {
     struct x12_server *server = wl_container_of(listener, server, button);
+    x12_screen_saver_set(server, false);
     struct wlr_pointer_button_event *event = data;
     bool pressed = event->state == WL_POINTER_BUTTON_STATE_PRESSED;
     struct wlr_seat *seat = server->seat;
@@ -244,6 +252,7 @@ static void button(struct wl_listener *listener, void *data)
 static void axis(struct wl_listener *listener, void *data)
 {
     struct x12_server *server = wl_container_of(listener, server, axis);
+    x12_screen_saver_set(server, false);
     struct wlr_pointer_axis_event *event = data;
     if (server->interactive_window)
         return;
@@ -299,12 +308,32 @@ static void request_cursor(struct wl_listener *listener, void *data)
                                event->hotspot_x, event->hotspot_y);
 }
 
+static int repeat_x11_key(void *data)
+{
+    struct x12_keyboard *keyboard = data;
+    struct x12_server *server = keyboard->server;
+    if (server->focused != keyboard->repeat_window || server->keyboard_grab ||
+            wlr_seat_get_keyboard(server->seat) != keyboard->device ||
+            (server->session && !server->session->active))
+        return 0;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint32_t time = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    deliver_input(server->focused, X12_KEYBOARD_KEY, time, keyboard->repeat_key, false);
+    deliver_input(server->focused, X12_KEYBOARD_KEY, time, keyboard->repeat_key, true);
+    wl_event_source_timer_update(keyboard->repeat_timer, 40);
+    return 0;
+}
+
 static void key(struct wl_listener *listener, void *data)
 {
     struct x12_keyboard *keyboard = wl_container_of(listener, keyboard, key);
+    x12_screen_saver_set(keyboard->server, false);
     struct wlr_keyboard_key_event *event = data;
     bool pressed = event->state == WL_KEYBOARD_KEY_STATE_PRESSED;
     uint32_t code = event->keycode;
+    if (keyboard->repeat_timer && code == keyboard->repeat_key)
+        wl_event_source_timer_update(keyboard->repeat_timer, 0);
     if (code == KEY_ENTER) {
         if (!pressed && keyboard->terminal_key) {
             keyboard->terminal_key = false;
@@ -349,9 +378,19 @@ static void key(struct wl_listener *listener, void *data)
     struct x12_window *window = keyboard->server->keyboard_grab;
     if (!window)
         window = keyboard->server->focused;
+    if (!window && !keyboard->server->nested_wayland)
+        window = x12_x11_root_input(keyboard->server->x11);
     if (window && window->input) {
+        bool grabbed = keyboard->server->keyboard_grab != NULL;
         deliver_input(window, X12_KEYBOARD_KEY, event->time_msec, event->keycode,
                       event->state == WL_KEYBOARD_KEY_STATE_PRESSED);
+        if (pressed && keyboard->repeat_timer && !grabbed &&
+                !keyboard->server->keyboard_grab && window == keyboard->server->focused &&
+                xkb_keymap_key_repeats(keyboard->device->keymap, code + 8)) {
+            keyboard->repeat_window = window;
+            keyboard->repeat_key = code;
+            wl_event_source_timer_update(keyboard->repeat_timer, 600);
+        }
         // A grab may start after the Wayland client saw a modifier press.
         if (!pressed && code < KEY_CNT && keyboard->wayland_keys[code]) {
             keyboard->wayland_keys[code] = false;
@@ -393,6 +432,18 @@ static void keyboard_destroy(struct wl_listener *listener, void *data)
     struct x12_keyboard *keyboard = wl_container_of(listener, keyboard, destroy);
     struct x12_server *server = keyboard->server;
     bool active = wlr_seat_get_keyboard(server->seat) == keyboard->device;
+    if (active) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        uint32_t time = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+        for (size_t i = 0; i < keyboard->device->num_keycodes; ++i) {
+            uint32_t code = keyboard->device->keycodes[i];
+            if (code < KEY_CNT && keyboard->wayland_keys[code])
+                wlr_seat_keyboard_notify_key(server->seat, time, code, WL_KEYBOARD_KEY_STATE_RELEASED);
+        }
+        struct wlr_keyboard_modifiers cleared = {0};
+        wlr_seat_keyboard_notify_modifiers(server->seat, &cleared);
+    }
     wl_list_remove(&keyboard->key.link);
     wl_list_remove(&keyboard->modifiers.link);
     wl_list_remove(&keyboard->destroy.link);
@@ -405,6 +456,8 @@ static void keyboard_destroy(struct wl_listener *listener, void *data)
         wlr_seat_set_keyboard(server->seat, next->device);
     }
     update_seat_capabilities(server);
+    if (keyboard->repeat_timer)
+        wl_event_source_remove(keyboard->repeat_timer);
     free(keyboard);
 }
 
@@ -446,6 +499,8 @@ static void new_input(struct wl_listener *listener, void *data)
         return;
     keyboard->server = server;
     keyboard->device = wlr_keyboard;
+    keyboard->repeat_timer = wl_event_loop_add_timer(
+        wl_display_get_event_loop(server->display), repeat_x11_key, keyboard);
     keyboard->key.notify = key;
     keyboard->modifiers.notify = modifiers;
     keyboard->destroy.notify = keyboard_destroy;
@@ -476,6 +531,33 @@ static void request_primary_selection(struct wl_listener *listener, void *data)
     wlr_seat_set_primary_selection(server->seat, event->source, event->serial);
 }
 
+static void session_input_active(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    struct x12_server *server = wl_container_of(listener, server, session_input_active);
+    if (server->session->active) {
+        x12_pointer_motion(server, 0);
+        wlr_seat_pointer_notify_frame(server->seat);
+        if (server->focused)
+            x12_window_set_focus(server, server->focused);
+        return;
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint32_t time = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    wlr_seat_pointer_end_grab(server->seat);
+    struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
+    for (size_t i = pointer->button_count; i > 0; --i)
+        wlr_seat_pointer_notify_button(server->seat, time,
+            pointer->buttons[i - 1], WL_POINTER_BUTTON_STATE_RELEASED);
+    wlr_seat_pointer_notify_frame(server->seat);
+    wlr_seat_pointer_notify_clear_focus(server->seat);
+    server->pointer_grab_buttons = 0;
+    x12_x11_reset_grabs(server->x11);
+    server->pointer_grab = NULL;
+    x12_window_end_interactive(server);
+}
+
 bool x12_input_init(struct x12_server *server)
 {
     wl_list_init(&server->keyboards);
@@ -491,6 +573,10 @@ bool x12_input_init(struct x12_server *server)
     wlr_cursor_set_xcursor(server->cursor, server->cursor_manager, "default");
     update_seat_capabilities(server);
 
+    if (server->session) {
+        server->session_input_active.notify = session_input_active;
+        wl_signal_add(&server->session->events.active, &server->session_input_active);
+    }
     server->new_input.notify = new_input;
     server->motion.notify = motion;
     server->absolute.notify = absolute;

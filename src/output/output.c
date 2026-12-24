@@ -17,6 +17,26 @@ struct x12_output {
     struct wl_listener frame, request_state, destroy, session_active;
 };
 
+bool x12_screen_saver_set(struct x12_server *server, bool active)
+{
+    if (active == (server->screen_saver != NULL))
+        return true;
+    if (!active) {
+        wlr_scene_node_destroy(&server->screen_saver->node);
+        server->screen_saver = NULL;
+        return true;
+    }
+    struct wlr_box box;
+    wlr_output_layout_get_box(server->layout, NULL, &box);
+    const float black[4] = {0, 0, 0, 1};
+    server->screen_saver = wlr_scene_rect_create(&server->scene->tree,
+        box.width, box.height, black);
+    if (!server->screen_saver)
+        return false;
+    wlr_scene_node_set_position(&server->screen_saver->node, box.x, box.y);
+    return true;
+}
+
 static void session_active(struct wl_listener *listener, void *data)
 {
     struct x12_output *output = wl_container_of(listener, output, session_active);
@@ -34,6 +54,8 @@ static void frame(struct wl_listener *listener, void *data)
     if (output->server->session && !output->server->session->active)
         return;
     x12_x11_flush_pixels(output->server->x11);
+    if (output->server->screen_saver)
+        wlr_scene_node_raise_to_top(&output->server->screen_saver->node);
     if (wlr_scene_output_commit(output->scene, NULL)) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);

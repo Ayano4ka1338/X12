@@ -15,7 +15,7 @@ enum x12_input_kind {
 struct x12_input_event {
     enum x12_input_kind kind;
     uint32_t time, code;
-    uint16_t modifiers;
+    uint32_t modifiers;
     bool pressed;
     bool forwarded;
     double root_x, root_y;

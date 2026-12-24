@@ -13,6 +13,7 @@ struct x12_server {
     struct wlr_renderer *renderer;
     struct wlr_allocator *allocator;
     struct wlr_scene *scene;
+    struct wlr_scene_rect *screen_saver;
     struct wlr_output_layout *layout;
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_seat *seat;
@@ -35,10 +36,11 @@ struct x12_server {
     bool nested_wayland;
     struct wl_listener backend_destroy, new_output, new_toplevel, new_popup, new_input, new_decoration;
     struct wl_listener motion, absolute, button, axis, frame, request_cursor;
-    struct wl_listener request_selection, request_primary_selection;
+    struct wl_listener request_selection, request_primary_selection, session_input_active;
 };
 
 void x12_wayland_set_window_manager(struct x12_server *server, bool present);
+bool x12_screen_saver_set(struct x12_server *server, bool active);
 
 bool x12_terminal_init(struct x12_server *server, const char *socket, bool autostart);
 void x12_terminal_reap(struct x12_server *server);

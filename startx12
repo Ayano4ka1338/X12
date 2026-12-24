@@ -8,7 +8,9 @@ Usage: startx12 [options] [session [arguments...]]
 
   --x12 PATH          X12 executable
   --tty               Direct DRM output
+  --nouveau           Direct DRM output on a card using Nouveau
   --headless          Virtual output
+  --fbdev             Software output on /dev/fb0 from an active VT
   --xephyr            Run inside an authenticated Xephyr display
   --drm-device PATH   DRM device
   --legacy-kms        Use legacy KMS
@@ -64,12 +66,12 @@ make_temporary() {
     fi
 }
 
-mode= override= drm_device= wayland=false terminal=false nested=false
+mode= override= drm_device= nouveau=false wayland=false terminal=false nested=false
 server_options=()
 while (($#)); do
     case $1 in
         -h|--help) usage; exit 0 ;;
-        --tty|--headless|--xephyr)
+        --tty|--headless|--xephyr|--fbdev)
             [[ -z $mode || $mode == "$1" ]] || fail 'choose only one output mode'
             mode=$1 ;;
         --x12|--drm-device)
@@ -78,6 +80,7 @@ while (($#)); do
             shift ;;
         --x12=*) override=${1#*=} ;;
         --drm-device=*) drm_device=${1#*=} ;;
+        --nouveau) nouveau=true ;;
         --legacy-kms|--builtin-seat|--elogind|--debug) server_options+=("$1") ;;
         --wayland) wayland=true ;;
         --terminal) terminal=true ;;
@@ -88,6 +91,31 @@ while (($#)); do
     esac
     shift
 done
+
+if $nouveau; then
+    [[ -z $mode || $mode == --tty ]] || fail '--nouveau requires direct TTY output'
+    [[ -z $drm_device ]] || fail 'use --tty --drm-device PATH to select a specific card'
+    mode=--tty
+    cards=()
+    detected_cards=()
+    for entry in /sys/class/drm/card[0-9]*; do
+        name=${entry##*/}
+        [[ $name =~ ^card[0-9]+$ && -c /dev/dri/$name ]] || continue
+        driver=$(readlink -- "$entry/device/driver" 2>/dev/null) || driver=unbound
+        driver=${driver##*/}
+        detected_cards+=("/dev/dri/$name ($driver)")
+        if [[ $driver == nouveau ]]; then cards+=("/dev/dri/$name"); fi
+    done
+    case ${#cards[@]} in
+        0)
+            if ((${#detected_cards[@]})); then
+                fail "--nouveau requires a card bound to Nouveau. Detected: ${detected_cards[*]}"
+            fi
+            fail '--nouveau found no accessible /dev/dri/card* device nodes' ;;
+        1) drm_device=${cards[0]} ;;
+        *) fail 'multiple Nouveau cards found; choose one with --tty --drm-device PATH' ;;
+    esac
+fi
 
 if [[ $mode == --xephyr ]]; then
     [[ -n ${DISPLAY:-} ]] || fail '--xephyr requires a parent X11 display'
@@ -105,7 +133,7 @@ else
     server=$(command -v x12) || fail 'X12 executable not found; build with meson compile -C build or install X12'
 fi
 command=("$server")
-if [[ $mode == --tty || $mode == --headless ]]; then command+=("$mode"); fi
+if [[ -n $mode && $mode != --xephyr ]]; then command+=("$mode"); fi
 command+=("${server_options[@]}")
 if [[ -n $drm_device ]]; then command+=(--drm-device "$drm_device"); fi
 
@@ -278,7 +306,12 @@ if [[ $mode == --xephyr ]]; then
 fi
 
 if [[ -z $temporary ]]; then exec "${command[@]}"; fi
-setsid "${command[@]}" &
+if [[ $mode == --tty || $mode == --fbdev ]]; then
+    # Keep the controlling VT and the original stdin while supervising X12.
+    "${command[@]}" <&0 &
+else
+    setsid "${command[@]}" &
+fi
 server_pid=$!
 status=0
 wait "$server_pid" || status=$?
