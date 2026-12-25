@@ -22,8 +22,9 @@ Usage: startx12 [options] [session [arguments...]]
   --nested-wayland    Export native X11 windows to a Wayland compositor
   -h, --help          Show this help
 
-Desktop aliases: xfce, xfce4, xfce4-session, openbox, openbox-session,
-                 i3, sway, labwc
+Session: an installed desktop session ID, a session .desktop file,
+         or an executable with arguments. Use -- to run an executable
+         directly even when an installed session has the same name.
 HELP
 }
 
@@ -68,6 +69,7 @@ make_temporary() {
 
 mode= override= drm_device= nouveau=false wayland=false terminal=false nested=false
 server_options=()
+direct=false
 while (($#)); do
     case $1 in
         -h|--help) usage; exit 0 ;;
@@ -85,7 +87,7 @@ while (($#)); do
         --wayland) wayland=true ;;
         --terminal) terminal=true ;;
         --nested-wayland) nested=true ;;
-        --) shift; break ;;
+        --) direct=true; shift; break ;;
         -*) fail "unknown option: $1" ;;
         *) break ;;
     esac
@@ -137,126 +139,143 @@ if [[ -n $mode && $mode != --xephyr ]]; then command+=("$mode"); fi
 command+=("${server_options[@]}")
 if [[ -n $drm_device ]]; then command+=(--drm-device "$drm_device"); fi
 
-requested_nested=$nested
 session=${1:-}
 if (($#)); then shift; fi
-options=("$@")
-executable=$session
-desktop=
+session_command=("$session")
 protocol=x11
-case $session in
-    xfce|xfce4|xfce4-session) executable=xfce4-session; desktop=XFCE ;;
-    openbox|openbox-session) executable=openbox-session; desktop=Openbox ;;
-    i3) desktop=i3 ;;
-    sway|labwc) desktop=$session; protocol=wayland; nested=true ;;
-esac
-if [[ -z $desktop ]] && { $wayland || $nested; }; then protocol=wayland; fi
-if $wayland; then nested=false; fi
-if [[ -n $desktop ]] || $requested_nested; then
-    filtered=()
-    for option in "${options[@]}"; do
-        if [[ $option == --terminal ]]; then terminal=true; else filtered+=("$option"); fi
-    done
-    options=("${filtered[@]}")
+entry=
+desktop=
+if $wayland || $nested; then protocol=wayland; fi
+
+if [[ -n $session ]] && ! $direct; then
+    if [[ $session == */*.desktop ]]; then
+        [[ -r $session ]] || fail "cannot read session file: $session"
+        entry=$session
+        case ${session%/*} in
+            */xsessions|xsessions) protocol=x11 ;;
+            */wayland-sessions|wayland-sessions) protocol=wayland ;;
+        esac
+    elif [[ $session != */* ]]; then
+        IFS=: read -r -a data_dirs <<< "${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+        data_dirs=("${XDG_DATA_HOME:-$HOME/.local/share}" "${data_dirs[@]}")
+        session_dirs=(wayland-sessions xsessions)
+        if [[ $protocol == x11 ]]; then session_dirs=(xsessions wayland-sessions); fi
+        for directory in "${session_dirs[@]}"; do
+            for data_dir in "${data_dirs[@]}"; do
+                [[ $data_dir == /* ]] || continue
+                candidate=$data_dir/$directory/${session%.desktop}.desktop
+                if [[ -f $candidate ]]; then
+                    entry=$candidate
+                    if [[ $directory == wayland-sessions ]]; then
+                        protocol=wayland
+                    else
+                        protocol=x11
+                    fi
+                    break 2
+                fi
+            done
+        done
+        if [[ -z $entry && $session == *.desktop ]]; then
+            fail "session file not found: $session"
+        fi
+    fi
 fi
+
+if [[ -n $entry ]]; then
+    require_program python3
+    # Produce NUL-delimited arguments. Exec entries are data, never shell code.
+    readarray -d '' -t fields < <(python3 - "$entry" <<'PYTHON'
+import configparser
+import os
+import re
+import shlex
+import shutil
+import sys
+
+path = sys.argv[1]
+
+def unescape(value):
+    backslash = chr(92)
+    escapes = {"s": " ", "n": chr(10), "t": chr(9), "r": chr(13), backslash: backslash}
+    pattern = re.escape(backslash) + "(.)"
+    return re.sub(pattern, lambda match: escapes.get(match[1], match[0]), value)
+
+try:
+    parser = configparser.ConfigParser(interpolation=None)
+    with open(path, encoding="utf-8") as source:
+        parser.read_file(source)
+    entry = parser["Desktop Entry"]
+    if entry.getboolean("Hidden", fallback=False) or entry.get("Type") != "Application":
+        raise ValueError("session entry is hidden or is not an application")
+    try_exec = unescape(entry.get("TryExec", ""))
+    if try_exec and not shutil.which(try_exec):
+        raise ValueError(f"TryExec program is unavailable: {try_exec}")
+
+    lexer = shlex.shlex(unescape(entry["Exec"]), posix=True)
+    lexer.quotes = '"'
+    lexer.commenters = ""
+    lexer.whitespace_split = True
+    args = []
+    for argument in lexer:
+        if argument in ("%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%v", "%m"):
+            continue
+        if argument == "%i":
+            if entry.get("Icon"):
+                args.extend(("--icon", unescape(entry["Icon"])))
+            continue
+
+        def field(match):
+            code = match[1]
+            if code == "%":
+                return "%"
+            if code == "c":
+                return unescape(entry.get("Name", ""))
+            if code == "k":
+                return os.path.abspath(path)
+            raise ValueError(f"unsupported Exec field code: %{code}")
+
+        args.append(re.sub(r"%(.)", field, argument))
+    if not args or not args[0]:
+        raise ValueError("empty Exec command")
+    desktop = unescape(entry.get("DesktopNames", "")).strip(";").replace(";", ":")
+    values = (desktop, *args)
+    if any("\0" in value for value in values):
+        raise ValueError("NUL in session entry")
+    sys.stdout.buffer.write(b"\0".join(map(os.fsencode, values)) + b"\0")
+except (OSError, ValueError, KeyError, configparser.Error) as error:
+    sys.exit(f"startx12: {path}: {error}")
+PYTHON
+    )
+    ((${#fields[@]} >= 2)) || fail "could not load session: $entry"
+    desktop=${fields[0]}
+    session_command=("${fields[@]:1}")
+fi
+
+if $wayland && $nested; then fail 'choose --wayland or --nested-wayland'; fi
+if [[ $protocol == x11 ]] && { $wayland || $nested; }; then
+    fail "$session is an X11 session"
+fi
+if [[ $protocol == wayland ]] && ! $wayland; then nested=true; fi
 if $terminal; then require_program xfce4-terminal; command+=(--terminal); fi
 if $nested; then command+=(--nested-wayland); elif ! $wayland; then command+=(--x11); fi
 
-# Preserve user Sway settings and disable its separate Xwayland server.
-sway_config() {
-    local base= option index
-    local -a rest=()
-    for ((index=0; index<${#options[@]}; index++)); do
-        option=${options[index]}
-        case $option in
-            -c|--config)
-                ((index+1 < ${#options[@]})) || fail "$option requires a file"
-                index=$((index+1)); base=${options[index]} ;;
-            --config=*) base=${option#*=} ;;
-            *) rest+=("$option") ;;
-        esac
-    done
-    if [[ -z $base ]]; then
-        for option in "${XDG_CONFIG_HOME:-$HOME/.config}/sway/config" "$HOME/.sway/config" /etc/sway/config; do
-            if [[ -f $option ]]; then base=$option; break; fi
-        done
-    fi
-    make_temporary
-    if [[ -n $base ]]; then
-        base=$(realpath -- "$base") || fail 'cannot resolve Sway config'
-        printf 'include "%s"\n' "${base//\"/\\\"}" > "$temporary/sway.conf"
-    else
-        : > "$temporary/sway.conf"
-    fi
-    printf 'xwayland disable\n' >> "$temporary/sway.conf"
-    options=(-c "$temporary/sway.conf" "${rest[@]}")
-}
-
-# XML-aware editing preserves existing labwc settings and comments.
-labwc_config() {
-    local base= config_dir= option index
-    local -a rest=()
-    for ((index=0; index<${#options[@]}; index++)); do
-        option=${options[index]}
-        case $option in
-            -c|--config|-C|--config-dir)
-                ((index+1 < ${#options[@]})) || fail "$option requires a value"
-                index=$((index+1))
-                if [[ $option == -c || $option == --config ]]; then
-                    base=${options[index]}
-                else
-                    config_dir=${options[index]}; rest+=("$option" "$config_dir")
-                fi ;;
-            --config=*) base=${option#*=} ;;
-            --config-dir=*) config_dir=${option#*=}; rest+=("$option") ;;
-            *) rest+=("$option") ;;
-        esac
-    done
-    if [[ -z $base ]]; then
-        if [[ -n $config_dir ]]; then
-            [[ ! -f $config_dir/rc.xml ]] || base=$config_dir/rc.xml
-        else
-            for option in "${XDG_CONFIG_HOME:-$HOME/.config}/labwc/rc.xml" /etc/xdg/labwc/rc.xml; do
-                if [[ -f $option ]]; then base=$option; break; fi
-            done
-        fi
-    fi
-    make_temporary
-    if [[ -z $base ]]; then
-        printf '<labwc_config><core><xwaylandPersistence>no</xwaylandPersistence></core></labwc_config>\n' > "$temporary/rc.xml"
-    else
-        require_program perl
-        perl -MXML::LibXML -e '
-            my ($source, $destination) = @ARGV;
-            my $document = XML::LibXML->load_xml(location => $source, no_network => 1);
-            my $root = $document->documentElement;
-            my ($core) = $root->findnodes("./core");
-            $core ||= $root->appendChild($document->createElement("core"));
-            my ($persistence) = $core->findnodes("./xwaylandPersistence");
-            $persistence ||= $core->appendChild($document->createElement("xwaylandPersistence"));
-            $persistence->removeChildNodes;
-            $persistence->appendText("no");
-            $document->toFile($destination);
-        ' "$base" "$temporary/rc.xml" || fail 'cannot prepare labwc config (requires Perl XML::LibXML)'
-    fi
-    options=(-c "$temporary/rc.xml" "${rest[@]}")
-}
-
 if [[ -n $session ]]; then
-    if $wayland && [[ $protocol == x11 ]]; then fail "$session requires native X11"; fi
-    require_program "$executable"
-    environment=(env -u XAUTHORITY -u SESSION_MANAGER -u WAYLAND_SOCKET -u SWAYSOCK -u I3SOCK)
-    if [[ -n $desktop ]]; then
+    require_program "${session_command[0]}"
+    environment=(env -u XAUTHORITY -u SESSION_MANAGER -u WAYLAND_SOCKET
+                     -u XDG_CURRENT_DESKTOP -u XDG_SESSION_DESKTOP)
+    if [[ -n $entry ]]; then
         require_program dbus-run-session
+        session_id=${entry##*/}
         environment+=(-u DBUS_SESSION_BUS_ADDRESS -u DBUS_SESSION_BUS_PID
-                      "XDG_CURRENT_DESKTOP=$desktop" "GDK_BACKEND=$protocol")
-        if [[ $protocol == wayland ]]; then environment+=(WLR_BACKENDS=wayland WLR_RENDERER=pixman); fi
+                      "XDG_SESSION_DESKTOP=${session_id%.desktop}")
+        if [[ -n $desktop ]]; then environment+=("XDG_CURRENT_DESKTOP=$desktop"); fi
     fi
     environment+=("XDG_SESSION_TYPE=$protocol")
-    if [[ -n $desktop ]]; then environment+=(dbus-run-session --); fi
-    if [[ $session == sway ]]; then sway_config; fi
-    if [[ $session == labwc ]] && $nested; then labwc_config; fi
-    command+=(--session "$(quote_command "${environment[@]}" "$executable" "${options[@]}")")
+    if [[ $protocol == wayland ]]; then
+        environment+=(WLR_BACKENDS=wayland WLR_RENDERER=pixman)
+    fi
+    if [[ -n $entry ]]; then environment+=(dbus-run-session --); fi
+    command+=(--session "exec $(quote_command "${environment[@]}" "${session_command[@]}" "$@")")
 fi
 
 # Write a FamilyWild MIT-MAGIC-COOKIE-1 record. Xephyr initially reads the
@@ -305,15 +324,4 @@ if [[ $mode == --xephyr ]]; then
     exit 1
 fi
 
-if [[ -z $temporary ]]; then exec "${command[@]}"; fi
-if [[ $mode == --tty || $mode == --fbdev ]]; then
-    # Keep the controlling VT and the original stdin while supervising X12.
-    "${command[@]}" <&0 &
-else
-    setsid "${command[@]}" &
-fi
-server_pid=$!
-status=0
-wait "$server_pid" || status=$?
-server_pid=
-exit "$status"
+exec "${command[@]}"

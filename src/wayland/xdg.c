@@ -17,7 +17,7 @@ struct x12_toplevel {
     struct x12_window window;
     struct wlr_xdg_toplevel *xdg;
     struct wl_listener map, unmap, commit, destroy;
-    struct wl_listener maximize, fullscreen, layout_change, request_move, request_resize, title;
+    struct wl_listener maximize, fullscreen, layout_change, workarea_change, request_move, request_resize, title;
     struct wlr_box grab_geometry;
     double grab_x, grab_y;
     uint32_t resize_edges, resize_serial;
@@ -90,13 +90,19 @@ static bool attach_xdg_scene(struct wlr_scene_tree *parent,
     return true;
 }
 
+bool x12_wayland_attach_popup(struct wlr_scene_tree *parent, struct wlr_xdg_popup *popup)
+{
+    return popup->base->data || attach_xdg_scene(parent, popup->base);
+}
+
 static void new_popup(struct wl_listener *listener, void *data)
 {
     (void)listener;
     struct wlr_xdg_popup *popup = data;
-    struct wlr_xdg_surface *parent = NULL;
-    if (popup->parent)
-        parent = wlr_xdg_surface_try_from_wlr_surface(popup->parent);
+    /* Layer-shell clients assign the parent after xdg_surface.get_popup. */
+    if (!popup->parent || popup->base->data)
+        return;
+    struct wlr_xdg_surface *parent = wlr_xdg_surface_try_from_wlr_surface(popup->parent);
     struct x12_xdg_scene *parent_scene = parent ? parent->data : NULL;
     if (!parent_scene) {
         wl_resource_post_error(popup->base->client->resource,
@@ -341,7 +347,11 @@ static struct wlr_box output_box(struct x12_toplevel *view)
     if (!output)
         output = wlr_output_layout_get_center_output(layout);
     struct wlr_box box = {0};
-    wlr_output_layout_get_box(layout, output, &box);
+    if (output && !view->nested_output && !view->xdg->requested.fullscreen &&
+        view->xdg->requested.maximized)
+        x12_output_get_workarea(view->window.server, output, &box);
+    else
+        wlr_output_layout_get_box(layout, output, &box);
     return box;
 }
 
@@ -379,6 +389,14 @@ static void layout_change(struct wl_listener *listener, void *data)
     (void)data;
     struct x12_toplevel *view = wl_container_of(listener, view, layout_change);
     if (view->nested_output || view->xdg->requested.fullscreen || view->xdg->requested.maximized)
+        configure_toplevel(view);
+}
+
+static void workarea_change(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    struct x12_toplevel *view = wl_container_of(listener, view, workarea_change);
+    if (view->xdg->requested.maximized)
         configure_toplevel(view);
 }
 
@@ -456,6 +474,7 @@ static void destroy(struct wl_listener *listener, void *data)
     wl_list_remove(&view->maximize.link);
     wl_list_remove(&view->fullscreen.link);
     wl_list_remove(&view->layout_change.link);
+    wl_list_remove(&view->workarea_change.link);
     wl_list_remove(&view->request_move.link);
     wl_list_remove(&view->request_resize.link);
     wl_list_remove(&view->title.link);
@@ -548,6 +567,7 @@ static void new_toplevel(struct wl_listener *listener, void *data)
     view->maximize.notify = maximize;
     view->fullscreen.notify = fullscreen;
     view->layout_change.notify = layout_change;
+    view->workarea_change.notify = workarea_change;
     view->request_move.notify = request_move;
     view->request_resize.notify = request_resize;
     wl_signal_add(&xdg->events.request_move, &view->request_move);
@@ -555,6 +575,7 @@ static void new_toplevel(struct wl_listener *listener, void *data)
     wl_signal_add(&xdg->events.request_maximize, &view->maximize);
     wl_signal_add(&xdg->events.request_fullscreen, &view->fullscreen);
     wl_signal_add(&server->layout->events.change, &view->layout_change);
+    wl_signal_add(&server->workarea_changed, &view->workarea_change);
     wl_signal_add(&surface->events.map, &view->map);
     wl_signal_add(&surface->events.unmap, &view->unmap);
     wl_signal_add(&surface->events.commit, &view->commit);
@@ -574,7 +595,7 @@ bool x12_wayland_init(struct x12_server *server)
     struct wlr_xdg_shell *shell = wlr_xdg_shell_create(server->display, 5);
     server->decorations = wlr_xdg_decoration_manager_v1_create(server->display);
     server->legacy_decorations = wlr_server_decoration_manager_create(server->display);
-    if (!shell || !server->decorations || !server->legacy_decorations)
+    if (!shell || !server->decorations || !server->legacy_decorations || !x12_layer_init(server))
         return false;
     x12_wayland_set_window_manager(server, false);
     server->new_decoration.notify = new_decoration;

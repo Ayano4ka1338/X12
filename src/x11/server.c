@@ -31,6 +31,7 @@
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/util/box.h>
+#include <wlr/util/log.h>
 
 enum {
     X11_RANDR = 128,
@@ -82,9 +83,15 @@ struct x11_sync_alarm {
     uint8_t state;
 };
 
+struct x11_pointer_event {
+    struct wl_list link;
+    struct x12_input_event event;
+    uint32_t window;
+};
+
 struct x12_x11 {
     struct wl_event_loop *loop;
-    struct wl_event_source *listener, *abstract_listener;
+    struct wl_event_source *listener, *abstract_listener, *visibility_idle;
     struct wl_list clients, windows, root_properties, pixmaps;
     struct x11_atoms atoms;
     struct x11_selection selections[64];
@@ -97,6 +104,13 @@ struct x12_x11 {
     struct x11_client *keyboard_grab_owner, *server_grab_owner;
     struct x11_window *root_grab_window;
     struct x11_window *export_pointer_grab;
+    struct wl_list frozen_pointer_events;
+    unsigned frozen_pointer_count;
+    struct x11_window *sync_pointer_grab;
+    struct x11_client *sync_pointer_owner;
+    bool keyboard_pointer_freeze;
+    uint32_t sync_pointer_time;
+    bool pointer_frozen, pointer_freeze_on_button;
     struct x11_client *bridge_owner;
     struct x12_export *export;
     uint32_t export_focus, export_hover;
@@ -141,7 +155,7 @@ struct x11_window {
     struct wlr_scene_buffer *content;
     struct x12_pixels *pixels;
     struct x11_pixmap *background_tile;
-    uint32_t id, background_pixel, save_set, dont_propagate, colormap;
+    uint32_t id, background_pixel, border_pixel, save_set, dont_propagate, colormap;
     uint64_t export_generation;
     uint32_t export_popup_parent;
     double export_pointer_offset_x, export_pointer_offset_y;
@@ -151,7 +165,8 @@ struct x11_window {
     int16_t x, y;
     uint16_t width, height;
     uint16_t border_width;
-    uint8_t bit_gravity, win_gravity;
+    uint8_t bit_gravity, win_gravity, visibility;
+    bool visibility_valid;
     bool mapped, override_redirect, input_only, background_none, pixels_pending, exported;
 };
 
@@ -169,9 +184,10 @@ struct x11_pixmap {
 struct x11_gc {
     uint32_t id, foreground, background, plane_mask;
     uint8_t function, fill_style, subwindow_mode;
-    struct x11_pixmap *stipple, *tile;
+    struct x11_pixmap *stipple, *tile, *clip_mask;
     uint16_t line_width;
-    int16_t clip_x, clip_y;
+    uint8_t cap_style;
+    int16_t clip_x, clip_y, tile_x, tile_y;
     unsigned clip_count;
     bool clip_enabled;
     struct wlr_box clip_rects[128];
@@ -297,8 +313,18 @@ static bool window_viewable(const struct x11_window *window)
     return true;
 }
 
+static void clear_frozen_pointer_events(struct x12_x11 *server);
+
 static void release_keyboard_grab(struct x12_x11 *server)
 {
+    if (server->keyboard_pointer_freeze) {
+        server->keyboard_pointer_freeze = false;
+        server->pointer_frozen = false;
+        server->pointer_freeze_on_button = false;
+        server->sync_pointer_grab = NULL;
+        server->sync_pointer_owner = NULL;
+        clear_frozen_pointer_events(server);
+    }
     server->keyboard_grab_owner = NULL;
     server->keyboard_grab_window = 0;
     server->keyboard_grab_keycode = 0;
@@ -353,7 +379,7 @@ static void destroy_window_tree(struct x11_window *window, bool notify_unmap)
         struct x12_window *wayland = window->wayland;
         x12_window_hide(wayland);
         wayland->x11_proxy = NULL;
-        wlr_scene_node_reparent(&wayland->tree->node, &wayland->server->scene->tree);
+        wlr_scene_node_reparent(&wayland->tree->node, wayland->server->windows);
         window->wayland = NULL;
     }
     for (size_t i = 0; i < X11_MAX_KEY_GRABS; ++i) {
@@ -518,6 +544,7 @@ static void client_destroy(struct x11_client *client)
     for (size_t i = 0; i < X11_MAX_GCS; ++i) {
         pixmap_unref(client->graphics_contexts[i].stipple);
         pixmap_unref(client->graphics_contexts[i].tile);
+        pixmap_unref(client->graphics_contexts[i].clip_mask);
     }
     struct x11_pixmap *pixmap, *next;
     wl_list_for_each_safe(pixmap, next, &client->server->pixmaps, link) {
@@ -620,9 +647,8 @@ static uint8_t *packet(struct x11_client *client, uint8_t type)
 static void request_error(struct x11_client *client, uint8_t opcode,
                           uint8_t error, uint32_t value)
 {
-    if (client->server->debug)
-        fprintf(stderr, "x12: X11 opcode=%u error=%u value=0x%x sequence=%u\n",
-                opcode, error, value, client->sequence);
+    wlr_log(WLR_DEBUG, "X11 opcode=%u error=%u value=0x%x sequence=%u",
+            opcode, error, value, client->sequence);
     uint8_t *out = packet(client, 0);
     out[1] = error;
     put32(client, out + 4, value);
@@ -821,9 +847,28 @@ static uint16_t core_modifiers(struct x12_x11 *server, xkb_mod_mask_t modifiers)
     return state;
 }
 
+static void clear_frozen_pointer_events(struct x12_x11 *server)
+{
+    struct x11_pointer_event *pending, *next;
+    wl_list_for_each_safe(pending, next, &server->frozen_pointer_events, link) {
+        wl_list_remove(&pending->link);
+        free(pending);
+    }
+    server->frozen_pointer_count = 0;
+}
+
 static void release_pointer_grab(struct x11_window *window)
 {
+    struct x12_x11 *x11 = window->owner->server;
     struct x12_server *server = window->view.server;
+    if (x11->sync_pointer_grab == window) {
+        x11->sync_pointer_grab = NULL;
+        x11->sync_pointer_owner = NULL;
+        x11->keyboard_pointer_freeze = false;
+        x11->pointer_frozen = false;
+        x11->pointer_freeze_on_button = false;
+        clear_frozen_pointer_events(x11);
+    }
     if (window->owner->server->export_pointer_grab == window)
         window->owner->server->export_pointer_grab = NULL;
     window->active_grab = (struct x11_button_grab){0};
@@ -871,17 +916,23 @@ static bool activate_key_grab(struct x11_window *window, uint8_t keycode, uint16
     return false;
 }
 
-static void window_input(struct x12_window *view, const struct x12_input_event *event)
+static void window_input(struct x12_window *view, const struct x12_input_event *event);
+
+static void dispatch_window_input(struct x12_window *view, const struct x12_input_event *event,
+                                  bool saved)
 {
     struct x11_window *window = wl_container_of(view, window, view);
-    if (!event->forwarded && event->kind != X12_KEYBOARD_KEY && window->active_grab.confine_root) {
+    if (!saved && !event->forwarded && event->kind != X12_KEYBOARD_KEY && window->active_grab.confine_root) {
         struct wlr_cursor *cursor = view->server->cursor;
         double x = cursor->x < 0 ? 0 : cursor->x >= X11_WIDTH ? X11_WIDTH - 1 : cursor->x;
         double y = cursor->y < 0 ? 0 : cursor->y >= X11_HEIGHT ? X11_HEIGHT - 1 : cursor->y;
         if (x != cursor->x || y != cursor->y)
             wlr_cursor_warp_closest(cursor, NULL, x, y);
     }
-    unsigned buttons = event->forwarded ? event->buttons : view->server->pointer_grab_buttons;
+    bool snapshot = saved || event->forwarded;
+    double pointer_x = snapshot ? event->root_x : view->server->cursor->x;
+    double pointer_y = snapshot ? event->root_y : view->server->cursor->y;
+    unsigned buttons = snapshot ? event->buttons : view->server->pointer_grab_buttons;
     uint16_t state = core_modifiers(window->owner->server, event->modifiers);
     for (unsigned code = BTN_LEFT; code <= BTN_MIDDLE; ++code) {
         uint8_t button = x11_button(code);
@@ -982,9 +1033,9 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
     if (event->kind == X12_KEYBOARD_KEY || type == EnterNotify || type == LeaveNotify)
         grab.client = NULL;
     if (!event->forwarded && grab.client && grab.owner_events) {
-        double x = view->server->cursor->x, y = view->server->cursor->y, sx, sy;
+        double sx, sy;
         struct wlr_scene_node *node =
-            wlr_scene_node_at(&view->server->scene->tree.node, x, y, &sx, &sy);
+            wlr_scene_node_at(&view->server->scene->tree.node, pointer_x, pointer_y, &sx, &sy);
         for (struct wlr_scene_tree *tree = node ? node->parent : NULL;
              tree; tree = tree->node.parent) {
             struct x12_window *hit = tree->node.data;
@@ -1057,8 +1108,7 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
         uint8_t *out = queue_event(client, type);
         if (!out)
             continue;
-        double x = event->forwarded ? event->root_x : view->server->cursor->x;
-        double y = event->forwarded ? event->root_y : view->server->cursor->y;
+        double x = pointer_x, y = pointer_y;
         int window_x, window_y;
         wlr_scene_node_coords(&view->tree->node, &window_x, &window_y);
         out[1] = detail;
@@ -1097,6 +1147,81 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
         window->owner->server->keyboard_passive_grab &&
         window->owner->server->keyboard_grab_keycode == detail)
         release_keyboard_grab(window->owner->server);
+}
+
+static bool pointer_button_event(const struct x12_input_event *event)
+{
+    return event->kind == X12_POINTER_BUTTON || event->kind == X12_POINTER_SCROLL;
+}
+
+static void window_input(struct x12_window *view, const struct x12_input_event *event)
+{
+    struct x11_window *window = wl_container_of(view, window, view);
+    struct x12_x11 *server = window->owner->server;
+    if (server->pointer_frozen && event->kind != X12_KEYBOARD_KEY) {
+        if (event->kind == X12_POINTER_ENTER || event->kind == X12_POINTER_LEAVE)
+            return;
+        struct x11_pointer_event *pending = NULL;
+        if (event->kind == X12_POINTER_MOTION && !wl_list_empty(&server->frozen_pointer_events)) {
+            struct x11_pointer_event *last = wl_container_of(server->frozen_pointer_events.prev,
+                                                             last, link);
+            if (last->event.kind == X12_POINTER_MOTION)
+                pending = last;
+        }
+        if (!pending) {
+            if (server->frozen_pointer_count >= 1024)
+                return;
+            pending = malloc(sizeof(*pending));
+            if (!pending)
+                return;
+            wl_list_insert(server->frozen_pointer_events.prev, &pending->link);
+            ++server->frozen_pointer_count;
+        }
+        pending->window = window->id;
+        pending->event = *event;
+        if (!event->forwarded) {
+            pending->event.root_x = view->server->cursor->x;
+            pending->event.root_y = view->server->cursor->y;
+            pending->event.buttons = view->server->pointer_grab_buttons;
+        }
+        return;
+    }
+    dispatch_window_input(view, event, false);
+    if (server->sync_pointer_grab && server->pointer_freeze_on_button &&
+        pointer_button_event(event))
+        server->pointer_frozen = true;
+}
+
+static void drain_pointer_events(struct x12_x11 *server, struct wl_list *events)
+{
+    while (!server->pointer_frozen && !wl_list_empty(events)) {
+        struct x11_pointer_event *pending = wl_container_of(events->next, pending, link);
+        wl_list_remove(&pending->link);
+        if (events == &server->frozen_pointer_events)
+            --server->frozen_pointer_count;
+        struct x11_window *target = server->keyboard_pointer_freeze ? NULL : server->sync_pointer_grab;
+        if (!target && pending->event.forwarded)
+            target = find_window(server, pending->window);
+        if (!target && !pending->event.forwarded) {
+            double sx, sy;
+            struct wlr_scene_node *node = wlr_scene_node_at(&server->compositor->scene->tree.node,
+                pending->event.root_x, pending->event.root_y, &sx, &sy);
+            for (struct wlr_scene_tree *tree = node ? node->parent : NULL;
+                 tree; tree = tree->node.parent) {
+                struct x12_window *view = tree->node.data;
+                if (view && view->input == window_input) {
+                    target = wl_container_of(view, target, view);
+                    break;
+                }
+            }
+        }
+        if (target)
+            dispatch_window_input(&target->view, &pending->event, true);
+        if (server->sync_pointer_grab && server->pointer_freeze_on_button &&
+            pointer_button_event(&pending->event))
+            server->pointer_frozen = true;
+        free(pending);
+    }
 }
 
 static struct x11_client *redirect_manager(struct x12_x11 *server,
@@ -1188,9 +1313,87 @@ static void structure_parent_event(struct x11_window *window,
     }
 }
 
+static void send_visibility(struct x11_window *window, uint8_t state)
+{
+    if (window->visibility_valid && window->visibility == state)
+        return;
+    window->visibility_valid = true;
+    window->visibility = state;
+    struct x11_client *client;
+    wl_list_for_each(client, &window->owner->server->clients, link) {
+        if (window->events[client->slot] & VisibilityChangeMask) {
+            uint8_t *out = queue_event(client, VisibilityNotify);
+            if (out) {
+                put32(client, out + 4, window->id);
+                out[8] = state;
+            }
+        }
+    }
+}
+
+/* Window visibility excludes occlusion by inferiors, but includes clipping by
+ * ancestors and occlusion by higher siblings at every level of the tree. */
+static void update_window_visibility(struct wlr_scene_tree *tree, int x, int y,
+                                     pixman_region32_t *visible, bool viewable)
+{
+    struct wlr_scene_node *node;
+    wl_list_for_each_reverse(node, &tree->children, link) {
+        struct x12_window *view = node->data;
+        if (!view || view->input != window_input)
+            continue;
+        struct x11_window *window = wl_container_of(view, window, view);
+        if (!viewable || !window->mapped || window->input_only) {
+            window->visibility_valid = false;
+            if (!wl_list_empty(&view->tree->children))
+                update_window_visibility(view->tree, x, y, visible, false);
+            continue;
+        }
+        int wx = x + window->x, wy = y + window->y;
+        unsigned border = window->border_width;
+        unsigned width = window->width + 2 * border, height = window->height + 2 * border;
+        if (window->exported && !window->parent) {
+            pixman_region32_t inner;
+            pixman_region32_init_rect(&inner, wx + (int)border, wy + (int)border,
+                                     window->width, window->height);
+            send_visibility(window, VisibilityUnobscured);
+            update_window_visibility(view->tree, wx + (int)border, wy + (int)border, &inner, true);
+            pixman_region32_fini(&inner);
+            continue;
+        }
+        pixman_region32_t region;
+        pixman_region32_init_rect(&region, wx, wy, width, height);
+        pixman_box32_t bounds = {wx, wy, wx + (int)width, wy + (int)height};
+        pixman_region_overlap_t overlap = pixman_region32_contains_rectangle(visible, &bounds);
+        send_visibility(window, overlap == PIXMAN_REGION_IN ? VisibilityUnobscured :
+                        overlap == PIXMAN_REGION_PART ? VisibilityPartiallyObscured :
+                        VisibilityFullyObscured);
+        pixman_region32_t inner;
+        pixman_region32_init(&inner);
+        pixman_region32_intersect_rect(&inner, visible, wx + (int)border, wy + (int)border,
+                                      window->width, window->height);
+        update_window_visibility(view->tree, wx + (int)border, wy + (int)border, &inner, true);
+        pixman_region32_fini(&inner);
+        pixman_region32_subtract(visible, visible, &region);
+        pixman_region32_fini(&region);
+    }
+}
+
+static void refresh_window_visibility(void *data)
+{
+    struct x12_x11 *server = data;
+    server->visibility_idle = NULL;
+    pixman_region32_t screen;
+    pixman_region32_init_rect(&screen, 0, 0, X11_WIDTH, X11_HEIGHT);
+    update_window_visibility(server->compositor->windows, 0, 0, &screen, true);
+    pixman_region32_fini(&screen);
+}
+
 static void structure_event(struct x11_window *window, uint8_t type)
 {
     export_damage(window);
+    struct x12_x11 *server = window->owner->server;
+    if (!server->visibility_idle)
+        server->visibility_idle = wl_event_loop_add_idle(server->loop, refresh_window_visibility, server);
     if (type != CreateNotify) {
         struct x11_client *client;
         wl_list_for_each(client, &window->owner->server->clients, link) {
@@ -1199,6 +1402,64 @@ static void structure_event(struct x11_window *window, uint8_t type)
         }
     }
     structure_parent_event(window, window->parent, type);
+}
+
+/* A child drawable is visible only within the inner bounds of its ancestors. */
+static void clip_window_scene(struct x11_window *window, bool descendants)
+{
+    struct wlr_box clip = {-window->border_width, -window->border_width,
+                          window->width + 2 * window->border_width,
+                          window->height + 2 * window->border_width};
+    int x = 0, y = 0;
+    struct x11_window *child = window;
+    for (struct x11_window *parent = window->parent; parent; parent = parent->parent) {
+        x += child->x + child->border_width;
+        y += child->y + child->border_width;
+        struct wlr_box bounds = {-x, -y, parent->width, parent->height};
+        wlr_box_intersection(&clip, &clip, &bounds);
+        child = parent;
+    }
+    if (window->border) {
+        wlr_scene_node_set_enabled(&window->border->node, !wlr_box_empty(&clip));
+        if (!wlr_box_empty(&clip)) {
+            wlr_scene_node_set_position(&window->border->node, clip.x, clip.y);
+            wlr_scene_rect_set_size(window->border, clip.width, clip.height);
+        }
+    }
+
+    struct wlr_box inner = {0, 0, window->width, window->height};
+    wlr_box_intersection(&clip, &clip, &inner);
+    if (window->background) {
+        wlr_scene_node_set_enabled(&window->background->node, !wlr_box_empty(&clip));
+        if (!wlr_box_empty(&clip)) {
+            wlr_scene_node_set_position(&window->background->node, clip.x, clip.y);
+            wlr_scene_rect_set_size(window->background, clip.width, clip.height);
+        }
+    }
+    if (window->content) {
+        if (window->content->buffer) {
+            struct wlr_box buffer = {0, 0, window->content->buffer->width,
+                                           window->content->buffer->height};
+            wlr_box_intersection(&clip, &clip, &buffer);
+        }
+        wlr_scene_node_set_enabled(&window->content->node, !wlr_box_empty(&clip));
+        if (!wlr_box_empty(&clip)) {
+            struct wlr_fbox source = {clip.x, clip.y, clip.width, clip.height};
+            wlr_scene_node_set_position(&window->content->node, clip.x, clip.y);
+            wlr_scene_buffer_set_source_box(window->content, &source);
+            wlr_scene_buffer_set_dest_size(window->content, clip.width, clip.height);
+        }
+    }
+    if (!descendants)
+        return;
+    struct wlr_scene_node *node;
+    wl_list_for_each(node, &window->view.tree->children, link) {
+        struct x12_window *view = node->data;
+        if (view && view->input == window_input) {
+            struct x11_window *descendant = wl_container_of(view, descendant, view);
+            clip_window_scene(descendant, true);
+        }
+    }
 }
 
 static void reparent_window(struct x11_window *window, struct x11_window *parent,
@@ -1211,12 +1472,13 @@ static void reparent_window(struct x11_window *window, struct x11_window *parent
         structure_event(window, UnmapNotify);
     }
 
-    struct wlr_scene_tree *tree = parent ? parent->view.tree : &window->view.server->scene->tree;
+    struct wlr_scene_tree *tree = parent ? parent->view.tree : window->view.server->windows;
     wlr_scene_node_reparent(&window->view.tree->node, tree);
     window->parent = parent;
     window->x = x;
     window->y = y;
     wlr_scene_node_set_position(&window->view.tree->node, x + window->border_width, y + window->border_width);
+    clip_window_scene(window, true);
     structure_event(window, ReparentNotify);
     if (previous != parent)
         structure_parent_event(window, previous, ReparentNotify);
@@ -1298,9 +1560,19 @@ static void expose_window_damage(struct x11_window *window, const struct wlr_box
     pixman_region32_fini(&damage);
 }
 
-static void expose_window(struct x11_window *window)
+static void expose_mapped_subtree(struct x11_window *window)
 {
+    if (!window->mapped || window->input_only)
+        return;
     expose_window_damage(window, NULL);
+    struct wlr_scene_node *node;
+    wl_list_for_each(node, &window->view.tree->children, link) {
+        struct x12_window *view = node->data;
+        if (view && view->input == window_input) {
+            struct x11_window *child = wl_container_of(view, child, view);
+            expose_mapped_subtree(child);
+        }
+    }
 }
 
 static uint32_t window_event_mask(const struct x11_window *window)
@@ -1335,7 +1607,7 @@ static void change_window_attributes(struct x11_client *client, size_t size)
         return;
     }
     uint32_t supported = CWEventMask | CWCursor | CWBackPixmap |
-                         (window ? CWBackPixel | CWOverrideRedirect | CWBitGravity | CWWinGravity | CWDontPropagate : 0);
+                         (window ? CWBackPixel | CWBorderPixel | CWOverrideRedirect | CWBitGravity | CWWinGravity | CWDontPropagate : 0);
     if (mask & ~supported) {
         request_error(client, X_ChangeWindowAttributes, BadImplementation, mask & ~supported);
         return;
@@ -1374,6 +1646,15 @@ static void change_window_attributes(struct x11_client *client, size_t size)
         tile = NULL;
         background_none = false;
         background = get32(client, in + offset);
+        offset += 4;
+    }
+    uint32_t border_pixel = window ? window->border_pixel : 0;
+    if (mask & CWBorderPixel) {
+        if (window->input_only) {
+            request_error(client, X_ChangeWindowAttributes, BadMatch, id);
+            return;
+        }
+        border_pixel = get32(client, in + offset);
         offset += 4;
     }
     uint32_t bit_gravity = window ? window->bit_gravity : ForgetGravity;
@@ -1444,6 +1725,12 @@ static void change_window_attributes(struct x11_client *client, size_t size)
                                        selected & SubstructureRedirectMask);
     if (window) {
         window->view.cursor_name = cursor_name;
+        window->border_pixel = border_pixel;
+        if (window->border && (mask & CWBorderPixel)) {
+            float color[4];
+            pixel_color(border_pixel, color);
+            wlr_scene_rect_set_color(window->border, color);
+        }
         window->override_redirect = override;
         window->bit_gravity = bit_gravity;
         window->win_gravity = gravity;
@@ -1508,7 +1795,8 @@ static void create_window(struct x11_client *client, size_t size)
         return;
     }
 
-    uint32_t background = 0, events = 0, border_pixel = 0;
+    uint32_t background = 0, events = 0;
+    uint32_t border_pixel = parent ? parent->border_pixel : 0;
     struct x11_pixmap *tile = NULL;
     uint16_t border_width = get16(client, in + 20);
     bool override = false, background_none = true;
@@ -1649,6 +1937,7 @@ static void create_window(struct x11_client *client, size_t size)
     window->win_gravity = win_gravity;
     window->dont_propagate = dont_propagate;
     window->border_width = border_width;
+    window->border_pixel = border_pixel;
     window->input_only = input_only;
     window->view.focusable = !override && !input_only;
     window->view.cursor_name = cursor_name;
@@ -1658,6 +1947,7 @@ static void create_window(struct x11_client *client, size_t size)
     wl_list_init(&window->properties);
     wl_list_insert(client->server->windows.prev, &window->link);
     client->server->window_count++;
+    clip_window_scene(window, false);
     structure_event(window, CreateNotify);
 }
 
@@ -1697,7 +1987,8 @@ static void window_request(struct x11_client *client, uint8_t opcode, uint32_t i
         if (nested_popup)
             x12_export_schedule(client->server->export);
         structure_event(window, MapNotify);
-        expose_window(window);
+        if (window_viewable(window))
+            expose_mapped_subtree(window);
     }
 }
 
@@ -1821,7 +2112,11 @@ static void configure_window(struct x11_client *client, size_t size)
         }
         return;
     }
-    if (border != window->border_width || mode > Below) {
+    if (window->input_only && (mask & CWBorderWidth)) {
+        request_error(client, X_ConfigureWindow, BadMatch, id);
+        return;
+    }
+    if (mode > Below) {
         request_error(client, X_ConfigureWindow, BadImplementation, 0);
         return;
     }
@@ -1838,9 +2133,24 @@ static void configure_window(struct x11_client *client, size_t size)
     }
     bool resized = width != window->width || height != window->height;
     bool moved = x != window->x || y != window->y;
+    bool border_changed = border != window->border_width;
+    struct wlr_scene_rect *new_border = NULL;
+    if (border_changed && border && !window->border) {
+        float color[4];
+        pixel_color(window->border_pixel, color);
+        new_border = wlr_scene_rect_create(window->view.tree,
+            width + 2 * border, height + 2 * border, color);
+        if (!new_border) {
+            request_error(client, X_ConfigureWindow, BadAlloc, 0);
+            return;
+        }
+        wlr_scene_node_lower_to_bottom(&new_border->node);
+    }
     struct wlr_box preserved = {0};
     if (resized && !resize_window_pixels(window, width, height,
                                         x - window->x, y - window->y, &preserved)) {
+        if (new_border)
+            wlr_scene_node_destroy(&new_border->node);
         request_error(client, X_ConfigureWindow, BadAlloc, 0);
         return;
     }
@@ -1851,12 +2161,15 @@ static void configure_window(struct x11_client *client, size_t size)
         window->height = height;
         if (window->mapped)
             initialize_window_background(window);
-        if (window->background)
-            wlr_scene_rect_set_size(window->background, width, height);
-        if (window->border)
-            wlr_scene_rect_set_size(window->border, width + 2 * border, height + 2 * border);
     }
-    if (moved) {
+    if (new_border)
+        window->border = new_border;
+    if (window->border && !border) {
+        wlr_scene_node_destroy(&window->border->node);
+        window->border = NULL;
+    }
+    window->border_width = border;
+    if (moved || border_changed) {
         window->x = x;
         window->y = y;
         wlr_scene_node_set_position(&window->view.tree->node, x + window->border_width, y + window->border_width);
@@ -1872,7 +2185,9 @@ static void configure_window(struct x11_client *client, size_t size)
         else
             wlr_scene_node_lower_to_bottom(node);
     }
-    if (resized || moved || mask & CWStackMode)
+    if (resized || moved || border_changed)
+        clip_window_scene(window, true);
+    if (resized || moved || border_changed || mask & CWStackMode)
         structure_event(window, ConfigureNotify);
     if (resized && window->wayland && window->wayland->configure_size)
         window->wayland->configure_size(window->wayland, width, height);
@@ -1937,7 +2252,7 @@ static bool apply_gc_values(struct x11_client *client, uint8_t opcode,
                             struct x11_gc *gc, uint32_t mask, size_t offset, size_t size)
 {
     const uint32_t supported = GCFunction | GCPlaneMask | GCForeground | GCBackground |
-                               GCFont | GCGraphicsExposures | GCFillStyle | GCStipple | GCTile | GCLineWidth | GCClipMask | GCSubwindowMode | GCClipXOrigin | GCClipYOrigin;
+                               GCFont | GCGraphicsExposures | GCFillStyle | GCStipple | GCTile | GCLineWidth | GCCapStyle | GCTileStipXOrigin | GCTileStipYOrigin | GCClipMask | GCSubwindowMode | GCClipXOrigin | GCClipYOrigin;
     if (mask & ~((UINT32_C(1) << (GCLastBit + 1)) - 1)) {
         request_error(client, opcode, BadValue, mask);
         return false;
@@ -1974,6 +2289,13 @@ static bool apply_gc_values(struct x11_client *client, uint8_t opcode,
             change.fill_style = value;
             break;
         case GCLineWidth: change.line_width = (uint16_t)value; break;
+        case GCCapStyle:
+            if (value > CapProjecting) {
+                request_error(client, opcode, BadValue, value);
+                return false;
+            }
+            change.cap_style = value;
+            break;
         case GCSubwindowMode:
             if (value > IncludeInferiors) {
                 request_error(client, opcode, BadValue, value);
@@ -1983,14 +2305,19 @@ static bool apply_gc_values(struct x11_client *client, uint8_t opcode,
             break;
         case GCClipXOrigin: change.clip_x = (int16_t)value; break;
         case GCClipYOrigin: change.clip_y = (int16_t)value; break;
-        case GCClipMask:
-            if (value != None) {
-                request_error(client, opcode, BadImplementation, value);
+        case GCTileStipXOrigin: change.tile_x = (int16_t)value; break;
+        case GCTileStipYOrigin: change.tile_y = (int16_t)value; break;
+        case GCClipMask: {
+            struct x11_pixmap *mask_pixmap = value ? find_pixmap(client->server, value) : NULL;
+            if (value && (!mask_pixmap || mask_pixmap->depth != 1)) {
+                request_error(client, opcode, mask_pixmap ? BadMatch : BadPixmap, value);
                 return false;
             }
-            change.clip_enabled = false;
+            change.clip_mask = mask_pixmap;
+            change.clip_enabled = mask_pixmap != NULL;
             change.clip_count = 0;
             break;
+        }
         case GCTile:
         case GCStipple: {
             struct x11_pixmap *pixmap = find_pixmap(client->server, value);
@@ -2034,6 +2361,11 @@ static bool apply_gc_values(struct x11_client *client, uint8_t opcode,
             change.tile->references++;
         pixmap_unref(gc->tile);
     }
+    if (change.clip_mask != gc->clip_mask) {
+        if (change.clip_mask)
+            change.clip_mask->references++;
+        pixmap_unref(gc->clip_mask);
+    }
     *gc = change;
     return true;
 }
@@ -2064,7 +2396,7 @@ static void create_gc(struct x11_client *client, size_t size)
         return;
     }
     struct x11_gc gc = {.id = id, .background = 1, .function = GXcopy,
-                        .plane_mask = 0xffffff, .graphics_exposures = true};
+                        .plane_mask = 0xffffff, .cap_style = CapButt, .graphics_exposures = true};
     if (apply_gc_values(client, X_CreateGC, &gc, get32(client, in + 12), 16, size))
         *empty = gc;
 }
@@ -2086,6 +2418,7 @@ static void free_gc(struct x11_client *client, uint32_t id)
         if (client->graphics_contexts[i].id == id) {
             pixmap_unref(client->graphics_contexts[i].stipple);
             pixmap_unref(client->graphics_contexts[i].tile);
+            pixmap_unref(client->graphics_contexts[i].clip_mask);
             client->graphics_contexts[i] = (struct x11_gc){0};
             return;
         }
@@ -2202,6 +2535,7 @@ void x12_x11_flush_pixels(struct x12_x11 *server)
             continue;
         window->pixels_pending = false;
         wlr_scene_buffer_set_buffer(window->content, &window->pixels->buffer);
+        clip_window_scene(window, false);
     }
 }
 
@@ -2318,6 +2652,11 @@ static bool gc_contains(const struct x11_gc *gc, int x, int y)
         return true;
     x -= gc->clip_x;
     y -= gc->clip_y;
+    if (gc->clip_mask) {
+        const struct x11_pixmap *mask = gc->clip_mask;
+        return x >= 0 && x < mask->width && y >= 0 && y < mask->height &&
+               (mask->data[(size_t)y * mask->width + x] & 1);
+    }
     for (unsigned i = 0; i < gc->clip_count; ++i) {
         const struct wlr_box *box = &gc->clip_rects[i];
         if (x >= box->x && y >= box->y &&
@@ -2343,6 +2682,8 @@ static void set_clip_rectangles(struct x11_client *client, size_t size)
     gc->clip_x = (int16_t)get16(client, in + 8);
     gc->clip_y = (int16_t)get16(client, in + 10);
     gc->clip_enabled = true;
+    pixmap_unref(gc->clip_mask);
+    gc->clip_mask = NULL;
     gc->clip_count = count;
     for (unsigned i = 0; i < count; ++i) {
         const uint8_t *rect = in + 12 + i * 8;
@@ -2553,8 +2894,13 @@ static void fill_rectangles(struct x11_client *client, size_t size)
                 uint32_t color = gc->foreground;
                 struct x11_pixmap *pattern = gc->fill_style == FillTiled ? gc->tile : gc->stipple;
                 if (pattern && gc->fill_style != FillSolid) {
-                    uint32_t value = pattern->data[(size_t)(y % pattern->height) *
-                                                   pattern->width + (rect.x + x) % pattern->width];
+                    int pattern_x = (rect.x + x - gc->tile_x) % pattern->width;
+                    int pattern_y = (y - gc->tile_y) % pattern->height;
+                    if (pattern_x < 0)
+                        pattern_x += pattern->width;
+                    if (pattern_y < 0)
+                        pattern_y += pattern->height;
+                    uint32_t value = pattern->data[(size_t)pattern_y * pattern->width + pattern_x];
                     if (gc->fill_style == FillTiled)
                         color = value;
                     else if (!value && gc->fill_style == FillStippled)
@@ -2728,7 +3074,7 @@ static void copy_area(struct x11_client *client, uint8_t opcode)
     pixman_region32_init_rect(&missing, requested.x, requested.y,
                              requested.width, requested.height);
     pixman_region32_intersect_rect(&missing, &missing, 0, 0, dst.width, dst.height);
-    if (gc->clip_enabled) {
+    if (gc->clip_enabled && !gc->clip_mask) {
         pixman_region32_t clip;
         pixman_region32_init(&clip);
         for (unsigned i = 0; i < gc->clip_count; ++i) {
@@ -2743,6 +3089,32 @@ static void copy_area(struct x11_client *client, uint8_t opcode)
                              src_bounds.width, src_bounds.height);
     pixman_region32_subtract(&missing, &missing, &available);
     pixman_region32_fini(&available);
+    if (gc->clip_mask && pixman_region32_not_empty(&missing)) {
+        const struct x11_pixmap *mask = gc->clip_mask;
+        pixman_region32_intersect_rect(&missing, &missing, gc->clip_x, gc->clip_y,
+                                      mask->width, mask->height);
+        int count;
+        const pixman_box32_t *rects = pixman_region32_rectangles(&missing, &count);
+        pixman_region32_t clipped;
+        pixman_region32_init(&clipped);
+        for (int i = 0; i < count; ++i) {
+            const pixman_box32_t *box = &rects[i];
+            for (int y = box->y1; y < box->y2; ++y) {
+                int x = box->x1;
+                while (x < box->x2) {
+                    while (x < box->x2 && !gc_contains(gc, x, y))
+                        ++x;
+                    int start = x;
+                    while (x < box->x2 && gc_contains(gc, x, y))
+                        ++x;
+                    if (start < x)
+                        pixman_region32_union_rect(&clipped, &clipped, start, y, x - start, 1);
+                }
+            }
+        }
+        pixman_region32_copy(&missing, &clipped);
+        pixman_region32_fini(&clipped);
+    }
     int missing_count;
     const pixman_box32_t *boxes = pixman_region32_rectangles(&missing, &missing_count);
 
@@ -2857,64 +3229,91 @@ static void clear_area(struct x11_client *client)
     }
 }
 
-static void poly_line(struct x11_client *client, size_t size)
+static void draw_point(struct x11_raster_target target, const struct x11_gc *gc,
+                       uint32_t *dest, int x, int y)
+{
+    if (x < 0 || x >= target.width || y < 0 || y >= target.height ||
+        !gc_contains(gc, x, y))
+        return;
+    uint32_t *pixel = dest + (size_t)y * target.width + x;
+    *pixel = draw_pixel(gc, gc->foreground, *pixel) &
+        (target.depth == 1 ? 1u : 0xffffffu);
+}
+
+static void draw_segment(struct x11_raster_target target, const struct x11_gc *gc,
+                         uint32_t *dest, int x, int y, int end_x, int end_y,
+                         bool include_last)
+{
+    int dx = abs(end_x - x), dy = -abs(end_y - y), error = dx + dy;
+    int sx = x < end_x ? 1 : -1, sy = y < end_y ? 1 : -1;
+    while (x != end_x || y != end_y) {
+        draw_point(target, gc, dest, x, y);
+        int doubled = 2 * error;
+        if (doubled >= dy) {
+            error += dy;
+            x += sx;
+        }
+        if (doubled <= dx) {
+            error += dx;
+            y += sy;
+        }
+    }
+    if (include_last)
+        draw_point(target, gc, dest, end_x, end_y);
+}
+
+static void poly_edges(struct x11_client *client, uint8_t opcode, size_t size)
 {
     const uint8_t *in = client->input;
     uint32_t id = get32(client, in + 4), gc_id = get32(client, in + 8);
     struct x11_raster_target target = raster_target(client->server, id);
     struct x11_gc *gc = find_gc(client, gc_id);
     if (!target.depth || !gc) {
-        request_error(client, X_PolyLine, target.depth ? BadGC : BadDrawable,
+        request_error(client, opcode, target.depth ? BadGC : BadDrawable,
                       target.depth ? gc_id : id);
         return;
     }
-    if (in[1] > CoordModePrevious || size < 20) {
-        if (in[1] > CoordModePrevious)
-            request_error(client, X_PolyLine, BadValue, in[1]);
+    if (opcode != X_PolySegment && in[1] > CoordModePrevious) {
+        request_error(client, opcode, BadValue, in[1]);
         return;
     }
-    /* A line segment can span at most 65536 pixels in core coordinates. */
-    if ((size - 16) / 4 > X11_MAX_DRAW_PIXELS / 65536) {
-        request_error(client, X_PolyLine, BadAlloc, 0);
+    if (size == 12 || (opcode == X_PolyLine && size == 16))
+        return;
+    size_t stride = opcode == X_PolySegment ? 8 : 4;
+    if (opcode != X_PolyPoint && (size - 12) / stride > X11_MAX_DRAW_PIXELS / 65536) {
+        request_error(client, opcode, BadAlloc, 0);
         return;
     }
     struct x12_pixels *pixels;
     uint32_t *dest = target_begin(target, &pixels, true);
     if (!dest) {
-        request_error(client, X_PolyLine, BadAlloc, 0);
+        request_error(client, opcode, BadAlloc, 0);
         return;
     }
-    int x = (int16_t)get16(client, in + 12), y = (int16_t)get16(client, in + 14);
-    for (size_t offset = 16; offset < size; offset += 4) {
+    int x = 0, y = 0;
+    bool include_last = gc->cap_style != CapNotLast;
+    for (size_t offset = 12; offset < size; offset += stride) {
         int next_x = (int16_t)get16(client, in + offset);
         int next_y = (int16_t)get16(client, in + offset + 2);
+        if (opcode == X_PolySegment) {
+            int end_x = (int16_t)get16(client, in + offset + 4);
+            int end_y = (int16_t)get16(client, in + offset + 6);
+            draw_segment(target, gc, dest, next_x, next_y, end_x, end_y, include_last);
+            continue;
+        }
         if (in[1] == CoordModePrevious) {
             next_x = (int16_t)(x + next_x);
             next_y = (int16_t)(y + next_y);
         }
-        int dx = abs(next_x - x), dy = -abs(next_y - y), error = dx + dy;
-        int sx = x < next_x ? 1 : -1, sy = y < next_y ? 1 : -1;
-        while (true) {
-            bool last = x == next_x && y == next_y;
-            if ((!last || offset + 4 == size) &&
-                x >= 0 && x < target.width && y >= 0 && y < target.height && gc_contains(gc, x, y)) {
-                uint32_t *pixel = dest + (size_t)y * target.width + x;
-                *pixel = draw_pixel(gc, gc->foreground, *pixel);
-            }
-            if (last)
-                break;
-            int doubled = 2 * error;
-            if (doubled >= dy) {
-                error += dy;
-                x += sx;
-            }
-            if (doubled <= dx) {
-                error += dx;
-                y += sy;
-            }
-        }
+        if (opcode == X_PolyPoint)
+            draw_point(target, gc, dest, next_x, next_y);
+        else if (offset > 12)
+            draw_segment(target, gc, dest, x, y, next_x, next_y,
+                         offset + 4 == size && include_last);
+        x = next_x;
+        y = next_y;
     }
-    target_finish(client, X_PolyLine, target, pixels);
+    target_finish(client, opcode, target, pixels);
 }
 
 static void fill_arcs(struct x11_client *client, size_t size)
@@ -3211,10 +3610,10 @@ static void image_text(struct x11_client *client, uint8_t opcode, size_t size)
         return;
     }
     uint32_t drawable = get32(client, in + 4), gc_id = get32(client, in + 8);
-    struct x11_window *window = find_window(client->server, drawable);
+    struct x11_raster_target target = raster_target(client->server, drawable);
     struct x11_gc *gc = find_gc(client, gc_id);
-    if (!window || !gc) {
-        request_error(client, opcode, window ? BadGC : BadDrawable, window ? gc_id : drawable);
+    if (!target.depth || !gc) {
+        request_error(client, opcode, target.depth ? BadGC : BadDrawable, target.depth ? gc_id : drawable);
         return;
     }
     int x = (int16_t)get16(client, in + 12);
@@ -3224,12 +3623,16 @@ static void image_text(struct x11_client *client, uint8_t opcode, size_t size)
         return;
     }
     int top = (int16_t)get16(client, in + 14) - (int)font->ascent;
-    struct wlr_box rect = clipped_rectangle(window, x, top, count * (int)font->width, (int)(font->ascent + font->descent));
-    if (!rect.width || !rect.height)
+    const struct wlr_box bounds = {.width = target.width, .height = target.height};
+    const struct wlr_box text = {x, top, count * (int)font->width,
+        (int)(font->ascent + font->descent)};
+    struct wlr_box rect;
+    if (!wlr_box_intersection(&rect, &bounds, &text))
         return;
 
-    struct x12_pixels *pixels = copy_window_pixels(window, true);
-    if (!pixels) {
+    struct x12_pixels *pixels;
+    uint32_t *data = target_begin(target, &pixels, true);
+    if (!data) {
         request_error(client, opcode, BadAlloc, 0);
         return;
     }
@@ -3237,7 +3640,7 @@ static void image_text(struct x11_client *client, uint8_t opcode, size_t size)
     struct x11_gc copy = *gc;
     copy.function = GXcopy;
     for (int row = rect.y; row < rect.y + rect.height; ++row) {
-        uint32_t *dst = pixels->data + (size_t)row * window->width;
+        uint32_t *dst = data + (size_t)row * target.width;
         for (int col = rect.x; col < rect.x + rect.width; ++col) {
             unsigned off = col - x, index = off / (int)font->width;
             unsigned ch = in[16 + index * unit];
@@ -3245,13 +3648,11 @@ static void image_text(struct x11_client *client, uint8_t opcode, size_t size)
                 ch = ch ? '?' : in[17 + index * unit];
             bool marked = font->rows[ch][row - top] & (1u << (off % (int)font->width));
             if (!gc_contains(gc, col, row)) continue;
-            dst[col] = draw_pixel(&copy, marked ? gc->foreground : gc->background, dst[col]);
+            dst[col] = draw_pixel(&copy, marked ? gc->foreground : gc->background, dst[col]) &
+                (target.depth == 1 ? 1u : 0xffffffu);
         }
     }
-    if (!publish_pixels(window, pixels)) {
-        wlr_buffer_drop(&pixels->buffer);
-        request_error(client, opcode, BadAlloc, 0);
-    }
+    target_finish(client, opcode, target, pixels);
 }
 
 static void intern_atom(struct x11_client *client, size_t size)
@@ -3686,7 +4087,7 @@ static void translate_coordinates(struct x11_client *client)
     int y = src_y + (int16_t)get16(client, in + 14) - dst_y;
 
     struct wlr_scene_tree *tree =
-        dst ? dst->view.tree : &client->server->compositor->scene->tree;
+        dst ? dst->view.tree : client->server->compositor->windows;
     struct wlr_scene_node *node;
     uint32_t child_id = None;
     wl_list_for_each_reverse(node, &tree->children, link) {
@@ -4072,6 +4473,21 @@ static void pointer_grab_request(struct x11_client *client, uint8_t opcode)
     const uint8_t *in = client->input;
     struct x12_server *server = client->server->compositor;
     if (opcode == X_UngrabPointer) {
+        struct wl_list pending;
+        wl_list_init(&pending);
+        struct x11_window *sync = client->server->sync_pointer_grab;
+        if (sync && client->server->sync_pointer_owner == client &&
+            !client->server->keyboard_pointer_freeze) {
+            uint32_t time = get32(client, in + 4);
+            if (!time)
+                time = (uint32_t)monotonic_ms();
+            if ((int32_t)(time - client->server->sync_pointer_time) < 0 ||
+                (int32_t)(time - (uint32_t)monotonic_ms()) > 0)
+                return;
+            wl_list_insert_list(&pending, &client->server->frozen_pointer_events);
+            wl_list_init(&client->server->frozen_pointer_events);
+            client->server->frozen_pointer_count = 0;
+        }
         struct x11_window *window;
         wl_list_for_each(window, &client->server->windows, link) {
             if (window->active_grab.client == client)
@@ -4079,6 +4495,7 @@ static void pointer_grab_request(struct x11_client *client, uint8_t opcode)
         }
         if (client->server->root_grab_window->active_grab.client == client)
             release_pointer_grab(client->server->root_grab_window);
+        drain_pointer_events(client->server, &pending);
         return;
     }
     uint32_t id = get32(client, in + 4);
@@ -4107,7 +4524,7 @@ static void pointer_grab_request(struct x11_client *client, uint8_t opcode)
         request_error(client, opcode, BadWindow, confine);
         return;
     }
-    if (in[10] != GrabModeAsync || in[11] != GrabModeAsync ||
+    if (in[11] != GrabModeAsync ||
         (confine && confine != X11_ROOT) ||
         (!exported && (seat->pointer_state.button_count || wlr_seat_pointer_has_grab(seat)))) {
         packet(client, 1)[1] = GrabFrozen;
@@ -4138,6 +4555,21 @@ static void pointer_grab_request(struct x11_client *client, uint8_t opcode)
     else
         server->pointer_grab = &window->view;
     packet(client, 1)[1] = GrabSuccess;
+    if (in[10] == GrabModeSync || client->server->sync_pointer_grab == window) {
+        client->server->sync_pointer_grab = window;
+        client->server->sync_pointer_owner = client;
+        client->server->keyboard_pointer_freeze = false;
+        client->server->sync_pointer_time = get32(client, in + 20);
+        if (!client->server->sync_pointer_time)
+            client->server->sync_pointer_time = (uint32_t)monotonic_ms();
+        client->server->pointer_freeze_on_button = false;
+        client->server->pointer_frozen = in[10] == GrabModeSync;
+        drain_pointer_events(client->server, &client->server->frozen_pointer_events);
+        if (!client->server->pointer_frozen) {
+            client->server->sync_pointer_grab = NULL;
+            client->server->sync_pointer_owner = NULL;
+        }
+    }
 }
 
 static void keyboard_grab_request(struct x11_client *client, uint8_t opcode)
@@ -4153,8 +4585,17 @@ static void keyboard_grab_request(struct x11_client *client, uint8_t opcode)
     bool valid_time = (int32_t)(time - now) <= 0 &&
         (!server->keyboard_grab_time || (int32_t)(time - server->keyboard_grab_time) >= 0);
     if (opcode == X_UngrabKeyboard) {
-        if (valid_time && server->keyboard_grab_owner == client)
+        if (valid_time && server->keyboard_grab_owner == client) {
+            if (server->keyboard_pointer_freeze) {
+                server->keyboard_pointer_freeze = false;
+                server->pointer_frozen = false;
+                server->pointer_freeze_on_button = false;
+                server->sync_pointer_grab = NULL;
+                server->sync_pointer_owner = NULL;
+                drain_pointer_events(server, &server->frozen_pointer_events);
+            }
             release_keyboard_grab(server);
+        }
         return;
     }
     uint32_t id = get32(client, in + 4);
@@ -4185,7 +4626,7 @@ static void keyboard_grab_request(struct x11_client *client, uint8_t opcode)
         status = AlreadyGrabbed;
     else if (window && !window_viewable(window))
         status = GrabNotViewable;
-    else if (!destination || in[12] != GrabModeAsync || in[13] != GrabModeAsync ||
+    else if (!destination || in[13] != GrabModeAsync ||
              wlr_seat_keyboard_has_grab(server->compositor->seat))
         status = GrabFrozen;
     else {
@@ -4195,6 +4636,13 @@ static void keyboard_grab_request(struct x11_client *client, uint8_t opcode)
         server->keyboard_grab_keycode = 0;
         server->keyboard_passive_grab = false;
         server->compositor->keyboard_grab = &destination->view;
+        if (in[12] == GrabModeSync && !server->sync_pointer_grab) {
+            server->sync_pointer_grab = destination;
+            server->sync_pointer_owner = client;
+            server->sync_pointer_time = time;
+            server->keyboard_pointer_freeze = true;
+            server->pointer_frozen = true;
+        }
         status = GrabSuccess;
     }
     if (server->debug)
@@ -4958,8 +5406,27 @@ static void request(struct x11_client *client, size_t size)
         break;
     case X_AllowEvents:
         if (size == 8) {
-            if (in[1] > 7)
+            if (in[1] > SyncBoth) {
                 request_error(client, opcode, BadValue, in[1]);
+                return;
+            }
+            struct x12_x11 *server = client->server;
+            uint32_t now = (uint32_t)monotonic_ms();
+            uint32_t time = get32(client, in + 4);
+            if (!time)
+                time = now;
+            if (server->sync_pointer_grab && server->sync_pointer_owner == client &&
+                server->pointer_frozen && (int32_t)(time - server->sync_pointer_time) >= 0 &&
+                (int32_t)(time - now) <= 0 && (in[1] == AsyncPointer || in[1] == SyncPointer)) {
+                server->pointer_frozen = false;
+                server->pointer_freeze_on_button = in[1] == SyncPointer;
+                drain_pointer_events(server, &server->frozen_pointer_events);
+                if (!server->pointer_freeze_on_button) {
+                    server->sync_pointer_grab = NULL;
+                    server->sync_pointer_owner = NULL;
+                    server->keyboard_pointer_freeze = false;
+                }
+            }
             return;
         }
         break;
@@ -5185,9 +5652,11 @@ static void request(struct x11_client *client, size_t size)
             return;
         }
         break;
+    case X_PolyPoint:
     case X_PolyLine:
-        if (size >= 12) {
-            poly_line(client, size);
+    case X_PolySegment:
+        if (size >= 12 && (opcode != X_PolySegment || (size - 12) % 8 == 0)) {
+            poly_edges(client, opcode, size);
             return;
         }
         break;
@@ -5424,7 +5893,7 @@ static void request(struct x11_client *client, size_t size)
                 if (window)
                     put32(client, out + 12, window->parent ? window->parent->id : X11_ROOT);
                 struct wlr_scene_tree *tree =
-                    window ? window->view.tree : &client->server->compositor->scene->tree;
+                    window ? window->view.tree : client->server->compositor->windows;
                 unsigned count = 0;
                 struct wlr_scene_node *node;
                 wl_list_for_each(node, &tree->children, link) {
@@ -5620,13 +6089,14 @@ struct x12_x11 *x12_x11_create(struct x12_server *compositor)
     if (!server->bridge_owner)
         goto fail;
     server->bridge_owner->server = server;
+    wl_list_init(&server->frozen_pointer_events);
     server->root_grab_window = calloc(1, sizeof(*server->root_grab_window));
     if (!server->root_grab_window)
         goto fail;
     server->root_grab_window->id = X11_ROOT;
     server->root_grab_window->owner = server->bridge_owner;
     server->root_grab_window->view.server = compositor;
-    server->root_grab_window->view.tree = &compositor->scene->tree;
+    server->root_grab_window->view.tree = compositor->windows;
     server->root_grab_window->view.input = window_input;
     server->key_grabs = calloc(X11_MAX_KEY_GRABS, sizeof(*server->key_grabs));
     if (!server->key_grabs)
@@ -5892,6 +6362,8 @@ void x12_x11_destroy(struct x12_x11 *server)
         struct x11_window *window = wl_container_of(server->windows.next, window, link);
         window_destroy(window);
     }
+    if (server->visibility_idle)
+        wl_event_source_remove(server->visibility_idle);
     server->compositor->x11 = NULL;
     if (server->listener)
         wl_event_source_remove(server->listener);
@@ -6068,8 +6540,7 @@ void x12_x11_export_resize(struct x12_x11 *server, uint32_t id, int width, int h
     if (!resize_window_pixels(window, width, height, 0, 0, &preserved)) return;
     resize_children(window, 0, 0, width - window->width, height - window->height);
     window->width = width; window->height = height;
-    if (window->background) wlr_scene_rect_set_size(window->background, width, height);
-    if (window->border) wlr_scene_rect_set_size(window->border, width + 2 * window->border_width, height + 2 * window->border_width);
+    clip_window_scene(window, true);
     structure_event(window, ConfigureNotify);
     expose_window_damage(window, window->bit_gravity == ForgetGravity ? NULL : &preserved);
 }

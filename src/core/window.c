@@ -7,7 +7,7 @@ bool x12_window_init(struct x12_window *window, struct x12_server *server,
     window->server = server;
     window->surface = surface;
     window->focusable = true;
-    window->tree = wlr_scene_tree_create(&server->scene->tree);
+    window->tree = wlr_scene_tree_create(server->windows);
     if (!window->tree)
         return false;
 
@@ -27,6 +27,8 @@ void x12_window_focus(struct x12_window *window)
 
 void x12_window_set_focus(struct x12_server *server, struct x12_window *window)
 {
+    if (server->layer_keyboard)
+        window = server->layer_keyboard;
     struct x12_window *previous = server->focused;
     if (previous && previous != window && previous->activate)
         previous->activate(previous, false);
@@ -85,7 +87,7 @@ void x12_window_hide(struct x12_window *window)
         window->activate(window, false);
     server->focused = NULL;
     struct wlr_scene_node *node;
-    wl_list_for_each_reverse(node, &server->scene->tree.children, link) {
+    wl_list_for_each_reverse(node, &server->windows->children, link) {
         struct x12_window *candidate = node->data;
         if (node->enabled && candidate && candidate->focusable) {
             x12_window_focus(candidate);

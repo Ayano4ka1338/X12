@@ -3,6 +3,8 @@
 #include "../output/fbdev.h"
 #include "../x11/server.h"
 #include <glob.h>
+#include <linux/vt.h>
+#include <sys/ioctl.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -29,7 +31,16 @@
 #include <wlr/util/log.h>
 
 static FILE *startup_log;
-static bool debug_console;
+static bool debug_console, redirect_child_tty, mirror_stderr;
+
+struct vt_log_mirror {
+    struct wl_event_source *timer;
+    int console, number;
+    off_t offset;
+    size_t line_size;
+    char line[4096];
+    bool continuation, show_line;
+};
 static struct timespec log_start;
 
 static void write_log_line(FILE *stream, const char *prefix,
@@ -54,7 +65,7 @@ static void server_log(enum wlr_log_importance importance, const char *format, v
     char prefix[96];
     snprintf(prefix, sizeof(prefix), "%02lld:%02lld:%02lld.%03lld [%s] ",
         ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000, level);
-    if (debug_console || importance <= WLR_INFO)
+    if (!mirror_stderr && (debug_console || importance <= WLR_INFO))
         write_log_line(stderr, prefix, format, args);
     if (startup_log) {
         fprintf(startup_log, "(%s) ", importance == WLR_ERROR ? "EE" :
@@ -86,7 +97,134 @@ static void open_startup_log(char *path)
     setvbuf(startup_log, NULL, _IOLBF, 0);
 }
 
+static bool active_log_console(const struct vt_log_mirror *mirror)
+{
+    pid_t foreground = tcgetpgrp(mirror->console);
+    if (foreground > 0 && foreground != getpgrp())
+        return false;
+    if (!mirror->number)
+        return true;
+    struct vt_stat state;
+    return ioctl(mirror->console, VT_GETSTATE, &state) == 0 &&
+        state.v_active == mirror->number;
+}
+
+static void mirror_log_chunk(struct vt_log_mirror *mirror)
+{
+    int fd = fileno(startup_log);
+    if (!active_log_console(mirror)) {
+        struct stat info;
+        if (fstat(fd, &info) == 0)
+            mirror->offset = info.st_size;
+        mirror->line_size = 0;
+        mirror->continuation = false;
+        return;
+    }
+
+    // pread keeps the append position used by the server and session processes.
+    char buffer[8192];
+    ssize_t count = pread(fd, buffer, sizeof(buffer), mirror->offset);
+    if (count <= 0)
+        return;
+    mirror->offset += count;
+    for (ssize_t i = 0; i < count; ++i) {
+        bool newline = buffer[i] == '\n';
+        mirror->line[mirror->line_size++] = buffer[i];
+        if (!newline && mirror->line_size < sizeof(mirror->line))
+            continue;
+        if (!mirror->continuation) {
+            mirror->show_line = debug_console || mirror->line_size < 5 ||
+                memcmp(mirror->line, "(DD) ", 5) != 0;
+        }
+        if (mirror->show_line && active_log_console(mirror)) {
+            ssize_t written = write(mirror->console, mirror->line, mirror->line_size);
+            (void)written;
+        }
+        mirror->line_size = 0;
+        mirror->continuation = !newline;
+    }
+}
+
+static int mirror_log_timer(void *data)
+{
+    struct vt_log_mirror *mirror = data;
+    mirror_log_chunk(mirror);
+    wl_event_source_timer_update(mirror->timer, 50);
+    return 0;
+}
+
+static void start_log_mirror(struct vt_log_mirror *mirror, struct wl_event_loop *loop)
+{
+    if (!redirect_child_tty || !startup_log || !isatty(STDERR_FILENO))
+        return;
+    int fd = fileno(startup_log);
+    mirror->offset = lseek(fd, 0, SEEK_END);
+    if (mirror->offset < 0)
+        return;
+    mirror->console = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (mirror->console < 0)
+        return;
+    const char *name = ttyname(mirror->console);
+    if (name && strncmp(name, "/dev/tty", 8) == 0)
+        mirror->number = atoi(name + 8);
+    mirror->timer = wl_event_loop_add_timer(loop, mirror_log_timer, mirror);
+    if (mirror->timer && dup2(fd, STDERR_FILENO) >= 0) {
+        mirror_stderr = true;
+        wl_event_source_timer_update(mirror->timer, 50);
+        return;
+    }
+    if (mirror->timer)
+        wl_event_source_remove(mirror->timer);
+    close(mirror->console);
+    mirror->console = -1;
+    mirror->timer = NULL;
+}
+
+static void finish_log_mirror(struct vt_log_mirror *mirror)
+{
+    if (!mirror->timer)
+        return;
+    wl_event_source_remove(mirror->timer);
+    mirror_log_chunk(mirror);
+    close(mirror->console);
+}
+
 extern char **environ;
+
+int x12_spawn_session_program(pid_t *pid, char *const args[])
+{
+    posix_spawn_file_actions_t files;
+    int error = posix_spawn_file_actions_init(&files);
+    if (error)
+        return error;
+
+    // A session process can outlive X12 and the shell may already be reading input.
+    if (redirect_child_tty && startup_log) {
+        int log_fd = fileno(startup_log);
+        for (int fd = STDOUT_FILENO; fd <= STDERR_FILENO && !error; ++fd) {
+            if (isatty(fd))
+                error = posix_spawn_file_actions_adddup2(&files, log_fd, fd);
+        }
+    }
+    posix_spawnattr_t attributes;
+    if (!error)
+        error = posix_spawnattr_init(&attributes);
+    if (!error) {
+        sigset_t unblocked;
+        sigemptyset(&unblocked);
+        error = posix_spawnattr_setsigmask(&attributes, &unblocked);
+        if (!error)
+            error = posix_spawnattr_setflags(&attributes,
+                POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK);
+        if (!error)
+            error = posix_spawnattr_setpgroup(&attributes, 0);
+        if (!error)
+            error = posix_spawnp(pid, args[0], &files, &attributes, args, environ);
+        posix_spawnattr_destroy(&attributes);
+    }
+    posix_spawn_file_actions_destroy(&files);
+    return error;
+}
 
 struct startup_session {
     struct wl_display *display;
@@ -121,21 +259,7 @@ static bool start_session(struct startup_session *session, const char *command,
                     x11 ? display : "XDG_SESSION_TYPE=wayland",
                     x11 ? native_display : "X12_NATIVE_DISPLAY=",
                     "sh", "-c", (char *)command, NULL};
-    posix_spawnattr_t attributes;
-    int error = posix_spawnattr_init(&attributes);
-    if (error == 0) {
-        sigset_t unblocked;
-        sigemptyset(&unblocked);
-        error = posix_spawnattr_setsigmask(&attributes, &unblocked);
-        if (error == 0)
-            error = posix_spawnattr_setflags(&attributes,
-                POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK);
-        if (error == 0)
-            error = posix_spawnattr_setpgroup(&attributes, 0);
-        if (error == 0)
-            error = posix_spawnp(&session->pid, "env", NULL, &attributes, args, environ);
-        posix_spawnattr_destroy(&attributes);
-    }
+    int error = x12_spawn_session_program(&session->pid, args);
     if (error != 0) {
         fprintf(stderr, "x12: could not start session: %s\n", strerror(error));
         return false;
@@ -354,6 +478,7 @@ int main(int argc, char **argv)
         fprintf(stream, "(II) Output backend: %s\n(II) Client protocols: %s\n\n",
                 backend, enable_x11 ? "Wayland, native X11" : "Wayland");
     }
+    redirect_child_tty = tty || use_fbdev;
     if (legacy_kms && setenv("WLR_DRM_NO_ATOMIC", "1", 1) < 0) {
         perror("x12: setenv WLR_DRM_NO_ATOMIC");
         return EXIT_FAILURE;
@@ -378,6 +503,8 @@ int main(int argc, char **argv)
     struct x12_fbdev *fbdev = NULL;
     struct x12_x11 *x11 = NULL;
     struct wl_event_loop *loop = wl_display_get_event_loop(server.display);
+    struct vt_log_mirror log_mirror = {.console = -1};
+    start_log_mirror(&log_mirror, loop);
     struct wl_event_source *interrupt =
         wl_event_loop_add_signal(loop, SIGINT, stop_server, server.display);
     struct wl_event_source *terminate =
@@ -500,6 +627,7 @@ cleanup:
         wl_event_source_remove(terminate);
     if (interrupt)
         wl_event_source_remove(interrupt);
+    finish_log_mirror(&log_mirror);
     wl_display_destroy(server.display);
     if (startup_log)
         fclose(startup_log);

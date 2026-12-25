@@ -232,7 +232,8 @@ static void button(struct wl_listener *listener, void *data)
                     event->button == BTN_LEFT ? 0 : WLR_EDGE_BOTTOM | WLR_EDGE_RIGHT,
                     event->button))
                 return;
-            x12_window_focus(window);
+            if (window->focusable)
+                x12_window_focus(window);
             wlr_seat_pointer_notify_enter(seat, surface, sx, sy);
             server->pointer_grab_x = server->cursor->x - sx;
             server->pointer_grab_y = server->cursor->y - sy;

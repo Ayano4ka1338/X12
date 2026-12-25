@@ -14,8 +14,33 @@
 struct x12_output {
     struct x12_server *server;
     struct wlr_scene_output *scene;
+    struct wlr_box workarea;
+    bool workarea_valid;
     struct wl_listener frame, request_state, destroy, session_active;
 };
+
+void x12_output_get_workarea(struct x12_server *server, struct wlr_output *output,
+                             struct wlr_box *box)
+{
+    struct x12_output *view = output ? output->data : NULL;
+    if (view && view->workarea_valid)
+        *box = view->workarea;
+    else
+        wlr_output_layout_get_box(server->layout, output, box);
+}
+
+void x12_output_set_workarea(struct wlr_output *output, const struct wlr_box *box)
+{
+    struct x12_output *view = output->data;
+    if (!view)
+        return;
+    if (view->workarea_valid && view->workarea.x == box->x && view->workarea.y == box->y &&
+        view->workarea.width == box->width && view->workarea.height == box->height)
+        return;
+    view->workarea = *box;
+    view->workarea_valid = true;
+    wl_signal_emit_mutable(&view->server->workarea_changed, output);
+}
 
 bool x12_screen_saver_set(struct x12_server *server, bool active)
 {
@@ -72,8 +97,9 @@ static void request_state(struct wl_listener *listener, void *data)
 
 static void destroy(struct wl_listener *listener, void *data)
 {
-    (void)data;
+    struct wlr_output *wlr_output = data;
     struct x12_output *output = wl_container_of(listener, output, destroy);
+    wlr_output->data = NULL;
     wl_list_remove(&output->session_active.link);
     wl_list_remove(&output->frame.link);
     wl_list_remove(&output->request_state.link);
@@ -123,6 +149,7 @@ static void new_output(struct wl_listener *listener, void *data)
     if (!view)
         goto fail;
     view->server = server;
+    output->data = view;
     view->scene = wlr_scene_output_create(server->scene, output);
     struct wlr_output_layout_output *layout =
         wlr_output_layout_add_auto(server->layout, output);
@@ -131,6 +158,7 @@ static void new_output(struct wl_listener *listener, void *data)
             wlr_scene_output_destroy(view->scene);
         if (layout)
             wlr_output_layout_remove(server->layout, output);
+        output->data = NULL;
         free(view);
         goto fail;
     }

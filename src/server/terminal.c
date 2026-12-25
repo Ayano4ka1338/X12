@@ -3,13 +3,10 @@
 #include "../x11/server.h"
 #include <errno.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-extern char **environ;
 
 struct terminal_process {
     struct wl_list link;
@@ -61,17 +58,7 @@ bool x12_terminal_open(struct x12_server *server)
     args[argc++] = "xfce4-terminal";
     args[argc++] = "--disable-server";
     args[argc] = NULL;
-    posix_spawnattr_t attrs;
-    int error = posix_spawnattr_init(&attrs);
-    if (error == 0) {
-        sigset_t mask;
-        sigemptyset(&mask);
-        error = posix_spawnattr_setsigmask(&attrs, &mask);
-        if (!error) error = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK);
-        if (!error) error = posix_spawnattr_setpgroup(&attrs, 0);
-        if (!error) error = posix_spawnp(&process->pid, "env", NULL, &attrs, args, environ);
-        posix_spawnattr_destroy(&attrs);
-    }
+    int error = x12_spawn_session_program(&process->pid, args);
     if (error) {
         fprintf(stderr, "x12: could not start terminal (%d)\n", error);
         free(process);

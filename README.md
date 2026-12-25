@@ -21,16 +21,24 @@ meson compile -C build
 ## Run
 
 X12 needs a private, writable `XDG_RUNTIME_DIR`. Run `./startx12 --help` for
-all options. The launcher accepts a desktop alias or a command with arguments.
+all options. Pass an installed session ID, a session `.desktop` file, or an
+executable with arguments. IDs are filenames without `.desktop` in the
+`xsessions` and `wayland-sessions` directories under the XDG data paths.
+Reading session entries requires Python 3 and `dbus-run-session`.
 
 ```sh
-./startx12 xfce4
+./startx12 xfce
 ./startx12 --xephyr i3
 ./startx12 --xephyr --terminal sway
 ./startx12 --headless
 ```
 
-Desktop aliases include XFCE, Openbox, i3, Sway, and labwc. With Xephyr, press
+A Wayland session entry enables the native X11 bridge automatically. Use
+`--nested-wayland -- COMMAND` for a custom Wayland compositor command, or
+`--wayland` for Wayland without native X11. Disable Xwayland in the nested
+compositor’s own configuration if it would otherwise replace `DISPLAY`.
+
+With Xephyr, press
 **Ctrl+Shift** inside its window to capture or release host input. Use
 `--terminal` to open xfce4-terminal at startup or **Super+Enter** to open it
 during the session.
@@ -50,8 +58,10 @@ when the framebuffer driver lacks display synchronization.
 ## Diagnostics
 
 The startup banner reports the log path. Server debug messages go to
-`/tmp/X12.log.*` automatically. To include terminal output and messages from
-session programs in one file:
+`/tmp/X12.log.*` automatically. In `--tty` and `--fbdev` modes, the log is also shown live on the active
+VT. Messages written while the VT is inactive stay in the file. With
+`--debug`, the live output includes debug messages. Shell redirections still apply. To capture the output
+of a nested session:
 
 ```sh
 ./startx12 --xephyr --debug sway > /tmp/x12-debug.log 2>&1

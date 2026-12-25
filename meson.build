@@ -36,6 +36,16 @@ xdg_decoration_code = custom_target('xdg-decoration-client-code',
   output: 'xdg-decoration-client-protocol.c',
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 
+layer_shell = custom_target('wlr-layer-shell-header',
+  input: 'protocols/wlr-layer-shell-unstable-v1.xml',
+  output: 'wlr-layer-shell-unstable-v1-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+
+layer_shell_code = custom_target('wlr-layer-shell-code',
+  input: 'protocols/wlr-layer-shell-unstable-v1.xml',
+  output: 'wlr-layer-shell-unstable-v1-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+
 executable('x12',
   'src/server/main.c',
   'src/server/terminal.c',
@@ -45,6 +55,8 @@ executable('x12',
   'src/output/output.c',
   'src/output/fbdev.c',
   'src/wayland/xdg.c',
+  'src/wayland/layer.c',
+  layer_shell, layer_shell_code,
   'src/wayland/export.c',
   xdg_client_header, xdg_client_code,
   xdg_decoration_header, xdg_decoration_code,
