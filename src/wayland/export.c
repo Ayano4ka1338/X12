@@ -9,7 +9,6 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <unistd.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +37,8 @@ struct x12_export {
     struct wl_seat *seat;
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
-    struct wl_list views, buffers;
+    struct wl_list views, retired_buffers;
+    bool update_scheduled;
     struct export_view *pointer_view, *keyboard_view;
     double x, y;
     uint32_t mods;
@@ -46,11 +46,12 @@ struct x12_export {
 };
 
 struct export_view {
-    struct wl_list link;
+    struct wl_list link, buffers;
     struct x12_export *bridge;
     uint32_t id;
     struct wl_surface *surface;
     struct wl_callback *frame_callback;
+    struct wl_event_source *draw_idle;
     struct xdg_surface *xdg;
     struct xdg_toplevel *toplevel;
     struct xdg_popup *popup;
@@ -59,8 +60,9 @@ struct export_view {
     struct zxdg_toplevel_decoration_v1 *decoration;
     int width, height, requested_width, requested_height;
     int min_width, min_height;
+    int pending_width, pending_height;
     char *title, *app_id;
-    uint64_t generation;
+    uint64_t generation, pending_generation;
     uint32_t configure_serial;
     bool configure_pending;
     bool configure_ack_pending;
@@ -78,6 +80,9 @@ struct export_buffer {
     bool busy;
 };
 
+static void schedule_draw(struct export_view *view);
+static int update_session(struct x12_export *bridge, bool refresh);
+
 static void destroy_buffer(struct export_buffer *item)
 {
     if (item->buffer)
@@ -92,10 +97,12 @@ static void buffer_release(void *data, struct wl_buffer *buffer)
 {
     (void)buffer;
     struct export_buffer *item = data;
-    if (item->view)
+    if (item->view) {
         item->busy = false;
-    else
+        schedule_draw(item->view);
+    } else {
         destroy_buffer(item);
+    }
 }
 static const struct wl_buffer_listener buffer_listener = {.release = buffer_release};
 
@@ -105,6 +112,7 @@ static void frame_done(void *data, struct wl_callback *callback, uint32_t time)
     struct export_view *view = data;
     wl_callback_destroy(callback);
     view->frame_callback = NULL;
+    schedule_draw(view);
 }
 
 static const struct wl_callback_listener frame_listener = {.done = frame_done};
@@ -115,6 +123,7 @@ static void surface_configure(void *data, struct xdg_surface *surface, uint32_t 
     (void)surface;
     view->configure_serial = serial;
     view->configure_pending = true;
+    x12_export_schedule(view->bridge);
 }
 static const struct xdg_surface_listener surface_listener = {.configure = surface_configure};
 
@@ -393,14 +402,17 @@ static void view_destroy(struct export_view *view)
     if (bridge->pointer_view == view) bridge->pointer_view = NULL;
     if (bridge->keyboard_view == view) { bridge->keyboard_view = NULL; x12_x11_export_focus(bridge->x11, 0); }
     struct export_buffer *buffer, *next;
-    wl_list_for_each_safe(buffer, next, &bridge->buffers, link) {
-        if (buffer->view != view)
-            continue;
-        if (buffer->busy)
+    wl_list_for_each_safe(buffer, next, &view->buffers, link) {
+        if (buffer->busy) {
             buffer->view = NULL;
-        else
+            wl_list_remove(&buffer->link);
+            wl_list_insert(&bridge->retired_buffers, &buffer->link);
+        } else {
             destroy_buffer(buffer);
+        }
     }
+    if (view->draw_idle)
+        wl_event_source_remove(view->draw_idle);
     if (view->decoration)
         zxdg_toplevel_decoration_v1_destroy(view->decoration);
     if (view->frame_callback)
@@ -421,9 +433,7 @@ static struct export_buffer *acquire_buffer(struct export_view *view, int width,
     size_t size = (size_t)width * height * 4;
     unsigned busy = 0;
     struct export_buffer *buffer, *next;
-    wl_list_for_each_safe(buffer, next, &bridge->buffers, link) {
-        if (buffer->view != view)
-            continue;
+    wl_list_for_each_safe(buffer, next, &view->buffers, link) {
         if (buffer->busy) {
             ++busy;
             continue;
@@ -468,7 +478,7 @@ static struct export_buffer *acquire_buffer(struct export_view *view, int width,
     buffer->view = view;
     buffer->pixels = pixels;
     buffer->capacity = capacity;
-    wl_list_insert(&bridge->buffers, &buffer->link);
+    wl_list_insert(&view->buffers, &buffer->link);
 
 configure:
     if (buffer->buffer && (buffer->width != width || buffer->height != height)) {
@@ -485,6 +495,69 @@ configure:
         buffer->height = height;
     }
     return buffer;
+}
+
+static void draw_view(void *data)
+{
+    struct export_view *view = data;
+    view->draw_idle = NULL;
+    struct x12_export *bridge = view->bridge;
+    if (!x12_export_ready(bridge) || view->configure_pending)
+        return;
+    int width = view->pending_width, height = view->pending_height;
+    uint64_t generation = view->pending_generation;
+    bool same_size = view->drawn && view->width == width && view->height == height;
+    bool unchanged = same_size && view->generation == generation;
+    if (unchanged) {
+        if (view->configure_ack_pending) {
+            xdg_surface_ack_configure(view->xdg, view->configure_serial);
+            view->configure_ack_pending = false;
+            wl_surface_commit(view->surface);
+            update_session(bridge, false);
+        }
+        return;
+    }
+    // A new size must satisfy the compositor's resize transaction even if
+    // the previous frame callback has not arrived yet.
+    if (view->frame_callback && same_size)
+        return;
+    if (width <= 0 || height <= 0 || (uint64_t)width * height > 8u * 1024 * 1024) return;
+    struct export_buffer *buffer = acquire_buffer(view, width, height,
+        view->drawn && view->configure_ack_pending && !same_size);
+    if (!buffer || !x12_x11_export_draw(bridge->x11, view->id, buffer->pixels, width, height))
+        return;
+    buffer->busy = true;
+    if (view->configure_ack_pending) {
+        xdg_surface_ack_configure(view->xdg, view->configure_serial);
+        view->configure_ack_pending = false;
+    }
+    if (!view->frame_callback) {
+        view->frame_callback = wl_surface_frame(view->surface);
+        if (view->frame_callback)
+            wl_callback_add_listener(view->frame_callback, &frame_listener, view);
+    }
+    wl_surface_attach(view->surface, buffer->buffer, 0, 0);
+    wl_surface_damage(view->surface, 0, 0, width, height);
+    wl_surface_commit(view->surface);
+    if (!view->drawn && !view->popup)
+        x12_export_schedule(bridge);
+    view->drawn = true;
+    view->generation = generation;
+    view->width = width;
+    view->height = height;
+    update_session(bridge, false);
+}
+
+static void schedule_draw(struct export_view *view)
+{
+    if (!view->configured || view->configure_pending || view->draw_idle)
+        return;
+    bool same_size = view->drawn && view->width == view->pending_width &&
+        view->height == view->pending_height;
+    if (same_size && !view->configure_ack_pending &&
+            (view->generation == view->pending_generation || view->frame_callback))
+        return;
+    view->draw_idle = wl_event_loop_add_idle(view->bridge->loop, draw_view, view);
 }
 
 void x12_export_window(struct x12_export *bridge, uint32_t id, int width, int height,
@@ -508,6 +581,7 @@ void x12_export_window(struct x12_export *bridge, uint32_t id, int width, int he
     if (!view) {
         view = calloc(1, sizeof(*view)); if (!view) return;
         view->bridge = bridge; view->id = id;
+        wl_list_init(&view->buffers);
         view->surface = wl_compositor_create_surface(bridge->compositor);
         wl_surface_set_user_data(view->surface, view);
         view->xdg = xdg_wm_base_get_xdg_surface(bridge->shell, view->surface);
@@ -556,41 +630,10 @@ void x12_export_window(struct x12_export *bridge, uint32_t id, int width, int he
     }
     if (view->toplevel && (!view->title || strcmp(view->title, title))) { free(view->title); view->title = strdup(title); xdg_toplevel_set_title(view->toplevel, title); }
     if (view->toplevel && (!view->app_id || strcmp(view->app_id, app_id))) { free(view->app_id); view->app_id = strdup(app_id); xdg_toplevel_set_app_id(view->toplevel, app_id); }
-    if (!view->configured)
-        return;
-    bool same_size = view->drawn && view->width == width && view->height == height;
-    bool unchanged = same_size && view->generation == generation;
-    if (unchanged) {
-        if (view->configure_ack_pending) {
-            xdg_surface_ack_configure(view->xdg, view->configure_serial);
-            view->configure_ack_pending = false;
-            wl_surface_commit(view->surface);
-        }
-        return;
-    }
-    // A new size must satisfy the compositor's resize transaction even if
-    // the previous frame callback has not arrived yet.
-    if (view->frame_callback && same_size)
-        return;
-    if (width <= 0 || height <= 0 || (uint64_t)width * height > 8u * 1024 * 1024) return;
-    struct export_buffer *buffer = acquire_buffer(view, width, height,
-        view->drawn && view->configure_ack_pending && !same_size);
-    if (!buffer || !x12_x11_export_draw(bridge->x11, id, buffer->pixels, width, height))
-        return;
-    buffer->busy = true;
-    if (view->configure_ack_pending) {
-        xdg_surface_ack_configure(view->xdg, view->configure_serial);
-        view->configure_ack_pending = false;
-    }
-    if (!view->frame_callback) {
-        view->frame_callback = wl_surface_frame(view->surface);
-        if (view->frame_callback)
-            wl_callback_add_listener(view->frame_callback, &frame_listener, view);
-    }
-    wl_surface_attach(view->surface, buffer->buffer, 0, 0);
-    wl_surface_damage(view->surface, 0, 0, width, height);
-    wl_surface_commit(view->surface);
-    view->drawn = true; view->generation = generation; view->width = width; view->height = height;
+    view->pending_width = width;
+    view->pending_height = height;
+    view->pending_generation = generation;
+    schedule_draw(view);
 }
 
 /* Only connect to a Wayland compositor in the process group started by X12.
@@ -633,52 +676,10 @@ static bool connect_session(struct x12_export *bridge)
 
 static int socket_ready(int fd, uint32_t mask, void *data);
 
-static int pump(struct x12_export *bridge, bool periodic)
+static int disconnect_session(struct x12_export *bridge)
 {
-    if (!bridge->display && !connect_session(bridge)) {
-        wl_event_source_timer_update(bridge->timer, 100);
-        return 0;
-    }
-    if (bridge->display) {
-        if (!bridge->socket_source) {
-            bridge->socket_source = wl_event_loop_add_fd(bridge->loop,
-                wl_display_get_fd(bridge->display), WL_EVENT_READABLE, socket_ready, bridge);
-        }
-        while (wl_display_prepare_read(bridge->display) != 0) {
-            if (wl_display_dispatch_pending(bridge->display) < 0) goto disconnected;
-        }
-        struct pollfd fd = {.fd = wl_display_get_fd(bridge->display), .events = POLLIN};
-        if (poll(&fd, 1, 0) > 0 && (fd.revents & (POLLIN | POLLHUP | POLLERR))) {
-            if (wl_display_read_events(bridge->display) < 0) goto disconnected;
-        } else wl_display_cancel_read(bridge->display);
-        if (wl_display_dispatch_pending(bridge->display) < 0) goto disconnected;
-        if (bridge->compositor && bridge->shm && bridge->shell) {
-            struct export_view *view, *next;
-            wl_list_for_each(view, &bridge->views, link) {
-                view->seen = false;
-                if (!view->configure_pending)
-                    continue;
-                bool resize = !view->popup && view->requested_width > 0 &&
-                    view->requested_height > 0 && (view->requested_width != view->width ||
-                    view->requested_height != view->height);
-                view->configure_pending = false;
-                view->configure_ack_pending = true;
-                view->configured = true;
-                if (resize) {
-                    x12_x11_export_resize(bridge->x11, view->id,
-                        view->requested_width, view->requested_height);
-                }
-            }
-            x12_x11_export_refresh(bridge->x11, bridge);
-            wl_list_for_each_safe(view, next, &bridge->views, link) if (!view->seen) view_destroy(view);
-        }
-        if (wl_display_flush(bridge->display) < 0 && errno != EAGAIN) goto disconnected;
-    }
-    if (periodic)
-        wl_event_source_timer_update(bridge->timer, 16);
-    return 0;
-disconnected:
     wl_event_source_timer_update(bridge->timer, 0);
+    bridge->update_scheduled = false;
     if (bridge->socket_source) {
         wl_event_source_remove(bridge->socket_source);
         bridge->socket_source = NULL;
@@ -689,16 +690,77 @@ disconnected:
     return 0;
 }
 
+static int update_session(struct x12_export *bridge, bool refresh)
+{
+    if (refresh && x12_export_ready(bridge)) {
+        struct export_view *view, *next;
+        wl_list_for_each(view, &bridge->views, link) {
+            view->seen = false;
+            if (!view->configure_pending)
+                continue;
+            bool resize = !view->popup && view->requested_width > 0 &&
+                view->requested_height > 0 && (view->requested_width != view->width ||
+                view->requested_height != view->height);
+            view->configure_pending = false;
+            view->configure_ack_pending = true;
+            view->configured = true;
+            if (resize) {
+                x12_x11_export_resize(bridge->x11, view->id,
+                    view->requested_width, view->requested_height);
+            }
+        }
+        x12_x11_export_refresh(bridge->x11, bridge);
+        wl_list_for_each_safe(view, next, &bridge->views, link) {
+            if (!view->seen)
+                view_destroy(view);
+        }
+    }
+    uint32_t mask = WL_EVENT_READABLE;
+    if (wl_display_flush(bridge->display) < 0) {
+        if (errno != EAGAIN)
+            return disconnect_session(bridge);
+        mask |= WL_EVENT_WRITABLE;
+    }
+    if (wl_event_source_fd_update(bridge->socket_source, mask) < 0)
+        return disconnect_session(bridge);
+    return 0;
+}
+
 static int tick(void *data)
 {
-    return pump(data, true);
+    struct x12_export *bridge = data;
+    bridge->update_scheduled = false;
+    if (!bridge->display) {
+        if (!connect_session(bridge)) {
+            wl_event_source_timer_update(bridge->timer, 100);
+            return 0;
+        }
+        bridge->socket_source = wl_event_loop_add_fd(bridge->loop,
+            wl_display_get_fd(bridge->display), WL_EVENT_READABLE, socket_ready, bridge);
+        if (!bridge->socket_source)
+            return disconnect_session(bridge);
+    }
+    return update_session(bridge, true);
 }
 
 static int socket_ready(int fd, uint32_t mask, void *data)
 {
     (void)fd;
-    (void)mask;
-    return pump(data, false);
+    struct x12_export *bridge = data;
+    if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))
+        return disconnect_session(bridge);
+    if (!(mask & WL_EVENT_READABLE))
+        return update_session(bridge, false);
+
+    bool was_ready = x12_export_ready(bridge);
+    while (wl_display_prepare_read(bridge->display) != 0) {
+        if (wl_display_dispatch_pending(bridge->display) < 0)
+            return disconnect_session(bridge);
+    }
+    if (wl_display_read_events(bridge->display) < 0 ||
+            wl_display_dispatch_pending(bridge->display) < 0)
+        return disconnect_session(bridge);
+    return update_session(bridge, !was_ready);
 }
 
 void x12_export_reset_input(struct x12_export *bridge)
@@ -712,8 +774,8 @@ void x12_export_reset_input(struct x12_export *bridge)
 
 void x12_export_schedule(struct x12_export *bridge)
 {
-    if (x12_export_ready(bridge))
-        wl_event_source_timer_update(bridge->timer, 1);
+    if (x12_export_ready(bridge) && !bridge->update_scheduled)
+        bridge->update_scheduled = wl_event_source_timer_update(bridge->timer, 1) == 0;
 }
 
 struct x12_export *x12_export_create(struct x12_x11 *x11, struct wl_event_loop *loop, pid_t session_pid)
@@ -722,11 +784,11 @@ struct x12_export *x12_export_create(struct x12_x11 *x11, struct wl_event_loop *
     struct x12_export *bridge = calloc(1, sizeof(*bridge)); if (!bridge) return NULL;
     bridge->x11 = x11; bridge->session_pid = session_pid;
     bridge->loop = loop;
-    wl_list_init(&bridge->views); wl_list_init(&bridge->buffers);
+    wl_list_init(&bridge->views); wl_list_init(&bridge->retired_buffers);
     bridge->timer = wl_event_loop_add_timer(loop, tick, bridge);
     bridge->repeat_timer = wl_event_loop_add_timer(loop, repeat_export_key, bridge);
     if (!bridge->timer || !bridge->repeat_timer) { x12_export_destroy(bridge); return NULL; }
-    wl_event_source_timer_update(bridge->timer, 16);
+    wl_event_source_timer_update(bridge->timer, 1);
     return bridge;
 }
 const char *x12_export_display(const struct x12_export *bridge)
@@ -749,7 +811,7 @@ void x12_export_destroy(struct x12_export *bridge)
     struct export_view *view, *next;
     wl_list_for_each_safe(view, next, &bridge->views, link) view_destroy(view);
     struct export_buffer *buffer, *next_buffer;
-    wl_list_for_each_safe(buffer, next_buffer, &bridge->buffers, link) destroy_buffer(buffer);
+    wl_list_for_each_safe(buffer, next_buffer, &bridge->retired_buffers, link) destroy_buffer(buffer);
     if (bridge->keyboard) wl_keyboard_destroy(bridge->keyboard);
     if (bridge->pointer) wl_pointer_destroy(bridge->pointer);
     if (bridge->seat) wl_seat_destroy(bridge->seat);

@@ -13,6 +13,7 @@
 #include <X11/Xproto.h>
 #include <X11/extensions/randr.h>
 #include <X11/extensions/syncproto.h>
+#include <endian.h>
 #include <errno.h>
 #include <fnmatch.h>
 #include <linux/input-event-codes.h>
@@ -154,6 +155,7 @@ struct x11_window {
     struct wlr_scene_rect *background, *border;
     struct wlr_scene_buffer *content;
     struct x12_pixels *pixels;
+    struct wl_event_source *pixels_idle;
     struct x11_pixmap *background_tile;
     uint32_t id, background_pixel, border_pixel, save_set, dont_propagate, colormap;
     uint64_t export_generation;
@@ -274,6 +276,10 @@ static const uint32_t propagating_events = KeyPressMask | KeyReleaseMask |
 
 static void clear_window_pixels(struct x11_window *window)
 {
+    if (window->pixels_idle) {
+        wl_event_source_remove(window->pixels_idle);
+        window->pixels_idle = NULL;
+    }
     if (!window->pixels)
         return;
     window->owner->server->backing_pixels -=
@@ -290,8 +296,7 @@ static void export_damage(struct x11_window *window)
     if (!window) return;
     while (window->parent) window = window->parent;
     window->export_generation++;
-    if (window->exported && window->override_redirect)
-        x12_export_schedule(window->owner->server->export);
+    x12_export_schedule(window->owner->server->export);
 }
 
 static bool window_descends_from(const struct x11_window *window,
@@ -415,6 +420,8 @@ static void window_destroy(struct x11_window *window)
 {
     destroy_window_tree(window, true);
 }
+
+static void sync_pixel_subtree(struct x11_window *window);
 
 static void reparent_window(struct x11_window *window, struct x11_window *parent,
                             int16_t x, int16_t y);
@@ -1475,6 +1482,7 @@ static void reparent_window(struct x11_window *window, struct x11_window *parent
     struct wlr_scene_tree *tree = parent ? parent->view.tree : window->view.server->windows;
     wlr_scene_node_reparent(&window->view.tree->node, tree);
     window->parent = parent;
+    sync_pixel_subtree(window);
     window->x = x;
     window->y = y;
     wlr_scene_node_set_position(&window->view.tree->node, x + window->border_width, y + window->border_width);
@@ -1984,8 +1992,6 @@ static void window_request(struct x11_client *client, uint8_t opcode, uint32_t i
         bool nested_popup = !window->parent && window->override_redirect &&
                             x12_export_ready(client->server->export);
         wlr_scene_node_set_enabled(&window->view.tree->node, !nested_popup);
-        if (nested_popup)
-            x12_export_schedule(client->server->export);
         structure_event(window, MapNotify);
         if (window_viewable(window))
             expose_mapped_subtree(window);
@@ -2185,7 +2191,9 @@ static void configure_window(struct x11_client *client, size_t size)
         else
             wlr_scene_node_lower_to_bottom(node);
     }
-    if (resized || moved || border_changed)
+    /* A top-level move translates the entire subtree without changing its
+     * clipping against X11 ancestors. */
+    if (resized || border_changed || (moved && window->parent))
         clip_window_scene(window, true);
     if (resized || moved || border_changed || mask & CWStackMode)
         structure_event(window, ConfigureNotify);
@@ -2482,6 +2490,64 @@ static void replace_window_pixels(struct x11_window *window, struct x12_pixels *
     window->pixels = pixels;
 }
 
+static void publish_pending_pixels(void *data)
+{
+    struct x11_window *window = data;
+    window->pixels_idle = NULL;
+    struct x11_window *root = window;
+    while (root->parent)
+        root = root->parent;
+    if (root->exported)
+        return;
+    window->pixels_pending = false;
+    wlr_scene_buffer_set_buffer(window->content, &window->pixels->buffer);
+    clip_window_scene(window, false);
+}
+
+static void schedule_pixels(struct x11_window *window)
+{
+    if (!window->pixels_pending || window->pixels_idle)
+        return;
+    window->pixels_idle = wl_event_loop_add_idle(window->owner->server->loop,
+                                               publish_pending_pixels, window);
+    if (!window->pixels_idle)
+        publish_pending_pixels(window);
+}
+
+static void sync_pixel_subtree(struct x11_window *window)
+{
+    struct x11_window *root = window;
+    while (root->parent)
+        root = root->parent;
+    if (root->exported && window->content && window->content->buffer) {
+        wlr_scene_buffer_set_buffer(window->content, NULL);
+        window->pixels_pending = true;
+    } else if (!root->exported) {
+        schedule_pixels(window);
+    }
+    struct wlr_scene_node *node;
+    wl_list_for_each(node, &window->view.tree->children, link) {
+        struct x12_window *view = node->data;
+        if (view && view->input == window_input) {
+            struct x11_window *child = wl_container_of(view, child, view);
+            sync_pixel_subtree(child);
+        }
+    }
+}
+
+static void set_window_exported(struct x11_window *window, bool exported)
+{
+    if (window->exported == exported) {
+        if (exported)
+            wlr_scene_node_set_enabled(&window->view.tree->node, false);
+        return;
+    }
+    window->exported = exported;
+    window->export_pointer_offset_valid = false;
+    wlr_scene_node_set_enabled(&window->view.tree->node, !exported && window->mapped);
+    sync_pixel_subtree(window);
+}
+
 static bool publish_pixels(struct x11_window *window, struct x12_pixels *pixels)
 {
     export_damage(window);
@@ -2493,15 +2559,8 @@ static bool publish_pixels(struct x11_window *window, struct x12_pixels *pixels)
             return false;
     }
     window->pixels_pending = true;
-    struct x11_window *toplevel = window;
-    while (toplevel->parent)
-        toplevel = toplevel->parent;
-    if (!toplevel->exported) {
-        struct wlr_scene_output *output;
-        wl_list_for_each(output, &window->view.server->scene->outputs, link)
-            wlr_output_schedule_frame(output->output);
-    }
     replace_window_pixels(window, pixels);
+    schedule_pixels(window);
     /* Keep the drawable below every child regardless of X11 stacking changes. */
     if (window->background)
         wlr_scene_node_place_above(&window->content->node, &window->background->node);
@@ -2513,30 +2572,6 @@ static uint64_t monotonic_ms(void)
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-}
-
-void x12_x11_flush_pixels(struct x12_x11 *server)
-{
-    if (!server)
-        return;
-    struct x11_window *window;
-    wl_list_for_each(window, &server->windows, link) {
-        struct x11_window *toplevel = window;
-        while (toplevel->parent)
-            toplevel = toplevel->parent;
-        if (toplevel->exported) {
-            if (window->content && window->content->buffer) {
-                wlr_scene_buffer_set_buffer(window->content, NULL);
-                window->pixels_pending = window->pixels != NULL;
-            }
-            continue;
-        }
-        if (!window->pixels_pending || !window->content || !window->pixels)
-            continue;
-        window->pixels_pending = false;
-        wlr_scene_buffer_set_buffer(window->content, &window->pixels->buffer);
-        clip_window_scene(window, false);
-    }
 }
 
 /* Keep the old drawable visible until the replacement buffer is populated. */
@@ -2757,9 +2792,21 @@ static void put_image(struct x11_client *client, size_t size)
         return;
     }
     uint32_t *target = pixmap ? pixmap->data : pixels->data;
+    bool copy_rgb = !bitmap && gc->function == GXcopy && !gc->clip_enabled &&
+        (gc->plane_mask & 0xffffffu) == 0xffffffu;
     for (int row = rect.y; row < rect.y + rect.height; ++row) {
         const uint8_t *src = in + 24 + stride * (row - y);
         uint32_t *dst = target + (size_t)row * dest_width;
+        if (copy_rgb) {
+            const uint8_t *restrict source = src + (size_t)(rect.x - x) * 4;
+            uint32_t *restrict destination = dst + rect.x;
+            for (int col = 0; col < rect.width; ++col) {
+                uint32_t pixel;
+                memcpy(&pixel, source + (size_t)col * 4, sizeof(pixel));
+                destination[col] = le32toh(pixel) & 0xffffffu;
+            }
+            continue;
+        }
         for (int col = rect.x; col < rect.x + rect.width; ++col) {
             unsigned index = col - x;
             uint32_t source;
@@ -3021,16 +3068,20 @@ static void get_image(struct x11_client *client)
     put32(client, out + 4, count);
     if (root || target.window)
         put32(client, out + 8, X11_VISUAL);
-    uint8_t *pixel = out + 32;
-    for (unsigned row = 0; row < height; ++row) {
-        for (unsigned col = 0; col < width; ++col, pixel += 4) {
-            uint32_t value = (pixels ? pixels[(size_t)(y + row) * target.width + x + col] :
-                                       background) & plane_mask;
-            pixel[0] = value;
-            pixel[1] = value >> 8;
-            pixel[2] = value >> 16;
-            pixel[3] = 0;
+    uint8_t *image = out + 32;
+    if (pixels) {
+        for (unsigned row = 0; row < height; ++row) {
+            const uint32_t *restrict source = pixels + (size_t)(y + row) * target.width + x;
+            uint8_t *restrict destination = image + (size_t)row * width * 4;
+            for (unsigned col = 0; col < width; ++col) {
+                uint32_t pixel = htole32(source[col] & plane_mask);
+                memcpy(destination + (size_t)col * 4, &pixel, sizeof(pixel));
+            }
         }
+    } else {
+        uint32_t pixel = htole32(background & plane_mask);
+        for (size_t i = 0; i < count; ++i)
+            memcpy(image + i * 4, &pixel, sizeof(pixel));
     }
     client->output_size += count * 4;
 }
@@ -6304,28 +6355,9 @@ void x12_x11_unbridge_window(struct x12_window *window)
         window_destroy(window->x11_proxy);
 }
 
-void x12_x11_move_bridged_window(struct x12_window *window, int x, int y)
+static void request_bridge_geometry(struct x11_window *proxy, uint16_t mask,
+                                    int16_t x, int16_t y, uint16_t width, uint16_t height)
 {
-    struct x11_window *proxy = window->x11_proxy;
-    if (!proxy)
-        return;
-    struct x11_window *frame = proxy;
-    while (frame->parent)
-        frame = frame->parent;
-    int current_x = 0, current_y = 0;
-    wlr_scene_node_coords(&proxy->view.tree->node, &current_x, &current_y);
-    frame->x += x - current_x;
-    frame->y += y - current_y;
-    wlr_scene_node_set_position(&frame->view.tree->node,
-                                frame->x + frame->border_width, frame->y + frame->border_width);
-    structure_event(frame, ConfigureNotify);
-}
-
-void x12_x11_resize_bridged_window(struct x12_window *window, int width, int height)
-{
-    struct x11_window *proxy = window->x11_proxy;
-    if (!proxy || width <= 0 || width > UINT16_MAX || height <= 0 || height > UINT16_MAX)
-        return;
     struct x11_client *manager = redirect_manager(proxy->owner->server, proxy->parent);
     if (!manager)
         manager = redirect_manager(proxy->owner->server, NULL);
@@ -6336,11 +6368,31 @@ void x12_x11_resize_bridged_window(struct x12_window *window, int width, int hei
         return;
     put32(manager, out + 4, proxy->parent ? proxy->parent->id : X11_ROOT);
     put32(manager, out + 8, proxy->id);
-    put16(manager, out + 16, (uint16_t)proxy->x);
-    put16(manager, out + 18, (uint16_t)proxy->y);
-    put16(manager, out + 20, (uint16_t)width);
-    put16(manager, out + 22, (uint16_t)height);
-    put16(manager, out + 26, CWWidth | CWHeight);
+    put16(manager, out + 16, (uint16_t)x);
+    put16(manager, out + 18, (uint16_t)y);
+    put16(manager, out + 20, width);
+    put16(manager, out + 22, height);
+    put16(manager, out + 24, proxy->border_width);
+    put16(manager, out + 26, mask);
+}
+
+void x12_x11_request_bridge_move(struct x12_window *window, int x, int y)
+{
+    struct x11_window *proxy = window->x11_proxy;
+    if (!proxy)
+        return;
+    /* A reparented top-level requests its position in root coordinates. */
+    request_bridge_geometry(proxy, CWX | CWY,
+        event_coordinate(x - proxy->border_width), event_coordinate(y - proxy->border_width),
+        proxy->width, proxy->height);
+}
+
+void x12_x11_resize_bridged_window(struct x12_window *window, int width, int height)
+{
+    struct x11_window *proxy = window->x11_proxy;
+    if (!proxy || width <= 0 || width > UINT16_MAX || height <= 0 || height > UINT16_MAX)
+        return;
+    request_bridge_geometry(proxy, CWWidth | CWHeight, proxy->x, proxy->y, width, height);
 }
 
 int x12_x11_display_number(const struct x12_x11 *server)
@@ -6399,15 +6451,10 @@ void x12_x11_export_refresh(struct x12_x11 *server, struct x12_export *bridge)
         if (!window->parent && window->mapped && !window->input_only && window->override_redirect)
             continue;
         if (window->parent || !window->mapped || window->input_only || window->wayland) {
-            if (window->exported) {
-                window->exported = false;
-                window->export_pointer_offset_valid = false;
-                wlr_scene_node_set_enabled(&window->view.tree->node, window->mapped);
-            }
+            set_window_exported(window, false);
             continue;
         }
-        window->exported = true;
-        wlr_scene_node_set_enabled(&window->view.tree->node, false);
+        set_window_exported(window, true);
         char title[256] = "X11 window", app_id[256] = "x12-x11";
         struct x11_property *name = export_property(window, "_NET_WM_NAME");
         if (!name) name = export_property(window, "WM_NAME");
@@ -6450,8 +6497,7 @@ void x12_x11_export_refresh(struct x12_x11 *server, struct x12_export *bridge)
         if (!parent)
             continue;
         window->export_popup_parent = parent->id;
-        window->exported = true;
-        wlr_scene_node_set_enabled(&window->view.tree->node, false);
+        set_window_exported(window, true);
         x12_export_window(bridge, window->id, window->width, window->height,
             NULL, NULL, window->export_generation, parent->id,
             window->x - parent->x + window->border_width - parent->border_width,
@@ -6464,11 +6510,7 @@ void x12_x11_export_restore(struct x12_x11 *server)
     x12_x11_export_focus(server, 0);
     struct x11_window *window;
     wl_list_for_each(window, &server->windows, link) {
-        if (window->exported) {
-            window->exported = false;
-            window->export_pointer_offset_valid = false;
-            wlr_scene_node_set_enabled(&window->view.tree->node, window->mapped);
-        }
+        set_window_exported(window, false);
     }
 }
 
@@ -6552,6 +6594,7 @@ void x12_x11_export_focus(struct x12_x11 *server, uint32_t id)
     if (old) window_activate(&old->view, false);
     server->export_focus = next ? id : 0;
     if (next) window_activate(&next->view, true);
+    x12_export_schedule(server->export);
 }
 
 void x12_x11_export_dismiss(struct x12_x11 *server, uint32_t id)

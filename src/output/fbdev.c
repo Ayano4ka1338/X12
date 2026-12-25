@@ -7,12 +7,12 @@
 #include <linux/fb.h>
 #include <linux/kd.h>
 #include <stdint.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
-#include <time.h>
 #include <unistd.h>
 #include <wlr/backend/headless.h>
 #include <wlr/backend/libinput.h>
@@ -31,10 +31,15 @@ struct x12_fbdev {
     pixman_image_t *image;
     pixman_image_t *back_image;
     uint32_t *shadow;
+    pixman_image_t *pending_frame, *worker_frame;
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    pthread_t worker;
+    uint64_t session_generation;
+    bool active, pending, stopping, worker_started;
     struct wl_listener commit, destroy, session_active;
     int fd, console_fd;
     int console_mode;
-    uint64_t last_slow_report_ms;
     bool graphics_mode, no_vsync, back_visible, shadow_valid;
 };
 
@@ -57,63 +62,131 @@ static pixman_format_code_t framebuffer_format(const struct fb_var_screeninfo *m
     return 0;
 }
 
-static void copy_damage(struct x12_fbdev *fbdev, pixman_image_t *source,
-                        const struct wlr_output_state *state, bool full)
+static void copy_frame(struct x12_fbdev *fbdev, pixman_image_t *source)
 {
     int width = pixman_image_get_width(source), height = pixman_image_get_height(source);
-    pixman_box32_t bounds = {0, 0, width, height};
-    int count = 1;
-    const pixman_box32_t *boxes = &bounds;
-    if (!full && (state->committed & WLR_OUTPUT_STATE_DAMAGE))
-        boxes = pixman_region32_rectangles(&state->damage, &count);
-    const uint8_t *pixels = (const uint8_t *)pixman_image_get_data(source);
-    int stride = pixman_image_get_stride(source);
-    for (int i = 0; i < count; ++i) {
-        int left = boxes[i].x1 > 0 ? boxes[i].x1 : 0;
-        int top = boxes[i].y1 > 0 ? boxes[i].y1 : 0;
-        int right = boxes[i].x2 < width ? boxes[i].x2 : width;
-        int bottom = boxes[i].y2 < height ? boxes[i].y2 : height;
-        if (left >= right || top >= bottom)
-            continue;
-        if (full || !fbdev->shadow) {
-            pixman_image_composite32(PIXMAN_OP_SRC, source, NULL, fbdev->image,
-                left, top, 0, 0, left, top, right - left, bottom - top);
-            if (fbdev->shadow) {
-                for (int y = top; y < bottom; ++y)
-                    memcpy(fbdev->shadow + (size_t)y * width + left,
-                           pixels + (size_t)y * stride + (size_t)left * 4,
-                           (size_t)(right - left) * 4);
-            }
-            continue;
-        }
-        // Compare in normal RAM. Reading back the EFI framebuffer is expensive.
-        for (int y = top; y < bottom; y += 16) {
-            int rows = bottom - y < 16 ? bottom - y : 16;
-            for (int x = left; x < right; x += 64) {
-                size_t bytes = (size_t)(right - x < 64 ? right - x : 64) * 4;
-                bool changed = false;
-                for (int row = y; row < y + rows; ++row) {
-                    const uint8_t *src = pixels + (size_t)row * stride + (size_t)x * 4;
-                    uint32_t *previous = fbdev->shadow + (size_t)row * width + x;
-                    if (memcmp(src, previous, bytes) != 0) {
-                        memcpy(previous, src, bytes);
-                        changed = true;
-                    }
+    const uint32_t *pixels = pixman_image_get_data(source);
+    if (!fbdev->shadow_valid || !fbdev->shadow) {
+        pixman_image_composite32(PIXMAN_OP_SRC, source, NULL, fbdev->image,
+            0, 0, 0, 0, 0, 0, width, height);
+        if (fbdev->shadow)
+            memcpy(fbdev->shadow, pixels, (size_t)width * height * sizeof(*pixels));
+        fbdev->shadow_valid = true;
+        return;
+    }
+
+    /* A newer snapshot can replace queued frames, so compare with what was
+     * actually presented. Reading back the EFI framebuffer is expensive. */
+    for (int y = 0; y < height; y += 16) {
+        int rows = height - y < 16 ? height - y : 16;
+        for (int x = 0; x < width; x += 64) {
+            int columns = width - x < 64 ? width - x : 64;
+            size_t bytes = (size_t)columns * sizeof(*pixels);
+            bool changed = false;
+            for (int row = y; row < y + rows; ++row) {
+                size_t offset = (size_t)row * width + x;
+                if (memcmp(pixels + offset, fbdev->shadow + offset, bytes) != 0) {
+                    memcpy(fbdev->shadow + offset, pixels + offset, bytes);
+                    changed = true;
                 }
-                if (changed)
-                    pixman_image_composite32(PIXMAN_OP_SRC, source, NULL, fbdev->image,
-                        x, y, 0, 0, x, y, bytes / 4, rows);
             }
+            if (changed)
+                pixman_image_composite32(PIXMAN_OP_SRC, source, NULL, fbdev->image,
+                    x, y, 0, 0, x, y, columns, rows);
         }
     }
-    fbdev->shadow_valid = true;
+}
+
+static bool frame_is_current(struct x12_fbdev *fbdev, uint64_t generation)
+{
+    pthread_mutex_lock(&fbdev->lock);
+    bool current = fbdev->active && !fbdev->stopping &&
+        fbdev->session_generation == generation;
+    pthread_mutex_unlock(&fbdev->lock);
+    return current;
+}
+
+static void present_frame(struct x12_fbdev *fbdev, uint64_t generation)
+{
+    pixman_image_t *source = fbdev->worker_frame;
+    if (!frame_is_current(fbdev, generation))
+        return;
+    if (fbdev->back_image) {
+        pixman_image_t *target = fbdev->back_visible ? fbdev->image : fbdev->back_image;
+        pixman_image_composite32(PIXMAN_OP_SRC, source, NULL, target,
+            0, 0, 0, 0, 0, 0, fbdev->mode.xres, fbdev->mode.yres);
+        struct fb_var_screeninfo pan = fbdev->mode;
+        pan.yoffset = fbdev->back_visible ? 0 : pan.yres;
+        pan.activate = FB_ACTIVATE_VBL;
+        if (!frame_is_current(fbdev, generation))
+            return;
+        if (ioctl(fbdev->fd, FBIOPAN_DISPLAY, &pan) == 0) {
+            fbdev->back_visible = !fbdev->back_visible;
+            return;
+        }
+        wlr_log_errno(WLR_INFO, "%s", "Framebuffer page flip unavailable");
+        if (fbdev->back_visible) {
+            pixman_image_t *front = fbdev->back_image;
+            fbdev->back_image = fbdev->image;
+            fbdev->image = front;
+        }
+        pixman_image_unref(fbdev->back_image);
+        fbdev->back_image = NULL;
+        fbdev->shadow_valid = false;
+    }
+    if (!fbdev->no_vsync) {
+        uint32_t crtc = 0;
+        if (ioctl(fbdev->fd, FBIO_WAITFORVSYNC, &crtc) < 0) {
+            fbdev->no_vsync = true;
+            wlr_log_errno(WLR_INFO, "%s", "Framebuffer vertical sync unavailable");
+        }
+    }
+    if (frame_is_current(fbdev, generation))
+        copy_frame(fbdev, source);
+}
+
+static void *present_frames(void *data)
+{
+    struct x12_fbdev *fbdev = data;
+    uint64_t previous_generation = 0;
+    pthread_mutex_lock(&fbdev->lock);
+    while (!fbdev->stopping) {
+        if (!fbdev->pending) {
+            pthread_cond_wait(&fbdev->ready, &fbdev->lock);
+            continue;
+        }
+        pixman_image_t *next = fbdev->pending_frame;
+        fbdev->pending_frame = fbdev->worker_frame;
+        fbdev->worker_frame = next;
+        fbdev->pending = false;
+        uint64_t generation = fbdev->session_generation;
+        pthread_mutex_unlock(&fbdev->lock);
+
+        if (generation != previous_generation)
+            fbdev->shadow_valid = false;
+        previous_generation = generation;
+        present_frame(fbdev, generation);
+
+        pthread_mutex_lock(&fbdev->lock);
+    }
+    pthread_mutex_unlock(&fbdev->lock);
+    return NULL;
+}
+
+static void set_active(struct x12_fbdev *fbdev, bool active)
+{
+    pthread_mutex_lock(&fbdev->lock);
+    fbdev->active = active;
+    fbdev->pending = false;
+    fbdev->session_generation++;
+    pthread_mutex_unlock(&fbdev->lock);
 }
 
 static void session_active(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_fbdev *fbdev = wl_container_of(listener, fbdev, session_active);
-    fbdev->shadow_valid = false;
+    set_active(fbdev, fbdev->server->session->active);
 }
 
 static void commit(struct wl_listener *listener, void *data)
@@ -129,63 +202,51 @@ static void commit(struct wl_listener *listener, void *data)
     if (!wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
                                          &pixels, &format, &stride))
         return;
+    size_t row_bytes = (size_t)fbdev->mode.xres * sizeof(uint32_t);
     if ((format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_ARGB8888) &&
-            stride <= INT_MAX && stride % 4 == 0 &&
-            buffer->width == (int)fbdev->mode.xres && buffer->height == (int)fbdev->mode.yres) {
-        pixman_image_t *source = pixman_image_create_bits(PIXMAN_x8r8g8b8,
-            buffer->width, buffer->height, pixels, stride);
-        if (source) {
-            if (fbdev->back_image) {
-                pixman_image_t *target = fbdev->back_visible ? fbdev->image : fbdev->back_image;
-                pixman_image_composite32(PIXMAN_OP_SRC, source, NULL, target,
-                    0, 0, 0, 0, 0, 0, buffer->width, buffer->height);
-                struct fb_var_screeninfo pan = fbdev->mode;
-                pan.yoffset = fbdev->back_visible ? 0 : pan.yres;
-                pan.activate = FB_ACTIVATE_VBL;
-                if (ioctl(fbdev->fd, FBIOPAN_DISPLAY, &pan) == 0) {
-                    fbdev->back_visible = !fbdev->back_visible;
-                    pixman_image_unref(source);
-                    wlr_buffer_end_data_ptr_access(buffer);
-                    return;
-                }
-                wlr_log_errno(WLR_INFO, "%s", "Framebuffer page flip unavailable");
-                if (fbdev->back_visible) {
-                    pixman_image_t *front = fbdev->back_image;
-                    fbdev->back_image = fbdev->image;
-                    fbdev->image = front;
-                }
-                pixman_image_unref(fbdev->back_image);
-                fbdev->back_image = NULL;
-                fbdev->shadow_valid = false;
-            }
-            if (!fbdev->no_vsync) {
-                uint32_t crtc = 0;
-                if (ioctl(fbdev->fd, FBIO_WAITFORVSYNC, &crtc) < 0) {
-                    fbdev->no_vsync = true;
-                    wlr_log_errno(WLR_INFO, "%s", "Framebuffer vertical sync unavailable");
-                }
-            }
-            struct timespec before, after;
-            clock_gettime(CLOCK_MONOTONIC, &before);
-            copy_damage(fbdev, source, event->state, !fbdev->shadow_valid);
-            clock_gettime(CLOCK_MONOTONIC, &after);
-            uint64_t now = (uint64_t)after.tv_sec * 1000 + after.tv_nsec / 1000000;
-            double ms = (after.tv_sec - before.tv_sec) * 1000.0 +
-                (after.tv_nsec - before.tv_nsec) / 1000000.0;
-            if (ms >= 8.0 && now - fbdev->last_slow_report_ms >= 1000) {
-                fbdev->last_slow_report_ms = now;
-                wlr_log(WLR_DEBUG, "Framebuffer copy took %.1f ms", ms);
-            }
-            pixman_image_unref(source);
-        }
+            stride >= row_bytes && buffer->width == (int)fbdev->mode.xres &&
+            buffer->height == (int)fbdev->mode.yres) {
+        /* Copy into owned RAM. wlroots buffers stay on the compositor thread. */
+        pthread_mutex_lock(&fbdev->lock);
+        uint8_t *target = (uint8_t *)pixman_image_get_data(fbdev->pending_frame);
+        const uint8_t *source = pixels;
+        for (int y = 0; y < buffer->height; ++y)
+            memcpy(target + y * row_bytes, source + y * stride, row_bytes);
+        fbdev->pending = true;
+        pthread_cond_signal(&fbdev->ready);
+        pthread_mutex_unlock(&fbdev->lock);
     }
     wlr_buffer_end_data_ptr_access(buffer);
+}
+
+static bool start_presenter(struct x12_fbdev *fbdev)
+{
+    int width = fbdev->mode.xres, height = fbdev->mode.yres;
+    fbdev->pending_frame = pixman_image_create_bits(PIXMAN_x8r8g8b8, width, height, NULL, 0);
+    fbdev->worker_frame = pixman_image_create_bits(PIXMAN_x8r8g8b8, width, height, NULL, 0);
+    if (!fbdev->pending_frame || !fbdev->worker_frame)
+        return false;
+    if (pthread_mutex_init(&fbdev->lock, NULL) != 0)
+        return false;
+    if (pthread_cond_init(&fbdev->ready, NULL) != 0) {
+        pthread_mutex_destroy(&fbdev->lock);
+        return false;
+    }
+    fbdev->active = true;
+    if (pthread_create(&fbdev->worker, NULL, present_frames, fbdev) != 0) {
+        pthread_cond_destroy(&fbdev->ready);
+        pthread_mutex_destroy(&fbdev->lock);
+        return false;
+    }
+    fbdev->worker_started = true;
+    return true;
 }
 
 static void output_destroy(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_fbdev *fbdev = wl_container_of(listener, fbdev, destroy);
+    set_active(fbdev, false);
     wl_list_remove(&fbdev->commit.link);
     wl_list_remove(&fbdev->destroy.link);
     wl_list_remove(&fbdev->session_active.link);
@@ -195,6 +256,19 @@ void x12_fbdev_destroy(struct x12_fbdev *fbdev)
 {
     if (!fbdev)
         return;
+    if (fbdev->worker_started) {
+        pthread_mutex_lock(&fbdev->lock);
+        fbdev->stopping = true;
+        pthread_cond_signal(&fbdev->ready);
+        pthread_mutex_unlock(&fbdev->lock);
+        pthread_join(fbdev->worker, NULL);
+        pthread_cond_destroy(&fbdev->ready);
+        pthread_mutex_destroy(&fbdev->lock);
+    }
+    if (fbdev->pending_frame)
+        pixman_image_unref(fbdev->pending_frame);
+    if (fbdev->worker_frame)
+        pixman_image_unref(fbdev->worker_frame);
     if (fbdev->back_visible) {
         struct fb_var_screeninfo pan = fbdev->mode;
         ioctl(fbdev->fd, FBIOPAN_DISPLAY, &pan);
@@ -319,6 +393,10 @@ bool x12_fbdev_add_output(struct x12_fbdev *fbdev)
         fbdev->mode.xres, fbdev->mode.yres);
     if (!output)
         return false;
+    if (!start_presenter(fbdev)) {
+        wlr_log(WLR_ERROR, "%s", "Could not start framebuffer presenter");
+        return false;
+    }
     // fbdev presents the software-rendered output, including the cursor.
     // Client buffers can have a layout the framebuffer copy cannot read.
     wlr_output_lock_attach_render(output, true);

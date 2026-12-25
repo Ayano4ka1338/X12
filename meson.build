@@ -10,6 +10,7 @@ pixman = dependency('pixman-1')
 xproto = dependency('xproto')
 drm = dependency('libdrm')
 freetype = dependency('freetype2')
+threads = dependency('threads')
 scanner = find_program('wayland-scanner', native: true)
 
 xdg_shell = custom_target('xdg-shell-header',
@@ -68,7 +69,7 @@ executable('x12',
   'src/x11/properties.c',
   xdg_shell,
   c_args: ['-DWLR_USE_UNSTABLE', '-DX12_VERSION="@0@"'.format(meson.project_version())],
-  dependencies: [wayland_server, wayland_client, wlroots, xkbcommon, pixman, xproto, drm, freetype],
+  dependencies: [wayland_server, wayland_client, wlroots, xkbcommon, pixman, xproto, drm, freetype, threads],
   install: true)
 
 install_data('startx12', install_dir: get_option('bindir'), install_mode: 'rwxr-xr-x')

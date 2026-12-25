@@ -138,7 +138,7 @@ static bool begin_interactive(struct x12_window *window, uint32_t edges)
     view->resize_edges = edges;
     view->requested_width = geometry.width;
     view->requested_height = geometry.height;
-    if (edges)
+    if (edges && !window->x11_proxy)
         view->resize_serial = wlr_xdg_toplevel_set_resizing(view->xdg, true);
     wlr_cursor_set_xcursor(window->server->cursor, window->server->cursor_manager,
                            edges ? wlr_xcursor_get_resize_name(edges) : "move");
@@ -164,7 +164,7 @@ static void update_interactive(struct x12_window *window)
     struct wlr_box geometry = view->grab_geometry;
     if (!view->resize_edges) {
         if (window->x11_proxy)
-            x12_x11_move_bridged_window(window, geometry.x + dx, geometry.y + dy);
+            x12_x11_request_bridge_move(window, geometry.x + dx, geometry.y + dy);
         else
             wlr_scene_node_set_position(&window->tree->node, geometry.x + dx, geometry.y + dy);
         return;
@@ -206,7 +206,7 @@ static void end_interactive(struct x12_window *window)
     if (view->resize_configure_timer)
         wl_event_source_timer_update(view->resize_configure_timer, 0);
     view->resize_configure_pending = false;
-    if (view->resize_edges && window->surface->mapped) {
+    if (view->resize_edges && window->surface->mapped && !window->x11_proxy) {
         view->resize_serial = wlr_xdg_toplevel_set_size(view->xdg,
             view->requested_width, view->requested_height);
         view->resize_serial = wlr_xdg_toplevel_set_resizing(view->xdg, false);
