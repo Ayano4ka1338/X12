@@ -13,6 +13,8 @@ struct x12_server {
     struct wlr_backend *backend;
     struct x12_x11 *x11;
     struct wlr_session *session;
+    struct x12_fbdev *direct;
+    const char *cursor_name;
     struct wlr_renderer *renderer;
     struct wlr_allocator *allocator;
     struct wlr_scene *scene;
@@ -57,6 +59,7 @@ void x12_terminal_reap(struct x12_server *server);
 bool x12_terminal_open(struct x12_server *server);
 void x12_terminal_finish(struct x12_server *server);
 
+void x12_output_repaint(struct wlr_output *output);
 bool x12_output_init(struct x12_server *server);
 bool x12_input_init(struct x12_server *server);
 void x12_pointer_motion(struct x12_server *server, uint32_t time);

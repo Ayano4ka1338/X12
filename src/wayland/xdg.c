@@ -140,6 +140,7 @@ static bool begin_interactive(struct x12_window *window, uint32_t edges)
     view->requested_height = geometry.height;
     if (edges && !window->x11_proxy)
         view->resize_serial = wlr_xdg_toplevel_set_resizing(view->xdg, true);
+    window->server->cursor_name = NULL;
     wlr_cursor_set_xcursor(window->server->cursor, window->server->cursor_manager,
                            edges ? wlr_xcursor_get_resize_name(edges) : "move");
     return true;
@@ -213,6 +214,7 @@ static void end_interactive(struct x12_window *window)
     } else {
         view->resize_edges = 0;
     }
+    window->server->cursor_name = NULL;
     wlr_cursor_set_xcursor(window->server->cursor, window->server->cursor_manager, "default");
 }
 

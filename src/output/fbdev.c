@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fbdev.h"
+#include "nvidia.h"
 #include "../server/server.h"
 #include <drm_fourcc.h>
 #include <fcntl.h>
@@ -12,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/eventfd.h>
+#include <linux/vt.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <wlr/backend/headless.h>
@@ -24,6 +27,12 @@
 
 struct x12_fbdev {
     struct x12_server *server;
+    struct x12_nvidia *nv;
+    struct x12_modes modes;
+    struct wlr_output *output;
+    int error_fd;
+    struct wl_event_source *error_source, *resume_timer;
+    bool nvidia, failed;
     struct wlr_backend *headless;
     struct fb_fix_screeninfo fixed;
     struct fb_var_screeninfo mode;
@@ -111,6 +120,12 @@ static void present_frame(struct x12_fbdev *fbdev, uint64_t generation)
     pixman_image_t *source = fbdev->worker_frame;
     if (!frame_is_current(fbdev, generation))
         return;
+    if (fbdev->nvidia) {
+        if (!x12_nvidia_present(fbdev->nv, pixman_image_get_data(source),
+                                pixman_image_get_stride(source)))
+            eventfd_write(fbdev->error_fd, 1);
+        return;
+    }
     if (fbdev->back_image) {
         pixman_image_t *target = fbdev->back_visible ? fbdev->image : fbdev->back_image;
         pixman_image_composite32(PIXMAN_OP_SRC, source, NULL, target,
@@ -182,18 +197,169 @@ static void set_active(struct x12_fbdev *fbdev, bool active)
     pthread_mutex_unlock(&fbdev->lock);
 }
 
+bool x12_fbdev_failed(const struct x12_fbdev *fbdev)
+{
+    return fbdev && fbdev->failed;
+}
+
+static void display_failed(struct x12_fbdev *fbdev)
+{
+    wlr_log(WLR_ERROR, "%s", "NVIDIA direct display lost or unavailable");
+    fbdev->failed = true;
+    wl_display_terminate(fbdev->server->display);
+}
+
+static bool start_presenter(struct x12_fbdev *fbdev);
+
+static void stop_presenter(struct x12_fbdev *fbdev)
+{
+    if (fbdev->worker_started) {
+        pthread_mutex_lock(&fbdev->lock);
+        fbdev->stopping = true;
+        pthread_cond_signal(&fbdev->ready);
+        pthread_mutex_unlock(&fbdev->lock);
+        pthread_join(fbdev->worker, NULL);
+        pthread_cond_destroy(&fbdev->ready);
+        pthread_mutex_destroy(&fbdev->lock);
+    }
+    if (fbdev->pending_frame)
+        pixman_image_unref(fbdev->pending_frame);
+    if (fbdev->worker_frame)
+        pixman_image_unref(fbdev->worker_frame);
+    fbdev->pending_frame = fbdev->worker_frame = NULL;
+    fbdev->worker_started = fbdev->pending = fbdev->stopping = false;
+}
+
+static int presentation_error(int fd, uint32_t mask, void *data)
+{
+    (void)mask;
+    struct x12_fbdev *fbdev = data;
+    eventfd_t errors;
+    if (eventfd_read(fd, &errors) == 0 && fbdev->nv && fbdev->server->session->active)
+        display_failed(fbdev);
+    return 0;
+}
+
+static void release_display(struct x12_fbdev *fbdev)
+{
+    if (fbdev->nvidia) {
+        stop_presenter(fbdev);
+        x12_nvidia_close(fbdev->nv);
+        fbdev->nv = NULL;
+        eventfd_t errors;
+        eventfd_read(fbdev->error_fd, &errors);
+    } else if (fbdev->worker_started) {
+        set_active(fbdev, false);
+    }
+}
+
+static bool open_display(struct x12_fbdev *fbdev)
+{
+    fbdev->nv = x12_nvidia_open(false, &fbdev->modes);
+    if (!fbdev->nv)
+        return false;
+    struct x12_mode mode = fbdev->modes.items[fbdev->modes.current];
+    fbdev->mode.xres = mode.width;
+    fbdev->mode.yres = mode.height;
+    if (start_presenter(fbdev))
+        return true;
+    release_display(fbdev);
+    return false;
+}
+
+static int resume_display(void *data)
+{
+    struct x12_fbdev *fbdev = data;
+    struct wlr_session *session = fbdev->server->session;
+    struct vt_stat state;
+    if (!fbdev->output || !session->active || fbdev->nv)
+        return 0;
+    if (session->vtnr && (ioctl(fbdev->console_fd, VT_GETSTATE, &state) < 0 ||
+                          state.v_active != session->vtnr)) {
+        wl_event_source_timer_update(fbdev->resume_timer, 100);
+        return 0;
+    }
+    if (!open_display(fbdev))
+        display_failed(fbdev);
+    else
+        x12_output_repaint(fbdev->output);
+    return 0;
+}
+
 static void session_active(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_fbdev *fbdev = wl_container_of(listener, fbdev, session_active);
-    set_active(fbdev, fbdev->server->session->active);
+    if (!fbdev->server->session->active)
+        release_display(fbdev);
+    else if (fbdev->nvidia)
+        resume_display(fbdev);
+    else
+        set_active(fbdev, true);
+}
+
+bool x12_change_vt(struct x12_server *server, unsigned vt)
+{
+    if (vt == server->session->vtnr)
+        return true;
+    struct x12_fbdev *fbdev = server->direct;
+    /* logind may notify us only after Xorg has tried to reacquire the monitor. */
+    if (fbdev && fbdev->nvidia) {
+        wlr_log(WLR_INFO, "Releasing NVIDIA display before switching to VT %u", vt);
+        release_display(fbdev);
+        /* Recover if the switch is refused or no seat notification arrives. */
+        wl_event_source_timer_update(fbdev->resume_timer, 500);
+    }
+    return wlr_session_change_vt(server->session, vt);
+}
+
+const struct x12_modes *x12_fbdev_modes(struct x12_fbdev *fbdev)
+{
+    return &fbdev->modes;
+}
+
+static bool commit_mode(struct x12_fbdev *fbdev)
+{
+    struct x12_mode mode = fbdev->modes.items[fbdev->modes.current];
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_custom_mode(&state, mode.width, mode.height, mode.refresh);
+    bool ok = wlr_output_commit_state(fbdev->output, &state);
+    wlr_output_state_finish(&state);
+    if (ok)
+        x12_output_repaint(fbdev->output);
+    return ok;
+}
+
+bool x12_fbdev_set_mode(struct x12_fbdev *fbdev, struct x12_mode mode)
+{
+    if (!fbdev->nv || !fbdev->server->session->active)
+        return false;
+    struct x12_modes *list = &fbdev->modes;
+    unsigned previous = list->current;
+    for (unsigned i = 0; i < list->count; i++) {
+        if (!x12_mode_equal(list->items[i], mode))
+            continue;
+        if (previous == i)
+            return true;
+        release_display(fbdev);
+        list->current = i;
+        if (open_display(fbdev) && commit_mode(fbdev))
+            return true;
+        release_display(fbdev);
+        list->current = previous;
+        if (!open_display(fbdev) || !commit_mode(fbdev))
+            display_failed(fbdev);
+        return false;
+    }
+    return false;
 }
 
 static void commit(struct wl_listener *listener, void *data)
 {
     struct x12_fbdev *fbdev = wl_container_of(listener, fbdev, commit);
     struct wlr_output_event_commit *event = data;
-    if (!fbdev->server->session->active || !(event->state->committed & WLR_OUTPUT_STATE_BUFFER))
+    if (!fbdev->worker_started || !fbdev->server->session->active || !(event->state->committed & WLR_OUTPUT_STATE_BUFFER))
         return;
     struct wlr_buffer *buffer = event->state->buffer;
     void *pixels;
@@ -246,7 +412,8 @@ static void output_destroy(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_fbdev *fbdev = wl_container_of(listener, fbdev, destroy);
-    set_active(fbdev, false);
+    release_display(fbdev);
+    fbdev->output = NULL;
     wl_list_remove(&fbdev->commit.link);
     wl_list_remove(&fbdev->destroy.link);
     wl_list_remove(&fbdev->session_active.link);
@@ -256,23 +423,18 @@ void x12_fbdev_destroy(struct x12_fbdev *fbdev)
 {
     if (!fbdev)
         return;
-    if (fbdev->worker_started) {
-        pthread_mutex_lock(&fbdev->lock);
-        fbdev->stopping = true;
-        pthread_cond_signal(&fbdev->ready);
-        pthread_mutex_unlock(&fbdev->lock);
-        pthread_join(fbdev->worker, NULL);
-        pthread_cond_destroy(&fbdev->ready);
-        pthread_mutex_destroy(&fbdev->lock);
-    }
-    if (fbdev->pending_frame)
-        pixman_image_unref(fbdev->pending_frame);
-    if (fbdev->worker_frame)
-        pixman_image_unref(fbdev->worker_frame);
+    stop_presenter(fbdev);
+    if (fbdev->resume_timer)
+        wl_event_source_remove(fbdev->resume_timer);
+    if (fbdev->error_source)
+        wl_event_source_remove(fbdev->error_source);
+    if (fbdev->error_fd >= 0)
+        close(fbdev->error_fd);
     if (fbdev->back_visible) {
         struct fb_var_screeninfo pan = fbdev->mode;
         ioctl(fbdev->fd, FBIOPAN_DISPLAY, &pan);
     }
+    x12_nvidia_close(fbdev->nv);
     if (fbdev->graphics_mode)
         ioctl(fbdev->console_fd, KDSETMODE, fbdev->console_mode);
     if (fbdev->console_fd >= 0)
@@ -284,30 +446,23 @@ void x12_fbdev_destroy(struct x12_fbdev *fbdev)
     free(fbdev->shadow);
     if (fbdev->mapping != MAP_FAILED)
         munmap(fbdev->mapping, fbdev->fixed.smem_len);
-    close(fbdev->fd);
+    if (fbdev->fd >= 0)
+        close(fbdev->fd);
     free(fbdev);
 }
 
-struct x12_fbdev *x12_fbdev_create(struct x12_server *server, struct wl_event_loop *loop)
+static bool open_framebuffer(struct x12_fbdev *fbdev)
 {
     int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         wlr_log_errno(WLR_ERROR, "%s", "Could not open /dev/fb0");
-        return NULL;
+        return false;
     }
-    struct x12_fbdev *fbdev = calloc(1, sizeof(*fbdev));
-    if (!fbdev) {
-        close(fd);
-        return NULL;
-    }
-    fbdev->server = server;
     fbdev->fd = fd;
-    fbdev->console_fd = -1;
-    fbdev->mapping = MAP_FAILED;
     if (ioctl(fd, FBIOGET_FSCREENINFO, &fbdev->fixed) < 0 ||
             ioctl(fd, FBIOGET_VSCREENINFO, &fbdev->mode) < 0) {
         wlr_log_errno(WLR_ERROR, "%s", "Could not query /dev/fb0");
-        goto fail;
+        return false;
     }
     const struct fb_var_screeninfo *mode = &fbdev->mode;
     const struct fb_fix_screeninfo *fixed = &fbdev->fixed;
@@ -323,17 +478,17 @@ struct x12_fbdev *x12_fbdev_create(struct x12_server *server, struct wl_event_lo
             start + (uint64_t)(mode->yres - 1) * fixed->line_length +
                 (uint64_t)mode->xres * bytes > fixed->smem_len) {
         wlr_log(WLR_ERROR, "%s", "Unsupported framebuffer format or layout on /dev/fb0");
-        goto fail;
+        return false;
     }
     fbdev->mapping = mmap(NULL, fixed->smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (fbdev->mapping == MAP_FAILED) {
         wlr_log_errno(WLR_ERROR, "%s", "Could not map /dev/fb0");
-        goto fail;
+        return false;
     }
     fbdev->image = pixman_image_create_bits(format, mode->xres, mode->yres,
         (uint32_t *)((uint8_t *)fbdev->mapping + start), fixed->line_length);
     if (!fbdev->image)
-        goto fail;
+        return false;
     fbdev->shadow = calloc((size_t)mode->xres * mode->yres, sizeof(*fbdev->shadow));
     uint64_t page_size = (uint64_t)mode->yres * fixed->line_length;
     if (!mode->yoffset && fixed->ypanstep && mode->yres % fixed->ypanstep == 0 &&
@@ -341,6 +496,21 @@ struct x12_fbdev *x12_fbdev_create(struct x12_server *server, struct wl_event_lo
         fbdev->back_image = pixman_image_create_bits(format, mode->xres, mode->yres,
             (uint32_t *)((uint8_t *)fbdev->mapping + start + page_size), fixed->line_length);
 
+    return true;
+}
+
+struct x12_fbdev *x12_fbdev_create(struct x12_server *server, struct wl_event_loop *loop,
+                                   bool nvidia)
+{
+    struct x12_fbdev *fbdev = calloc(1, sizeof(*fbdev));
+    if (!fbdev)
+        return NULL;
+    fbdev->server = server;
+    fbdev->nvidia = nvidia;
+    fbdev->error_fd = fbdev->fd = fbdev->console_fd = -1;
+    fbdev->mapping = MAP_FAILED;
+    if (!nvidia && !open_framebuffer(fbdev))
+        goto fail;
     server->session = wlr_session_create(loop);
     if (!server->session)
         goto fail;
@@ -383,17 +553,40 @@ bool x12_fbdev_add_output(struct x12_fbdev *fbdev)
         wlr_log_errno(WLR_ERROR, "Could not open the session console %s", console);
         return false;
     }
+    struct vt_stat state;
+    if (fbdev->server->session->vtnr &&
+        (ioctl(fbdev->console_fd, VT_GETSTATE, &state) < 0 ||
+         state.v_active != fbdev->server->session->vtnr)) {
+        wlr_log(WLR_ERROR, "Session console %s is inactive", console);
+        return false;
+    }
     if (ioctl(fbdev->console_fd, KDGETMODE, &fbdev->console_mode) < 0 ||
             ioctl(fbdev->console_fd, KDSETMODE, KD_GRAPHICS) < 0) {
         wlr_log_errno(WLR_ERROR, "Could not set graphics mode on %s (launch from a Linux VT)", console);
         return false;
     }
     fbdev->graphics_mode = true;
+    if (fbdev->nvidia) {
+        struct wl_event_loop *loop = wl_display_get_event_loop(fbdev->server->display);
+        fbdev->error_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (fbdev->error_fd < 0)
+            return false;
+        fbdev->error_source = wl_event_loop_add_fd(loop, fbdev->error_fd, WL_EVENT_READABLE,
+                                                   presentation_error, fbdev);
+        fbdev->resume_timer = wl_event_loop_add_timer(loop, resume_display, fbdev);
+        if (!fbdev->error_source || !fbdev->resume_timer || !open_display(fbdev)) {
+            wlr_log(WLR_ERROR, "%s", "Cannot start NVIDIA direct display on this VT");
+            return false;
+        }
+    }
     struct wlr_output *output = wlr_headless_add_output(fbdev->headless,
         fbdev->mode.xres, fbdev->mode.yres);
     if (!output)
         return false;
-    if (!start_presenter(fbdev)) {
+    fbdev->output = output;
+    if (fbdev->nvidia && !commit_mode(fbdev))
+        return false;
+    if (!fbdev->nvidia && !start_presenter(fbdev)) {
         wlr_log(WLR_ERROR, "%s", "Could not start framebuffer presenter");
         return false;
     }
@@ -405,6 +598,8 @@ bool x12_fbdev_add_output(struct x12_fbdev *fbdev)
     fbdev->session_active.notify = session_active;
     wl_signal_add(&output->events.commit, &fbdev->commit);
     wl_signal_add(&output->events.destroy, &fbdev->destroy);
-    wl_signal_add(&fbdev->server->session->events.active, &fbdev->session_active);
+    /* Release the display before slower input teardown on external VT switches. */
+    wl_list_insert(&fbdev->server->session->events.active.listener_list,
+                   &fbdev->session_active.link);
     return true;
 }

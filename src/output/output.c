@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "../server/server.h"
+#include "fbdev.h"
+#include <stdio.h>
+#include <wlr/backend/headless.h>
 #include <stdlib.h>
 #include <time.h>
 #include <wlr/backend/session.h>
@@ -61,14 +64,20 @@ bool x12_screen_saver_set(struct x12_server *server, bool active)
     return true;
 }
 
+void x12_output_repaint(struct wlr_output *output)
+{
+    struct x12_output *view = output->data;
+    if (view)
+        wlr_damage_ring_add_whole(&view->scene->damage_ring);
+    wlr_output_schedule_frame(output);
+}
+
 static void session_active(struct wl_listener *listener, void *data)
 {
     struct x12_output *output = wl_container_of(listener, output, session_active);
     (void)data;
-    if (output->server->session->active) {
-        wlr_damage_ring_add_whole(&output->scene->damage_ring);
-        wlr_output_schedule_frame(output->scene->output);
-    }
+    if (output->server->session->active)
+        x12_output_repaint(output->scene->output);
 }
 
 static void frame(struct wl_listener *listener, void *data)
@@ -194,4 +203,75 @@ bool x12_output_init(struct x12_server *server)
     server->new_output.notify = new_output;
     wl_signal_add(&server->backend->events.new_output, &server->new_output);
     return true;
+}
+
+static struct wlr_output *single_output(struct x12_server *server)
+{
+    if (wl_list_length(&server->layout->outputs) != 1)
+        return NULL;
+    struct wlr_output_layout_output *entry =
+        wl_container_of(server->layout->outputs.next, entry, link);
+    return entry->output;
+}
+
+void x12_output_modes(struct x12_server *server, struct x12_modes *modes)
+{
+    *modes = (struct x12_modes){.name = "X12-1"};
+    struct wlr_output *output = single_output(server);
+    if (!output)
+        return;
+    if (server->direct && x12_fbdev_modes(server->direct)->count) {
+        *modes = *x12_fbdev_modes(server->direct);
+        return;
+    }
+    if (!wl_list_empty(&output->modes)) {
+        snprintf(modes->name, sizeof(modes->name), "%s", output->name);
+        struct wlr_output_mode *mode;
+        wl_list_for_each(mode, &output->modes, link) {
+            unsigned index = x12_mode_add(modes, (struct x12_mode){
+                mode->width, mode->height, mode->refresh});
+            if (index < X12_MODE_LIMIT && mode->preferred)
+                modes->preferred = index;
+        }
+    } else if (!server->direct && wlr_output_is_headless(output)) {
+        static const unsigned sizes[][2] = {{1024,768}, {1280,720}, {1600,900},
+                                            {1920,1080}, {2560,1440}, {3840,2160}};
+        static const unsigned rates[] = {60, 75, 120, 144, 165, 200, 240, 300};
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+            for (size_t j = 0; j < sizeof(rates) / sizeof(rates[0]); j++)
+                x12_mode_add(modes, (struct x12_mode){sizes[i][0], sizes[i][1], rates[j] * 1000});
+    }
+    unsigned current = x12_mode_add(modes, (struct x12_mode){output->width, output->height,
+                                    output->refresh > 0 ? output->refresh : 60000});
+    if (current < X12_MODE_LIMIT)
+        modes->current = current;
+}
+
+bool x12_output_set_mode(struct x12_server *server, struct x12_mode mode)
+{
+    struct wlr_output *output = single_output(server);
+    if (!output || (server->session && !server->session->active))
+        return false;
+    if (server->direct)
+        return x12_fbdev_set_mode(server->direct, mode);
+
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    if (wlr_output_is_headless(output)) {
+        wlr_output_state_set_custom_mode(&state, mode.width, mode.height, mode.refresh);
+    } else {
+        struct wlr_output_mode *candidate;
+        wl_list_for_each(candidate, &output->modes, link) {
+            struct x12_mode native = {candidate->width, candidate->height, candidate->refresh};
+            if (x12_mode_equal(mode, native)) {
+                wlr_output_state_set_mode(&state, candidate);
+                break;
+            }
+        }
+    }
+    bool ok = (state.committed & WLR_OUTPUT_STATE_MODE) && wlr_output_commit_state(output, &state);
+    wlr_output_state_finish(&state);
+    if (ok)
+        x12_output_repaint(output);
+    return ok;
 }

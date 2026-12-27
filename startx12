@@ -7,12 +7,16 @@ usage() {
 Usage: startx12 [options] [session [arguments...]]
 
   --x12 PATH          X12 executable
-  --tty               Direct DRM output
+  --tty               Direct output with automatic driver selection
+  --nvidia            Force NVIDIA Vulkan display on an active VT
+  --nvidia-probe      List a usable NVIDIA display without taking control
+  --mesa              Use Mesa software GLX for X12 clients
+  --nvidia-glx        Use NVIDIA GLX for X12 clients
   --nouveau           Direct DRM output on a card using Nouveau
   --headless          Virtual output
   --fbdev             Software output on /dev/fb0 from an active VT
   --xephyr            Run inside an authenticated Xephyr display
-  --drm-device PATH   DRM device
+  --drm-device PATH   Force DRM/KMS on a specific device
   --legacy-kms        Use legacy KMS
   --builtin-seat      Use the built-in seat
   --elogind           Use elogind
@@ -21,6 +25,8 @@ Usage: startx12 [options] [session [arguments...]]
   --terminal          Start xfce4-terminal
   --nested-wayland    Export native X11 windows to a Wayland compositor
   -h, --help          Show this help
+
+From a Linux VT, run ./startx12 i3 to select the output backend automatically.
 
 Session: an installed desktop session ID, a session .desktop file,
          or an executable with arguments. Use -- to run an executable
@@ -67,13 +73,13 @@ make_temporary() {
     fi
 }
 
-mode= override= drm_device= nouveau=false wayland=false terminal=false nested=false
+glx= mode= override= drm_device= nouveau=false wayland=false terminal=false nested=false
 server_options=()
 direct=false
 while (($#)); do
     case $1 in
         -h|--help) usage; exit 0 ;;
-        --tty|--headless|--xephyr|--fbdev)
+        --tty|--headless|--xephyr|--fbdev|--nvidia|--nvidia-probe)
             [[ -z $mode || $mode == "$1" ]] || fail 'choose only one output mode'
             mode=$1 ;;
         --x12|--drm-device)
@@ -82,6 +88,9 @@ while (($#)); do
             shift ;;
         --x12=*) override=${1#*=} ;;
         --drm-device=*) drm_device=${1#*=} ;;
+        --mesa|--nvidia-glx)
+            [[ -z $glx || $glx == "$1" ]] || fail 'choose only one GLX driver'
+            glx=$1 ;;
         --nouveau) nouveau=true ;;
         --legacy-kms|--builtin-seat|--elogind|--debug) server_options+=("$1") ;;
         --wayland) wayland=true ;;
@@ -277,6 +286,12 @@ if [[ -n $session ]]; then
     if [[ -n $entry ]]; then environment+=(dbus-run-session --); fi
     command+=(--session "exec $(quote_command "${environment[@]}" "${session_command[@]}" "$@")")
 fi
+
+if [[ $mode == --nvidia && -z $glx ]]; then glx=--nvidia-glx; fi
+case $glx in
+    --mesa) command=(env __GLX_VENDOR_LIBRARY_NAME=mesa LIBGL_ALWAYS_SOFTWARE=1 "${command[@]}") ;;
+    --nvidia-glx) command=(env -u LIBGL_ALWAYS_SOFTWARE __GLX_VENDOR_LIBRARY_NAME=nvidia "${command[@]}") ;;
+esac
 
 # Write a FamilyWild MIT-MAGIC-COOKIE-1 record. Xephyr initially reads the
 # record with an empty display number; clients get the allocated number later.

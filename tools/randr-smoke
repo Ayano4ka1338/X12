@@ -1,0 +1,22 @@
+#!/bin/sh
+# Exercise real xrandr requests only on a fresh virtual X12 display.
+set -eu
+cd "$(dirname "$0")/.."
+exec ./startx12 --headless -- sh -ec '
+    check_mode() {
+        xrandr --output X12-1 --mode "$1" --rate "$2"
+        xrandr --current | awk -v mode="$1" -v hz="$2" '\''
+            $1 == mode {
+                for (i = 2; i <= NF; i++)
+                    if ($i ~ /[*]/ && $i + 0 == hz) ok = 1
+            }
+            END { exit !ok }
+        '\''
+        xdpyinfo | grep -q "dimensions: *$1 pixels"
+        echo "$1 @ $2 Hz OK"
+    }
+    check_mode 1920x1080 300
+    check_mode 1920x1080 200
+    check_mode 1280x720 144
+    check_mode 1024x768 60
+'

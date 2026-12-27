@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "server.h"
+#include "../output/detect.h"
 #include "../output/fbdev.h"
+#include "../output/nvidia.h"
 #include "../x11/server.h"
 #include <glob.h>
 #include <linux/vt.h>
@@ -385,7 +387,7 @@ int main(int argc, char **argv)
     bool nested_wayland = false;
     bool terminal = false;
     bool tty = false;
-    bool use_fbdev = false;
+    bool use_fbdev = false, nvidia = false, probe = false;
     bool debug = false;
     bool legacy_kms = false;
     bool builtin_seat = false;
@@ -397,6 +399,10 @@ int main(int argc, char **argv)
             headless = true;
         } else if (strcmp(argv[i], "--tty") == 0) {
             tty = true;
+        } else if (strcmp(argv[i], "--nvidia") == 0) {
+            nvidia = true;
+        } else if (strcmp(argv[i], "--nvidia-probe") == 0) {
+            probe = true;
         } else if (strcmp(argv[i], "--fbdev") == 0) {
             use_fbdev = true;
         } else if (strcmp(argv[i], "--session") == 0 && i + 1 < argc) {
@@ -419,7 +425,7 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--x11") == 0) {
             enable_x11 = true;
         } else {
-            fputs("Usage: x12 [--headless | --fbdev | --tty [--drm-device PATH] [--legacy-kms]] [--builtin-seat | --elogind] [--x11 | --nested-wayland] [--session COMMAND] [--terminal] [--debug]\n", stderr);
+            fputs("Usage: x12 [--headless | --fbdev | --nvidia | --nvidia-probe | --tty [--drm-device PATH] [--legacy-kms]] [--builtin-seat | --elogind] [--x11 | --nested-wayland] [--session COMMAND] [--terminal] [--debug]\n", stderr);
             return EXIT_FAILURE;
         }
     }
@@ -427,23 +433,52 @@ int main(int argc, char **argv)
         fputs("x12: --nested-wayland requires --session COMMAND\n", stderr);
         return EXIT_FAILURE;
     }
-    if (!headless && !use_fbdev && !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY") &&
+    if (probe) {
+        if (headless || tty || use_fbdev || nvidia || drm_device || legacy_kms || session_command) {
+            fputs("x12: --nvidia-probe cannot start an output or session\n", stderr);
+            return EXIT_FAILURE;
+        }
+        struct x12_modes modes = {0};
+        struct x12_nvidia *test = x12_nvidia_open(true, &modes);
+        if (!test)
+            return EXIT_FAILURE;
+        for (unsigned i = 0; i < modes.count; i++)
+            printf("%s %ux%u @ %.3f Hz\n", modes.name, modes.items[i].width,
+                   modes.items[i].height, modes.items[i].refresh / 1000.0);
+        x12_nvidia_close(test);
+        return EXIT_SUCCESS;
+    }
+    bool direct = use_fbdev || nvidia;
+    if (!headless && !direct && !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY") &&
         !getenv("WAYLAND_SOCKET") && isatty(STDIN_FILENO))
         tty = true;
     if (headless && tty) {
         fputs("x12: --headless and --tty are mutually exclusive\n", stderr);
         return EXIT_FAILURE;
     }
-    if (use_fbdev && (tty || headless || drm_device || legacy_kms)) {
-        fputs("x12: --fbdev is a separate output mode from DRM and headless\n", stderr);
+    if (direct && (tty || headless || drm_device || legacy_kms || (use_fbdev && nvidia))) {
+        fputs("x12: choose one output mode, DRM options require --tty\n", stderr);
         return EXIT_FAILURE;
     }
     if (builtin_seat && elogind) {
         fputs("x12: --elogind and --builtin-seat are mutually exclusive\n", stderr);
         return EXIT_FAILURE;
     }
-    if ((drm_device || legacy_kms || builtin_seat || elogind) && !tty && !use_fbdev) {
-        fputs("x12: device and seat options require --tty or --fbdev\n", stderr);
+    if ((drm_device || legacy_kms || builtin_seat || elogind) && !tty && !direct) {
+        fputs("x12: device and seat options require --tty, --nvidia or --fbdev\n", stderr);
+        return EXIT_FAILURE;
+    }
+    struct x12_gpu gpu = {0};
+    if (tty && !drm_device && !legacy_kms && !getenv("WLR_DRM_DEVICES")) {
+        gpu = x12_detect_gpu("/sys");
+        if (gpu.direct_nvidia) {
+            tty = false;
+            direct = nvidia = true;
+        }
+    }
+    if (nvidia && !getenv("__GLX_VENDOR_LIBRARY_NAME") && !getenv("LIBGL_ALWAYS_SOFTWARE") &&
+        setenv("__GLX_VENDOR_LIBRARY_NAME", "nvidia", 0) < 0) {
+        perror("x12: setenv __GLX_VENDOR_LIBRARY_NAME");
         return EXIT_FAILURE;
     }
     /* mkstemp requires the placeholder at the end. */
@@ -454,7 +489,7 @@ int main(int argc, char **argv)
     wlr_log_init(startup_log || debug ? WLR_DEBUG : WLR_INFO, server_log);
     struct utsname system;
     bool have_system = uname(&system) == 0;
-    const char *backend = use_fbdev ? "fbdev" : tty ? "DRM/KMS" : headless ? "headless" :
+    const char *backend = nvidia ? "NVIDIA Vulkan direct display" : use_fbdev ? "fbdev" : tty ? "DRM/KMS" : headless ? "headless" :
             getenv("WAYLAND_DISPLAY") || getenv("WAYLAND_SOCKET") ? "nested Wayland" :
             getenv("DISPLAY") ? "nested X11" : "auto";
     time_t started = time(NULL);
@@ -475,10 +510,13 @@ int main(int argc, char **argv)
               "         (DD) debug.\n", stream);
         if (startup_log)
             fprintf(stream, "(==) Log file: \"%s\", Time: %s\n", log_template, timestamp);
+        if (gpu.driver[0])
+            fprintf(stream, "(--) Detected graphics driver: %s (%s)\n", gpu.driver,
+                    gpu.card[0] ? gpu.card : "PCI");
         fprintf(stream, "(II) Output backend: %s\n(II) Client protocols: %s\n\n",
                 backend, enable_x11 ? "Wayland, native X11" : "Wayland");
     }
-    redirect_child_tty = tty || use_fbdev;
+    redirect_child_tty = tty || direct;
     if (legacy_kms && setenv("WLR_DRM_NO_ATOMIC", "1", 1) < 0) {
         perror("x12: setenv WLR_DRM_NO_ATOMIC");
         return EXIT_FAILURE;
@@ -488,7 +526,7 @@ int main(int argc, char **argv)
         perror("x12: setenv LIBSEAT_BACKEND");
         return EXIT_FAILURE;
     }
-    if ((tty || use_fbdev) && !check_active_vt())
+    if ((tty || direct) && !check_active_vt())
         return EXIT_FAILURE;
     if (tty && !configure_tty(drm_device))
         return EXIT_FAILURE;
@@ -514,8 +552,9 @@ int main(int argc, char **argv)
     if (!interrupt || !terminate || !child)
         goto cleanup;
 
-    if (use_fbdev) {
-        fbdev = x12_fbdev_create(&server, loop);
+    if (direct) {
+        fbdev = x12_fbdev_create(&server, loop, nvidia);
+        server.direct = fbdev;
         if (!fbdev)
             goto cleanup;
     } else {
@@ -531,13 +570,21 @@ int main(int argc, char **argv)
     wl_signal_add(&server.backend->events.destroy, &server.backend_destroy);
     server.renderer = tty ? wlr_renderer_autocreate(server.backend) :
                              wlr_pixman_renderer_create();
+    if (!server.renderer && tty && !getenv("WLR_RENDERER")) {
+        wlr_log(WLR_INFO, "%s", "Automatic renderer initialization failed; trying Pixman on the existing KMS backend");
+        server.renderer = wlr_pixman_renderer_create();
+    }
     if (!server.renderer) {
         fputs("x12: could not initialize the renderer\n", stderr);
         goto cleanup;
     }
     server.allocator = wlr_allocator_autocreate(server.backend, server.renderer);
-    if (!server.allocator ||
-        !wlr_renderer_init_wl_display(server.renderer, server.display) ||
+    if (!server.allocator) {
+        fputs("x12: could not allocate buffers for the selected renderer and output backend\n",
+              stderr);
+        goto cleanup;
+    }
+    if (!wlr_renderer_init_wl_display(server.renderer, server.display) ||
         !wlr_compositor_create(server.display, 5, server.renderer) ||
         !wlr_subcompositor_create(server.display) ||
         !wlr_viewporter_create(server.display) ||
@@ -553,6 +600,12 @@ int main(int argc, char **argv)
         setenv("X12_PARENT_SOCKET", private_name, 1);
     }
     const char *private_socket = getenv("X12_PARENT_SOCKET");
+    bool parent_socket = private_socket && *private_socket;
+    /* Do not let unrelated Xorg clients on another VT auto-discover wayland-0. */
+    if ((direct || tty) && !parent_socket) {
+        snprintf(private_name, sizeof(private_name), "x12-vt-%ld", (long)getpid());
+        private_socket = private_name;
+    }
     const char *socket = private_socket && *private_socket ?
         (wl_display_add_socket(server.display, private_socket) == 0 ? private_socket : NULL) :
         wl_display_add_socket_auto(server.display);
@@ -564,7 +617,7 @@ int main(int argc, char **argv)
         fputs("x12: could not start the display and input backend\n", stderr);
         goto cleanup;
     }
-    if (use_fbdev) {
+    if (direct) {
         if (!x12_fbdev_add_output(fbdev))
             goto cleanup;
     } else if (headless)
@@ -587,7 +640,7 @@ int main(int argc, char **argv)
         }
     }
 
-    printf("%s=%s\n", private_socket && *private_socket ? "X12_PARENT_WAYLAND_DISPLAY" : "WAYLAND_DISPLAY", socket);
+    printf("%s=%s\n", parent_socket ? "X12_PARENT_WAYLAND_DISPLAY" : "WAYLAND_DISPLAY", socket);
     if (x11)
         printf("DISPLAY=:%d\n", x12_x11_display_number(x11));
     fflush(stdout);
@@ -598,7 +651,7 @@ int main(int argc, char **argv)
     if (!x12_terminal_init(&server, socket, terminal))
         goto cleanup;
     wl_display_run(server.display);
-    status = startup.status;
+    status = x12_fbdev_failed(fbdev) ? EXIT_FAILURE : startup.status;
 
 cleanup:
     x12_terminal_finish(&server);

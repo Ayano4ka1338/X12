@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "../core/window.h"
+#include "../output/fbdev.h"
 #include "../x11/server.h"
 #include <linux/input-event-codes.h>
 #include <stdlib.h>
@@ -106,6 +107,14 @@ static void deliver_input(struct x12_window *window, enum x12_input_kind kind,
     window->input(window, &event);
 }
 
+static void set_cursor(struct x12_server *server, const char *name)
+{
+    if (server->cursor_name == name)
+        return;
+    server->cursor_name = name;
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_manager, name);
+}
+
 void x12_pointer_motion(struct x12_server *server, uint32_t time)
 {
     x12_screen_saver_set(server, false);
@@ -140,15 +149,14 @@ void x12_pointer_motion(struct x12_server *server, uint32_t time)
         window = server->pointer_grab;
     if (window && window->input && !wlr_seat_pointer_has_grab(server->seat)) {
         wlr_seat_pointer_notify_clear_focus(server->seat);
-        wlr_cursor_set_xcursor(server->cursor, server->cursor_manager,
-                               window->cursor_name ? window->cursor_name : "default");
+        set_cursor(server, window->cursor_name ? window->cursor_name : "default");
         deliver_input(window, X12_POINTER_MOTION, time, 0, false);
     } else if (surface) {
         wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
         wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
     } else {
         wlr_seat_pointer_notify_clear_focus(server->seat);
-        wlr_cursor_set_xcursor(server->cursor, server->cursor_manager, "default");
+        set_cursor(server, "default");
     }
 }
 
@@ -304,9 +312,11 @@ static void request_cursor(struct wl_listener *listener, void *data)
 {
     struct x12_server *server = wl_container_of(listener, server, request_cursor);
     struct wlr_seat_pointer_request_set_cursor_event *event = data;
-    if (server->seat->pointer_state.focused_client == event->seat_client)
+    if (server->seat->pointer_state.focused_client == event->seat_client) {
+        server->cursor_name = NULL;
         wlr_cursor_set_surface(server->cursor, event->surface,
                                event->hotspot_x, event->hotspot_y);
+    }
 }
 
 static int repeat_x11_key(void *data)
@@ -370,7 +380,7 @@ static void key(struct wl_listener *listener, void *data)
         }
         if (vt) {
             keyboard->vt_keys[code] = true;
-            if (!wlr_session_change_vt(keyboard->server->session, vt))
+            if (!x12_change_vt(keyboard->server, vt))
                 wlr_log(WLR_ERROR, "Could not switch to VT %u", vt);
             return;
         }
@@ -571,7 +581,7 @@ bool x12_input_init(struct x12_server *server)
         return false;
 
     wlr_cursor_attach_output_layout(server->cursor, server->layout);
-    wlr_cursor_set_xcursor(server->cursor, server->cursor_manager, "default");
+    set_cursor(server, "default");
     update_seat_capabilities(server);
 
     if (server->session) {

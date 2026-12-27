@@ -11,6 +11,7 @@ xproto = dependency('xproto')
 drm = dependency('libdrm')
 freetype = dependency('freetype2')
 threads = dependency('threads')
+vulkan = dependency('vulkan', required: false)
 scanner = find_program('wayland-scanner', native: true)
 
 xdg_shell = custom_target('xdg-shell-header',
@@ -54,7 +55,9 @@ executable('x12',
   'src/core/pixels.c',
   'src/input/input.c',
   'src/output/output.c',
+  'src/output/detect.c',
   'src/output/fbdev.c',
+  'src/output/nvidia.c',
   'src/wayland/xdg.c',
   'src/wayland/layer.c',
   layer_shell, layer_shell_code,
@@ -68,8 +71,11 @@ executable('x12',
   'src/x11/font.c',
   'src/x11/properties.c',
   xdg_shell,
-  c_args: ['-DWLR_USE_UNSTABLE', '-DX12_VERSION="@0@"'.format(meson.project_version())],
-  dependencies: [wayland_server, wayland_client, wlroots, xkbcommon, pixman, xproto, drm, freetype, threads],
+  c_args: [vulkan.found() ? '-DX12_VULKAN=1' : '-DX12_VULKAN=0', '-DWLR_USE_UNSTABLE', '-DX12_VERSION="@0@"'.format(meson.project_version())],
+  dependencies: [wayland_server, wayland_client, wlroots, xkbcommon, pixman, xproto, drm, freetype, threads, vulkan],
   install: true)
 
 install_data('startx12', install_dir: get_option('bindir'), install_mode: 'rwxr-xr-x')
+
+gpu_probe = executable('detect-test', 'tests/detect.c', 'src/output/detect.c')
+test('GPU selection', find_program('sh'), args: [files('tests/detect.sh'), gpu_probe])
