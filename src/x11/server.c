@@ -244,7 +244,7 @@ struct x11_pixmap {
     uint32_t id;
     uint16_t width, height;
     uint8_t depth;
-    uint32_t data[];
+    struct x12_pixels *pixels;
 };
 
 struct x11_gc {
@@ -377,7 +377,7 @@ static void clear_window_pixels(struct x11_window *window)
     window->owner->server->backing_pixels -=
         (size_t)window->pixels->buffer.width * window->pixels->buffer.height;
     wlr_scene_node_destroy(&window->content->node);
-    wlr_buffer_drop(&window->pixels->buffer);
+    x12_pixels_unref(window->pixels);
     window->content = NULL;
     window->pixels = NULL;
     window->pixels_pending = false;
@@ -573,6 +573,7 @@ static void pixmap_unref(struct x11_pixmap *pixmap)
         return;
     pixmap->server->backing_pixels -= (size_t)pixmap->width * pixmap->height;
     pixmap->server->pixmap_count--;
+    x12_pixels_unref(pixmap->pixels);
     free(pixmap);
 }
 
@@ -597,7 +598,7 @@ static void clear_outline(struct x12_x11 *server)
     if (server->outline.node)
         wlr_scene_node_destroy(&server->outline.node->node);
     if (server->outline.pixels)
-        wlr_buffer_drop(&server->outline.pixels->buffer);
+        x12_pixels_unref(server->outline.pixels);
     free(server->outline.base);
     memset(&server->outline, 0, sizeof(server->outline));
 }
@@ -626,7 +627,7 @@ static bool begin_outline(struct x11_client *client)
     size_t bytes = (size_t)server->width * server->height * sizeof(uint32_t);
     if (o->pixels) {
         memcpy(pixels->data, o->pixels->data, bytes);
-        wlr_buffer_drop(&o->pixels->buffer);
+        x12_pixels_unref(o->pixels);
     } else {
         memset(pixels->data, 0, bytes);
     }
@@ -3078,9 +3079,14 @@ static struct x11_pixmap *allocate_pixmap(struct x11_client *client, uint32_t id
                     server->pixmap_count, server->backing_pixels, width, height);
         return NULL;
     }
-    struct x11_pixmap *pixmap = calloc(1, sizeof(*pixmap) + count * sizeof(*pixmap->data));
+    struct x11_pixmap *pixmap = calloc(1, sizeof(*pixmap));
     if (!pixmap)
         return NULL;
+    pixmap->pixels = x12_pixels_create(width, height);
+    if (!pixmap->pixels) {
+        free(pixmap);
+        return NULL;
+    }
     pixmap->owner = client;
     pixmap->server = server;
     pixmap->id = id;
@@ -3308,17 +3314,27 @@ static void free_gc(struct x11_client *client, uint32_t id)
     request_error(client, X_FreeGC, BadGC, id);
 }
 
+/* Fixed-size runs let the compiler use vector stores even for rows
+ * whose width is only known at request time. */
+static void fill_span(uint32_t *dst, size_t count, uint32_t color)
+{
+    while (count >= 16) {
+        for (unsigned i = 0; i < 16; ++i) dst[i] = color;
+        dst += 16;
+        count -= 16;
+    }
+    for (size_t i = 0; i < count; ++i) dst[i] = color;
+}
+
 static void fill_window_background(const struct x11_window *window, uint32_t *row,
                                    unsigned y, unsigned start, unsigned end)
 {
     const struct x11_pixmap *tile = window->background_tile;
     if (!tile) {
-        uint32_t color = window->background_pixel;
-        for (unsigned x = start; x < end; ++x)
-            row[x] = color;
+        if (start < end) fill_span(row + start, end - start, window->background_pixel);
         return;
     }
-    const uint32_t *tile_row = tile->data + (size_t)(y % tile->height) * tile->width;
+    const uint32_t *tile_row = tile->pixels->data + (size_t)(y % tile->height) * tile->width;
     while (start < end) {
         unsigned offset = start % tile->width;
         unsigned count = tile->width - offset;
@@ -3329,10 +3345,24 @@ static void fill_window_background(const struct x11_window *window, uint32_t *ro
     }
 }
 
-static struct x12_pixels *copy_window_pixels(struct x11_window *window, bool reuse_pending)
+static uint32_t *writable_pixmap(struct x11_pixmap *pixmap, bool preserve)
 {
-    /* Pending buffers have never been submitted to the scene renderer. */
-    if (reuse_pending && window->pixels_pending)
+    if (!x12_pixels_writable(pixmap->pixels)) {
+        struct x12_pixels *next = x12_pixels_create(pixmap->width, pixmap->height);
+        if (!next) return NULL;
+        if (preserve)
+            memcpy(next->data, pixmap->pixels->data,
+                   (size_t)pixmap->width * pixmap->height * sizeof(uint32_t));
+        x12_pixels_unref(pixmap->pixels);
+        pixmap->pixels = next;
+    }
+    return pixmap->pixels->data;
+}
+
+static struct x12_pixels *writable_window(struct x11_window *window, bool preserve)
+{
+    /* A pending snapshot may still be shared with a pixmap or another window. */
+    if (window->pixels_pending && x12_pixels_writable(window->pixels))
         return window->pixels;
     size_t count = (size_t)window->width * window->height;
     if (!window->pixels &&
@@ -3340,8 +3370,8 @@ static struct x12_pixels *copy_window_pixels(struct x11_window *window, bool reu
         return NULL;
 
     struct x12_pixels *pixels = x12_pixels_create(window->width, window->height);
-    if (!pixels)
-        return NULL;
+    if (!pixels || !preserve)
+        return pixels;
     if (window->pixels) {
         memcpy(pixels->data, window->pixels->data, count * sizeof(*pixels->data));
     } else {
@@ -3358,7 +3388,7 @@ static void replace_window_pixels(struct x11_window *window, struct x12_pixels *
     if (window->pixels) {
         server->backing_pixels -=
             (size_t)window->pixels->buffer.width * window->pixels->buffer.height;
-        wlr_buffer_drop(&window->pixels->buffer);
+        x12_pixels_unref(window->pixels);
     }
     server->backing_pixels += (size_t)pixels->buffer.width * pixels->buffer.height;
     window->pixels = pixels;
@@ -3576,7 +3606,7 @@ static bool resize_window_pixels(struct x11_window *window, uint16_t width, uint
         }
     }
     if (!publish_pixels(window, pixels)) {
-        wlr_buffer_drop(&pixels->buffer);
+        x12_pixels_unref(pixels);
         return false;
     }
     return true;
@@ -3586,9 +3616,9 @@ static void initialize_window_background(struct x11_window *window)
 {
     if (!window->background_tile || window->pixels || window->input_only)
         return;
-    struct x12_pixels *pixels = copy_window_pixels(window, true);
+    struct x12_pixels *pixels = writable_window(window, true);
     if (pixels && !publish_pixels(window, pixels))
-        wlr_buffer_drop(&pixels->buffer);
+        x12_pixels_unref(pixels);
 }
 
 static struct wlr_box clipped_rectangle(struct x11_window *window, int x, int y,
@@ -3611,7 +3641,7 @@ static bool gc_contains(const struct x11_gc *gc, int x, int y)
     if (gc->clip_mask) {
         const struct x11_pixmap *mask = gc->clip_mask;
         return x >= 0 && x < mask->width && y >= 0 && y < mask->height &&
-               (mask->data[(size_t)y * mask->width + x] & 1);
+               (mask->pixels->data[(size_t)y * mask->width + x] & 1);
     }
     for (unsigned i = 0; i < gc->clip_count; ++i) {
         const struct wlr_box *box = &gc->clip_rects[i];
@@ -3745,18 +3775,15 @@ static void put_image(struct x11_client *client, size_t size, struct x11_segment
     }
     bool copy_rgb = depth == 24 && !bitmap && gc->function == GXcopy && (simple || rectangles) &&
         (gc->plane_mask & 0xffffffu) == 0xffffffu;
-    struct x12_pixels *pixels = NULL;
-    if (window) {
-        bool replace = copy_rgb && simple && window->pixels && !window->pixels_pending &&
-            rect.width == bounds.width && rect.height == bounds.height;
-        pixels = replace ? x12_pixels_create(window->width, window->height) :
-                           copy_window_pixels(window, true);
-        if (!pixels) {
-            request_error(client, opcode, BadAlloc, 0);
-            return;
-        }
+    bool overwrite = copy_rgb && simple && rect.width == bounds.width &&
+                     rect.height == bounds.height;
+    struct x12_pixels *pixels = window ? writable_window(window, !overwrite) : NULL;
+    uint32_t *target = pixmap ? writable_pixmap(pixmap, !overwrite) :
+                               pixels ? pixels->data : NULL;
+    if (!target) {
+        request_error(client, opcode, BadAlloc, 0);
+        return;
     }
-    uint32_t *target = pixmap ? pixmap->data : pixels->data;
     if (copy_rgb) {
         /* Overlap is harmless for GXcopy. Mask the unused byte of XRGB
          * so subsequent raster operations still see a 24-bit drawable. */
@@ -3802,7 +3829,7 @@ static void put_image(struct x11_client *client, size_t size, struct x11_segment
         }
     }
     if (pixels && !publish_region(window, pixels, rect)) {
-        wlr_buffer_drop(&pixels->buffer);
+        x12_pixels_unref(pixels);
         request_error(client, opcode, BadAlloc, 0);
         return;
     }
@@ -3841,22 +3868,22 @@ static struct x11_raster_target raster_target(struct x12_x11 *server, uint32_t i
 static const uint32_t *target_data(struct x11_raster_target target)
 {
     if (target.pixmap)
-        return target.pixmap->data;
+        return target.pixmap->pixels->data;
     return target.window->pixels ? target.window->pixels->data : NULL;
 }
 
 static uint32_t *target_begin(struct x11_raster_target target, struct x12_pixels **pixels,
-                              bool reuse_pending)
+                              bool preserve)
 {
-    *pixels = target.window ? copy_window_pixels(target.window, reuse_pending) : NULL;
-    return target.pixmap ? target.pixmap->data : *pixels ? (*pixels)->data : NULL;
+    *pixels = target.window ? writable_window(target.window, preserve) : NULL;
+    return target.pixmap ? writable_pixmap(target.pixmap, preserve) : *pixels ? (*pixels)->data : NULL;
 }
 
 static void target_finish(struct x11_client *client, uint8_t opcode,
                           struct x11_raster_target target, struct x12_pixels *pixels)
 {
     if (pixels && !publish_pixels(target.window, pixels)) {
-        wlr_buffer_drop(&pixels->buffer);
+        x12_pixels_unref(pixels);
         request_error(client, opcode, BadAlloc, 0);
     }
 }
@@ -3877,6 +3904,10 @@ static void fill_rectangles(struct x11_client *client, size_t size)
         return;
 
     const struct wlr_box bounds = {.width = target.width, .height = target.height};
+    uint32_t depth_mask = drawable_mask(target.depth);
+    bool solid_copy = gc->fill_style == FillSolid && gc->function == GXcopy &&
+                      (gc->plane_mask & depth_mask) == depth_mask && !gc->clip_enabled;
+    bool overwrite = false;
     size_t remaining = X11_MAX_DRAW_PIXELS;
     for (size_t offset = 12; offset < size; offset += 8) {
         struct wlr_box requested = {
@@ -3894,18 +3925,17 @@ static void fill_rectangles(struct x11_client *client, size_t size)
             return;
         }
         remaining -= area;
+        if (solid_copy && rect.width == bounds.width && rect.height == bounds.height)
+            overwrite = true;
     }
 
-    /* Validate the whole request before modifying an unpublished buffer. */
+    /* A full solid fill supersedes all previous contents. */
     struct x12_pixels *pixels;
-    uint32_t *data = target_begin(target, &pixels, true);
+    uint32_t *data = target_begin(target, &pixels, !overwrite);
     if (!data) {
         request_error(client, X_PolyFillRectangle, BadAlloc, 0);
         return;
     }
-    uint32_t depth_mask = drawable_mask(target.depth);
-    bool solid_copy = gc->fill_style == FillSolid && gc->function == GXcopy &&
-                      (gc->plane_mask & depth_mask) == depth_mask && !gc->clip_enabled;
     for (size_t offset = 12; offset < size; offset += 8) {
         struct wlr_box requested = {
             .x = (int16_t)get16(client, in + offset),
@@ -3918,10 +3948,12 @@ static void fill_rectangles(struct x11_client *client, size_t size)
             continue;
         if (solid_copy) {
             uint32_t color = gc->foreground & depth_mask;
-            for (int y = rect.y; y < rect.y + rect.height; ++y) {
-                uint32_t *row = data + (size_t)y * target.width + rect.x;
-                for (int x = 0; x < rect.width; ++x)
-                    row[x] = color;
+            uint32_t *row = data + (size_t)rect.y * target.width + rect.x;
+            if (rect.width == target.width) {
+                fill_span(row, (size_t)rect.width * rect.height, color);
+            } else {
+                for (int y = 0; y < rect.height; ++y)
+                    fill_span(row + (size_t)y * target.width, rect.width, color);
             }
             continue;
         }
@@ -3937,7 +3969,7 @@ static void fill_rectangles(struct x11_client *client, size_t size)
                         pattern_x += pattern->width;
                     if (pattern_y < 0)
                         pattern_y += pattern->height;
-                    uint32_t value = pattern->data[(size_t)pattern_y * pattern->width + pattern_x];
+                    uint32_t value = pattern->pixels->data[(size_t)pattern_y * pattern->width + pattern_x];
                     if (gc->fill_style == FillTiled)
                         color = value;
                     else if (!value && gc->fill_style == FillStippled)
@@ -4241,8 +4273,33 @@ static void copy_area(struct x11_client *client, uint8_t opcode)
                 return;
             }
         }
+        uint32_t mask = drawable_mask(dst.depth);
+        bool plain = has_copy && !plane && !gc->clip_enabled &&
+                     gc->function == GXcopy && (gc->plane_mask & mask) == mask;
+        bool full = plain && dst.window && rect.width == dst.width &&
+                    rect.height == dst.height;
+        /* A full pixmap blit is a snapshot. Share storage until either
+         * drawable is written, including writes before the next frame. */
+        if (full && src.pixmap && src.width == dst.width && src.height == dst.height) {
+            struct x12_pixels *shared = src.pixmap->pixels;
+            if (shared != dst.window->pixels) {
+                if (!dst.window->pixels && (size_t)dst.width * dst.height >
+                        X11_MAX_BACKING_PIXELS - client->server->backing_pixels) {
+                    pixman_region32_fini(&missing);
+                    request_error(client, opcode, BadAlloc, 0);
+                    return;
+                }
+                if (!publish_pixels(dst.window, x12_pixels_ref(shared))) {
+                    x12_pixels_unref(shared);
+                    pixman_region32_fini(&missing);
+                    request_error(client, opcode, BadAlloc, 0);
+                    return;
+                }
+            }
+            goto exposures;
+        }
         struct x12_pixels *pixels;
-        uint32_t *dest = target_begin(dst, &pixels, true);
+        uint32_t *dest = target_begin(dst, &pixels, !full);
         if (!dest) {
             free(capture);
             pixman_region32_fini(&missing);
@@ -4254,7 +4311,16 @@ static void copy_area(struct x11_client *client, uint8_t opcode)
         /* Traverse overlapping copies in the correct direction. */
         bool overlap = (src.window && src.window == dst.window) ||
                        (src.pixmap && src.pixmap == dst.pixmap);
-        if (has_copy) {
+        if (plain && source) {
+            /* Equal-depth GXcopy preserves the stored pixel representation.
+             * memmove handles horizontal overlap, row order handles vertical. */
+            for (int r = 0; r < rect.height; ++r) {
+                int y = rect.y + (overlap && dy > sy ? rect.height - 1 - r : r);
+                memmove(dest + (size_t)y * dst.width + rect.x,
+                        source + (size_t)(y - dy + sy) * src.width + (rect.x - dx + sx),
+                        (size_t)rect.width * sizeof(*dest));
+            }
+        } else if (has_copy) {
             for (int r = 0; r < rect.height; ++r) {
                 int y = rect.y + (overlap && dy > sy ? rect.height - 1 - r : r);
                 for (int c = 0; c < rect.width; ++c) {
@@ -4280,8 +4346,16 @@ static void copy_area(struct x11_client *client, uint8_t opcode)
                                            y, boxes[i].x1, boxes[i].x2);
             }
         }
-        target_finish(client, opcode, dst, pixels);
+        if (pixels && has_copy && !clear_missing) {
+            if (!publish_region(dst.window, pixels, rect)) {
+                x12_pixels_unref(pixels);
+                request_error(client, opcode, BadAlloc, 0);
+            }
+        } else {
+            target_finish(client, opcode, dst, pixels);
+        }
     }
+exposures:
     if (gc->graphics_exposures) {
         for (int i = 0; i < missing_count; ++i) {
             uint8_t *out = queue_event(client, GraphicsExpose);
@@ -4332,7 +4406,7 @@ static void clear_area(struct x11_client *client)
     struct wlr_box rect = clipped_rectangle(window, x, y, width, height);
     if (!window->input_only && !window->background_none &&
         (window->pixels || window->background_tile) && rect.width && rect.height) {
-        struct x12_pixels *pixels = copy_window_pixels(window, true);
+        struct x12_pixels *pixels = writable_window(window, true);
         if (!pixels) {
             request_error(client, X_ClearArea, BadAlloc, 0);
             return;
@@ -4713,7 +4787,7 @@ static void cursor_request(struct x11_client *client, uint8_t opcode)
         if (shape) {
             size_t count = (size_t)shape->width * shape->height;
             size_t i = 0;
-            while (i < count && !(shape->data[i] & 1))
+            while (i < count && !(shape->pixels->data[i] & 1))
                 ++i;
             if (i == count)
                 name = "none";
@@ -8752,7 +8826,7 @@ static int client_ready(int fd, uint32_t mask, void *data)
         goto disconnect;
 
     /* Yield between requests so one busy renderer cannot monopolize input. */
-    const uint64_t deadline = monotonic_ns() + 500000; /* 0.5 ms */
+    const uint64_t deadline = monotonic_ns() + 125000; /* 0.125 ms */
     for (unsigned processed = 0; processed < 32; ++processed) {
         int sent = drain_output(client);
         if (sent < 0) goto disconnect;

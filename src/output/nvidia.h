@@ -8,7 +8,12 @@
 
 struct x12_nvidia;
 struct x12_nvidia *x12_nvidia_open(bool probe, struct x12_modes *modes);
-bool x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
+enum x12_present_result {
+    X12_PRESENT_FAILED,
+    X12_PRESENT_QUEUED,
+    X12_PRESENT_BUSY,
+};
+enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
                         const pixman_region32_t *damage);
 void x12_nvidia_close(struct x12_nvidia *nv);
 

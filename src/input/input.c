@@ -158,7 +158,7 @@ static bool fallback_cursor(struct x12_server *server, const char *name)
         }
     }
     wlr_cursor_set_buffer(server->cursor, &pixels->buffer, 12, 12, 1);
-    wlr_buffer_drop(&pixels->buffer);
+    x12_pixels_unref(pixels);
     return true;
 }
 

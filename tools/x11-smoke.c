@@ -252,6 +252,40 @@ static int confinement_test(Display *d)
     return 0;
 }
 
+static bool copy_area_test(Display *d, Window w, Pixmap p)
+{
+    GC gc = XCreateGC(d, w, 0, NULL);
+    XSetGraphicsExposures(d, gc, False);
+    XSetForeground(d, gc, 0x123456);
+    XFillRectangle(d, p, gc, 0, 0, 256, 256);
+    /* Both directions must detach before the next scene update. */
+    XCopyArea(d, p, w, gc, 0, 0, 256, 256, 0, 0);
+    XSetForeground(d, gc, 0xabcdef);
+    XFillRectangle(d, w, gc, 1, 1, 1, 1);
+    XImage *img = XGetImage(d, p, 0, 0, 4, 4, AllPlanes, ZPixmap);
+    if (!img || XGetPixel(img, 1, 1) != 0x123456) return false;
+    XDestroyImage(img);
+    XCopyArea(d, p, w, gc, 0, 0, 256, 256, 0, 0);
+    XFillRectangle(d, p, gc, 0, 0, 256, 256);
+    XFreePixmap(d, p);
+    img = XGetImage(d, w, 0, 0, 4, 4, AllPlanes, ZPixmap);
+    if (!img || XGetPixel(img, 1, 1) != 0x123456) return false;
+    XDestroyImage(img);
+    XFillRectangle(d, w, gc, 0, 0, 1, 1);
+    XCopyArea(d, w, w, gc, 0, 0, 3, 3, 1, 1);
+    XCopyArea(d, w, w, gc, 0, 0, 3, 1, 1, 0);
+    XSetPlaneMask(d, gc, 0xff);
+    XCopyArea(d, w, w, gc, 0, 0, 1, 1, 3, 3);
+    img = XGetImage(d, w, 0, 0, 4, 4, AllPlanes, ZPixmap);
+    if (!img || XGetPixel(img, 1, 1) != 0xabcdef || XGetPixel(img, 2, 2) != 0x123456 ||
+        XGetPixel(img, 1, 0) != 0xabcdef || XGetPixel(img, 2, 0) != 0x123456 ||
+        XGetPixel(img, 3, 3) != 0x1234ef) return false;
+    XDestroyImage(img);
+    XFreeGC(d, gc);
+    puts("CopyArea snapshots, overlapping regions and plane masks OK");
+    return true;
+}
+
 static int image_test(Display *d)
 {
     int screen = DefaultScreen(d);
@@ -313,6 +347,7 @@ static int image_test(Display *d)
             return 15;
     }
     puts("Root XOR outline and erase OK");
+    if (!copy_area_test(d, w, copy)) return 16;
     XShmDetach(d, &info);
     XDestroyImage(image);
     shmdt(info.shmaddr);

@@ -323,18 +323,18 @@ struct x12_nvidia *x12_nvidia_open(bool probe, struct x12_modes *modes)
     return nv;
 }
 
-bool x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
+enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
                         const pixman_region32_t *damage)
 {
     /* Keep staging current even when image acquisition times out. */
-    x12_copy_damage(nv->mapped, (size_t)nv->extent.width * 4, pixels, stride, damage);
+    if (damage) x12_copy_damage(nv->mapped, (size_t)nv->extent.width * 4, pixels, stride, damage);
     uint32_t index;
     VkResult r = vkAcquireNextImageKHR(nv->device, nv->chain, 50000000,
                                         VK_NULL_HANDLE, nv->ready, &index);
     if (r == VK_TIMEOUT || r == VK_NOT_READY)
-        return true;
+        return X12_PRESENT_BUSY;
     if (r != VK_SUBOPTIMAL_KHR && !check(r, "vkAcquireNextImageKHR"))
-        return false;
+        return X12_PRESENT_FAILED;
     TRY(vkWaitForFences(nv->device, 1, &nv->ready, VK_TRUE, UINT64_MAX));
     TRY(vkResetFences(nv->device, 1, &nv->ready));
 
@@ -381,7 +381,8 @@ bool x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride
         .swapchainCount = 1, .pSwapchains = &nv->chain, .pImageIndices = &index,
     };
     r = vkQueuePresentKHR(nv->queue, &present);
-    return r == VK_SUBOPTIMAL_KHR || check(r, "vkQueuePresentKHR");
+    return r == VK_SUBOPTIMAL_KHR || check(r, "vkQueuePresentKHR") ?
+        X12_PRESENT_QUEUED : X12_PRESENT_FAILED;
 }
 #else
 struct x12_nvidia *x12_nvidia_open(bool probe, struct x12_modes *modes)
@@ -391,10 +392,10 @@ struct x12_nvidia *x12_nvidia_open(bool probe, struct x12_modes *modes)
     return NULL;
 }
 void x12_nvidia_close(struct x12_nvidia *nv) { (void)nv; }
-bool x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
+enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
                         const pixman_region32_t *damage)
 {
     (void)nv; (void)pixels; (void)stride; (void)damage;
-    return false;
+    return X12_PRESENT_FAILED;
 }
 #endif

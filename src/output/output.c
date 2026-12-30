@@ -8,11 +8,10 @@
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_screencopy_v1.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
-#include <wlr/backend/headless.h>
+#include "virtual.h"
+#include "scene.h"
 #include <stdlib.h>
 #include <time.h>
-#include <sys/timerfd.h>
-#include <unistd.h>
 #include <wlr/interfaces/wlr_output.h>
 #include <wlr/backend/session.h>
 #include <wlr/backend/wayland.h>
@@ -29,9 +28,6 @@ struct x12_output {
     struct wlr_output_mode *virtual_modes;
     struct wlr_box workarea;
     bool workarea_valid;
-    int timer_fd;
-    struct wl_event_source *clock;
-    uint64_t deadline;
     struct wl_listener frame, request_state, destroy, session_active;
 };
 
@@ -118,68 +114,22 @@ static void session_active(struct wl_listener *listener, void *data)
         x12_output_repaint(output->scene->output);
 }
 
-static uint64_t monotonic_ns(void)
-{
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
-}
-
-/* Software outputs have no page-flip clock. The headless backend schedules
- * relative to the end of a commit, which adds render time to every period.
- * Use absolute deadlines while frames are pending, including direct Vulkan
- * output. Real DRM and nested displays keep their own presentation clocks. */
-static int frame_deadline(int fd, uint32_t mask, void *data)
-{
-    (void)mask;
-    struct x12_output *view = data;
-    uint64_t ticks;
-    if (read(fd, &ticks, sizeof(ticks)) == sizeof(ticks) && view->deadline)
-        wlr_output_send_frame(view->scene->output);
-    return 0;
-}
-
-static void schedule_deadline(struct x12_output *view, uint64_t start)
-{
-    struct wlr_output *output = view->scene->output;
-    if (!view->clock || output->refresh <= 0 || !output->frame_pending) {
-        view->deadline = 0;
-        return;
-    }
-    uint64_t interval = 1000000000000ULL / output->refresh;
-    uint64_t next = (view->deadline ? view->deadline : start) + interval;
-    uint64_t now = monotonic_ns();
-    if (next <= now) next += ((now - next) / interval + 1) * interval;
-    struct itimerspec timer = {
-        .it_value = {next / 1000000000, next % 1000000000},
-    };
-    view->deadline = timerfd_settime(view->timer_fd, TFD_TIMER_ABSTIME, &timer, NULL) == 0 ?
-        next : 0;
-}
-
 static void frame(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_output *output = wl_container_of(listener, output, frame);
     if (output->server->session && !output->server->session->active) {
-        output->deadline = 0;
         return;
     }
-    uint64_t start = output->clock ? monotonic_ns() : 0;
-    /* A backend tick may precede the absolute deadline. The timer will
-     * deliver that frame, so never submit twice for the same period. */
-    if (start < output->deadline)
-        return;
     if (output->server->x11)
         x12_x11_flush_pixels(output->server->x11);
     if (output->server->screen_saver)
         wlr_scene_node_raise_to_top(&output->server->screen_saver->node);
-    if (wlr_scene_output_commit(output->scene, NULL)) {
+    if (x12_scene_commit(output->scene)) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         wlr_scene_output_send_frame_done(output->scene, &now);
     }
-    schedule_deadline(output, start);
 }
 
 static void request_state(struct wl_listener *listener, void *data)
@@ -223,6 +173,7 @@ uint32_t *x12_output_capture(struct x12_server *server, struct wlr_box area)
         struct wlr_box part;
         if (!wlr_box_intersection(&part, &area, &bounds))
             continue;
+        if (x12_scene_capture(view->scene, pixels, &area, &part)) continue;
         struct wlr_output_state state;
         wlr_output_state_init(&state);
         struct wlr_texture *texture = capture_frame(view, &state) ?
@@ -254,7 +205,7 @@ static void output_modes(struct x12_server *server, struct wlr_output *output,
         return;
     }
     if (!wl_list_empty(&output->modes)) {
-        if (!wlr_output_is_headless(output))
+        if (!x12_is_virtual(output))
             snprintf(modes->name, sizeof(modes->name), "%s", output->name);
         struct wlr_output_mode *mode;
         wl_list_for_each(mode, &output->modes, link) {
@@ -263,7 +214,7 @@ static void output_modes(struct x12_server *server, struct wlr_output *output,
             if (index < X12_MODE_LIMIT && mode->preferred)
                 modes->preferred = index;
         }
-    } else if (!server->direct && wlr_output_is_headless(output)) {
+    } else if (!server->direct && x12_is_virtual(output)) {
         static const unsigned sizes[][2] = {{1024,768}, {1280,720}, {1600,900},
                                             {1920,1080}, {2560,1440}, {3840,2160}};
         static const unsigned rates[] = {60, 75, 120, 144, 165, 200, 240, 300};
@@ -281,7 +232,7 @@ static void output_modes(struct x12_server *server, struct wlr_output *output,
  * selectable modes as RandR, including the real display modes on Vulkan. */
 static bool init_virtual_modes(struct x12_output *view, struct wlr_output *out)
 {
-    if (!wlr_output_is_headless(out) || !wl_list_empty(&out->modes)) return true;
+    if (!x12_is_virtual(out) || !wl_list_empty(&out->modes)) return true;
     struct x12_modes modes;
     output_modes(view->server, out, &modes);
     if (!modes.count) return true;
@@ -309,10 +260,6 @@ static void destroy(struct wl_listener *listener, void *data)
 {
     struct wlr_output *wlr_output = data;
     struct x12_output *output = wl_container_of(listener, output, destroy);
-    if (output->clock) {
-        wl_event_source_remove(output->clock);
-        close(output->timer_fd);
-    }
     finish_virtual_modes(output, wlr_output);
     wlr_output->data = NULL;
     wl_list_remove(&output->session_active.link);
@@ -383,14 +330,6 @@ static void new_output(struct wl_listener *listener, void *data)
         goto fail;
     }
     wlr_scene_output_layout_add_output(server->scene_layout, layout, view->scene);
-    if (wlr_output_is_headless(output)) {
-        view->timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
-        if (view->timer_fd >= 0) {
-            view->clock = wl_event_loop_add_fd(wl_display_get_event_loop(server->display),
-                view->timer_fd, WL_EVENT_READABLE, frame_deadline, view);
-            if (!view->clock) close(view->timer_fd);
-        }
-    }
     view->frame.notify = frame;
     view->request_state.notify = request_state;
     view->destroy.notify = destroy;
@@ -572,7 +511,7 @@ bool x12_output_set_mode(struct x12_server *server, struct x12_mode mode)
 
     struct wlr_output_state state;
     wlr_output_state_init(&state);
-    if (wlr_output_is_headless(output)) {
+    if (x12_is_virtual(output)) {
         wlr_output_state_set_custom_mode(&state, mode.width, mode.height, mode.refresh);
     } else {
         struct wlr_output_mode *candidate;

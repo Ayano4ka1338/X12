@@ -1,0 +1,189 @@
+#define _POSIX_C_SOURCE 200809L
+#include "virtual.h"
+#include <stdlib.h>
+#include "../core/pixels.h"
+#include <sys/timerfd.h>
+#include <time.h>
+#include <unistd.h>
+#include <wlr/backend/interface.h>
+#include <wlr/interfaces/wlr_output.h>
+#include <wlr/types/wlr_buffer.h>
+
+/* Expose the X12 frame clock and memory output through the same interface
+ * as a physical connector. Exactly one timer owns the presentation cadence. */
+struct memory_backend {
+    struct wlr_backend base;
+    struct wl_event_loop *loop;
+    struct wlr_output *output;
+};
+
+struct memory_output {
+    struct wlr_output base;
+    struct wl_event_source *timer;
+    int fd;
+    uint64_t deadline;
+    uint32_t sequence;
+    bool pending;
+    struct x12_pixels *pages[2];
+    unsigned next_page;
+};
+
+/* A reader may retain a page across a mode change. Drop only the producer
+ * reference in that case and let the last reader release the allocation. */
+struct x12_pixels *x12_virtual_acquire(struct wlr_output *output)
+{
+    struct memory_output *out = wl_container_of(output, out, base);
+    int w = output->width, h = output->height;
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned index = out->next_page ^ i;
+        struct x12_pixels *page = out->pages[index];
+        if (!page || page->buffer.width != w || page->buffer.height != h) {
+            page = x12_pixels_create(w, h);
+            if (!page) return NULL;
+            if (out->pages[index]) x12_pixels_unref(out->pages[index]);
+            out->pages[index] = page;
+        }
+        if (!x12_pixels_writable(page)) continue;
+        out->next_page = index ^ 1;
+        return page;
+    }
+    return NULL;
+}
+
+static uint64_t now_ns(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+static int next_frame(int fd, uint32_t mask, void *data)
+{
+    (void)mask;
+    struct memory_output *out = data;
+    uint64_t ticks;
+    if (read(fd, &ticks, sizeof(ticks)) != sizeof(ticks)) return 0;
+    if (out->pending) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        struct wlr_output_event_present event = {
+            .commit_seq = out->sequence, .presented = true, .when = &now,
+            .refresh = 1000000000000ULL / out->base.refresh,
+        };
+        out->pending = false;
+        wlr_output_send_present(&out->base, &event);
+    }
+    wlr_output_send_frame(&out->base);
+    return 0;
+}
+
+static bool check_state(struct wlr_output *output, const struct wlr_output_state *s)
+{
+    (void)output;
+    if (s->tearing_page_flip || (s->committed & ~(WLR_OUTPUT_STATE_BACKEND_OPTIONAL |
+            WLR_OUTPUT_STATE_BUFFER | WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ENABLED)))
+        return false;
+    if (s->committed & WLR_OUTPUT_STATE_MODE)
+        return s->mode_type == WLR_OUTPUT_STATE_MODE_CUSTOM &&
+            s->custom_mode.width > 0 && s->custom_mode.height > 0 &&
+            s->custom_mode.refresh > 0 && s->custom_mode.refresh <= 1000000;
+    return true;
+}
+
+static bool submit(struct wlr_output *output, const struct wlr_output_state *s)
+{
+    if (!check_state(output, s)) return false;
+    struct memory_output *out = wl_container_of(output, out, base);
+    if (!(s->committed & (WLR_OUTPUT_STATE_BUFFER | WLR_OUTPUT_STATE_MODE))) return true;
+    bool modeset = s->committed & WLR_OUTPUT_STATE_MODE;
+    int rate = modeset ? s->custom_mode.refresh : output->refresh;
+    if (rate <= 0) return false;
+    uint64_t period = 1000000000000ULL / rate;
+    uint64_t now = now_ns();
+    uint64_t next = (modeset || !out->deadline ? now : out->deadline) + period;
+    if (next <= now) next += ((now - next) / period + 1) * period;
+    struct itimerspec timer = {.it_value = {next / 1000000000, next % 1000000000}};
+    if (timerfd_settime(out->fd, TFD_TIMER_ABSTIME, &timer, NULL) < 0) return false;
+    out->deadline = next;
+    if (s->committed & WLR_OUTPUT_STATE_BUFFER) {
+        out->sequence = output->commit_seq + 1;
+        out->pending = true;
+    }
+    return true;
+}
+
+static void destroy_output(struct wlr_output *output)
+{
+    struct memory_output *out = wl_container_of(output, out, base);
+    struct memory_backend *backend = wl_container_of(output->backend, backend, base);
+    backend->output = NULL;
+    for (unsigned i = 0; i < 2; i++)
+        if (out->pages[i]) x12_pixels_unref(out->pages[i]);
+    wl_event_source_remove(out->timer);
+    close(out->fd);
+    free(out);
+}
+
+static const struct wlr_output_impl output_impl = {
+    .test = check_state, .commit = submit, .destroy = destroy_output,
+};
+
+bool x12_is_virtual(const struct wlr_output *output)
+{
+    return output->impl == &output_impl;
+}
+
+static void destroy_backend(struct wlr_backend *base)
+{
+    struct memory_backend *backend = wl_container_of(base, backend, base);
+    if (backend->output) wlr_output_destroy(backend->output);
+    wlr_backend_finish(base);
+    free(backend);
+}
+
+static uint32_t buffer_caps(struct wlr_backend *backend)
+{
+    (void)backend;
+    return WLR_BUFFER_CAP_DATA_PTR | WLR_BUFFER_CAP_SHM;
+}
+
+static const struct wlr_backend_impl backend_impl = {
+    .destroy = destroy_backend, .get_buffer_caps = buffer_caps,
+};
+
+struct wlr_backend *x12_virtual_create(struct wl_event_loop *loop)
+{
+    struct memory_backend *backend = calloc(1, sizeof(*backend));
+    if (!backend) return NULL;
+    backend->loop = loop;
+    wlr_backend_init(&backend->base, &backend_impl);
+    return &backend->base;
+}
+
+struct wlr_output *x12_virtual_add(struct wlr_backend *base, int width, int height)
+{
+    struct memory_backend *backend = wl_container_of(base, backend, base);
+    if (backend->output || width <= 0 || height <= 0) return NULL;
+    struct memory_output *out = calloc(1, sizeof(*out));
+    if (!out) return NULL;
+    out->fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (out->fd >= 0)
+        out->timer = wl_event_loop_add_fd(backend->loop, out->fd, WL_EVENT_READABLE, next_frame, out);
+    if (!out->timer) {
+        if (out->fd >= 0) close(out->fd);
+        free(out);
+        return NULL;
+    }
+    struct wlr_output_state initial;
+    wlr_output_state_init(&initial);
+    wlr_output_state_set_custom_mode(&initial, width, height, 60000);
+    wlr_output_state_set_enabled(&initial, true);
+    wlr_output_init(&out->base, base, &output_impl, backend->loop, &initial);
+    wlr_output_state_finish(&initial);
+    wlr_output_set_name(&out->base, "HEADLESS-1");
+    wlr_output_set_description(&out->base, "X12 virtual display");
+    backend->output = &out->base;
+    wl_signal_emit_mutable(&base->events.new_output, backend->output);
+    if (backend->output) wlr_output_schedule_frame(backend->output);
+    return backend->output;
+}

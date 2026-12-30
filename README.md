@@ -96,9 +96,21 @@ If another session owns the monitor, the probe may succeed while swapchain
 creation fails. X12 reports the Vulkan error and exits in that case.
 
 The NVIDIA backend starts at the highest refresh rate reported for the
-native resolution. Pixman composes the desktop. A worker uploads the latest
-frame to Vulkan while the main thread continues processing input. Display
-refresh and application frame rates can differ.
+native resolution. A worker uploads the latest complete frame to Vulkan
+while the main thread processes input. Presentation uses MAILBOX when
+available and FIFO otherwise. If acquisition times out, the worker retries
+unless a newer frame is ready. Display refresh and application frame rates
+can differ.
+
+Headless, NVIDIA and fbdev sessions share X12's virtual output, monotonic
+frame clock and two memory buffers. X12 composites unscaled XRGB and
+premultiplied ARGB layers directly, skipping covered and unchanged pixels.
+These paths do not require a parent X server. The virtual clock measures
+software frame delivery, not physical scanout.
+
+X12 still uses wlroots for the scene tree, output protocol integration and
+damage tracking. Unsupported formats, scaling and transformations use the
+wlroots renderer. Nested and DRM/KMS sessions retain their existing backends.
 
 When switching with Ctrl+Alt+Fn, X12 releases the NVIDIA display before
 requesting the VT switch and restores the selected mode on return.

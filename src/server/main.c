@@ -19,7 +19,7 @@
 #include <string.h>
 #include <time.h>
 #include <wlr/backend.h>
-#include <wlr/backend/headless.h>
+#include "../output/virtual.h"
 #include <wlr/backend/session.h>
 #include <wlr/backend/wayland.h>
 #include <wlr/backend/x11.h>
@@ -301,7 +301,7 @@ static void backend_destroy(struct wl_listener *listener, void *data)
 static struct wlr_backend *create_backend(struct wl_event_loop *loop, bool headless)
 {
     if (headless)
-        return wlr_headless_backend_create(loop);
+        return x12_virtual_create(loop);
     if (getenv("WAYLAND_DISPLAY"))
         return wlr_wl_backend_create(loop, NULL);
     if (getenv("DISPLAY"))
@@ -634,7 +634,7 @@ int main(int argc, char **argv)
         if (!x12_fbdev_add_output(fbdev))
             goto cleanup;
     } else if (headless)
-        wlr_headless_add_output(server.backend, 1024, 768);
+        x12_virtual_add(server.backend, 1024, 768);
     else if (wlr_backend_is_wl(server.backend))
         wlr_wl_output_create(server.backend);
     else if (wlr_backend_is_x11(server.backend))

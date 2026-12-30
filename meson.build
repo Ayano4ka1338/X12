@@ -70,6 +70,9 @@ executable('x12',
   'src/core/pixels.c',
   'src/input/input.c',
   'src/output/output.c',
+  'src/output/virtual.c',
+  'src/output/compose.c',
+  'src/output/scene.c',
   'src/output/detect.c',
   'src/output/fbdev.c',
   'src/output/nvidia.c',
@@ -98,3 +101,6 @@ test('GPU selection', find_program('sh'), args: [files('tests/detect.sh'), gpu_p
 
 font_test = executable('font-test', 'tests/font.c', 'src/x11/font.c', dependencies: zlib)
 test('X11 bitmap fonts', font_test)
+
+compose_test = executable('compose-test', 'tests/compose.c', 'src/output/compose.c', dependencies: pixman)
+test('Output composition', compose_test)

@@ -2,9 +2,11 @@
 #include "fbdev.h"
 #include "damage.h"
 #include "nvidia.h"
+#include "virtual.h"
 #include "../server/server.h"
 #include <drm_fourcc.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <limits.h>
 #include <linux/fb.h>
 #include <linux/kd.h>
@@ -18,7 +20,6 @@
 #include <linux/vt.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#include <wlr/backend/headless.h>
 #include <wlr/backend/libinput.h>
 #include <wlr/backend/multi.h>
 #include <wlr/backend/session.h>
@@ -117,6 +118,20 @@ static bool frame_is_current(struct x12_fbdev *fbdev, uint64_t generation)
     return current;
 }
 
+static void wait_vblank(struct x12_fbdev *fbdev)
+{
+    if (fbdev->no_vsync) return;
+    uint32_t crtc = 0;
+    int result;
+    do {
+        result = ioctl(fbdev->fd, FBIO_WAITFORVSYNC, &crtc);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) {
+        fbdev->no_vsync = true;
+        wlr_log_errno(WLR_INFO, "%s", "Framebuffer vertical sync unavailable");
+    }
+}
+
 static void present_frame(struct x12_fbdev *fbdev, uint64_t generation,
                           const pixman_region32_t *upload)
 {
@@ -124,9 +139,21 @@ static void present_frame(struct x12_fbdev *fbdev, uint64_t generation,
     if (!frame_is_current(fbdev, generation))
         return;
     if (fbdev->nvidia) {
-        if (!x12_nvidia_present(fbdev->nv, pixman_image_get_data(source),
-                                pixman_image_get_stride(source), upload))
-            eventfd_write(fbdev->error_fd, 1);
+        /* A timeout must not lose the last frame of an idle desktop.
+         * Staging already contains its changes. Prefer a newer complete
+         * snapshot when one arrived while waiting for the swapchain. */
+        for (;;) {
+            enum x12_present_result result = x12_nvidia_present(fbdev->nv,
+                pixman_image_get_data(source), pixman_image_get_stride(source), upload);
+            if (result == X12_PRESENT_FAILED) eventfd_write(fbdev->error_fd, 1);
+            if (result != X12_PRESENT_BUSY) break;
+            pthread_mutex_lock(&fbdev->lock);
+            bool retry = !fbdev->pending && !fbdev->stopping && fbdev->active &&
+                         generation == fbdev->session_generation;
+            pthread_mutex_unlock(&fbdev->lock);
+            if (!retry) break;
+            upload = NULL;
+        }
         return;
     }
     if (fbdev->back_image) {
@@ -140,6 +167,8 @@ static void present_frame(struct x12_fbdev *fbdev, uint64_t generation,
             return;
         if (ioctl(fbdev->fd, FBIOPAN_DISPLAY, &pan) == 0) {
             fbdev->back_visible = !fbdev->back_visible;
+            /* PAN_DISPLAY can return before the old front page is free. */
+            wait_vblank(fbdev);
             return;
         }
         wlr_log_errno(WLR_INFO, "%s", "Framebuffer page flip unavailable");
@@ -152,13 +181,7 @@ static void present_frame(struct x12_fbdev *fbdev, uint64_t generation,
         fbdev->back_image = NULL;
         fbdev->shadow_valid = false;
     }
-    if (!fbdev->no_vsync) {
-        uint32_t crtc = 0;
-        if (ioctl(fbdev->fd, FBIO_WAITFORVSYNC, &crtc) < 0) {
-            fbdev->no_vsync = true;
-            wlr_log_errno(WLR_INFO, "%s", "Framebuffer vertical sync unavailable");
-        }
-    }
+    wait_vblank(fbdev);
     if (frame_is_current(fbdev, generation))
         copy_frame(fbdev, source);
 }
@@ -546,7 +569,7 @@ struct x12_fbdev *x12_fbdev_create(struct x12_server *server, struct wl_event_lo
     struct wlr_backend *multi = wlr_multi_backend_create(loop);
     if (!multi)
         goto fail;
-    fbdev->headless = wlr_headless_backend_create(loop);
+    fbdev->headless = x12_virtual_create(loop);
     if (!fbdev->headless || !wlr_multi_backend_add(multi, fbdev->headless)) {
         if (fbdev->headless)
             wlr_backend_destroy(fbdev->headless);
@@ -608,7 +631,7 @@ bool x12_fbdev_add_output(struct x12_fbdev *fbdev)
             return false;
         }
     }
-    struct wlr_output *output = wlr_headless_add_output(fbdev->headless,
+    struct wlr_output *output = x12_virtual_add(fbdev->headless,
         fbdev->mode.xres, fbdev->mode.yres);
     if (!output)
         return false;
