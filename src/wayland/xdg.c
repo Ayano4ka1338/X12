@@ -33,9 +33,10 @@ struct x12_toplevel {
 };
 
 struct x12_xdg_scene {
+    struct x12_server *server;
     struct wlr_xdg_surface *surface;
     struct wlr_scene_tree *tree;
-    struct wl_listener destroy, commit;
+    struct wl_listener destroy, commit, reposition, layout;
 };
 
 static int send_resize_configure(void *data)
@@ -55,18 +56,62 @@ static void xdg_scene_destroy(struct wl_listener *listener, void *data)
     scene->surface->data = NULL;
     wl_list_remove(&scene->destroy.link);
     wl_list_remove(&scene->commit.link);
+    wl_list_remove(&scene->reposition.link);
+    wl_list_remove(&scene->layout.link);
     free(scene);
+}
+
+static void place_popup(struct x12_xdg_scene *scene)
+{
+    struct wlr_xdg_popup *popup = scene->surface->popup;
+    const struct wlr_xdg_positioner_rules *rules = &popup->scheduled.rules;
+    const struct wlr_box *anchor = &rules->anchor_rect;
+    int px, py;
+    wlr_scene_node_coords(&scene->tree->node.parent->node, &px, &py);
+    struct wlr_box bounds = x12_popup_bounds(scene->server,
+        (double)px + anchor->x + anchor->width / 2.0,
+        (double)py + anchor->y + anchor->height / 2.0);
+    if (wlr_box_empty(&bounds)) return;
+    /* Positioner geometry is local to the immediate parent, including
+     * for a submenu or a popup attached to a panel. */
+    bounds.x -= px;
+    bounds.y -= py;
+    struct wlr_box box;
+    wlr_xdg_positioner_rules_get_geometry(rules, &box);
+    wlr_xdg_positioner_rules_unconstrain_box(rules, &bounds, &box);
+    x12_fit_popup(&box, &bounds);
+    popup->scheduled.geometry = box;
+}
+
+static void popup_reposition(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    struct x12_xdg_scene *scene = wl_container_of(listener, scene, reposition);
+    place_popup(scene);
+}
+
+static void popup_layout(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    struct x12_xdg_scene *scene = wl_container_of(listener, scene, layout);
+    if (!scene->surface->surface->mapped) return;
+    struct wlr_box old = scene->surface->popup->scheduled.geometry;
+    place_popup(scene);
+    if (!wlr_box_equal(&old, &scene->surface->popup->scheduled.geometry))
+        wlr_xdg_surface_schedule_configure(scene->surface);
 }
 
 static void popup_commit(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_xdg_scene *scene = wl_container_of(listener, scene, commit);
-    if (scene->surface->initial_commit)
+    if (scene->surface->initial_commit) {
+        place_popup(scene);
         wlr_xdg_surface_schedule_configure(scene->surface);
+    }
 }
 
-static bool attach_xdg_scene(struct wlr_scene_tree *parent,
+static bool attach_xdg_scene(struct x12_server *server, struct wlr_scene_tree *parent,
                              struct wlr_xdg_surface *surface)
 {
     struct x12_xdg_scene *scene = calloc(1, sizeof(*scene));
@@ -78,21 +123,29 @@ static bool attach_xdg_scene(struct wlr_scene_tree *parent,
         return false;
     }
 
+    scene->server = server;
     scene->surface = surface;
     surface->data = scene;
     scene->destroy.notify = xdg_scene_destroy;
     wl_signal_add(&scene->tree->node.events.destroy, &scene->destroy);
     wl_list_init(&scene->commit.link);
+    wl_list_init(&scene->reposition.link);
+    wl_list_init(&scene->layout.link);
     if (surface->role == WLR_XDG_SURFACE_ROLE_POPUP) {
+        scene->reposition.notify = popup_reposition;
+        wl_signal_add(&surface->popup->events.reposition, &scene->reposition);
+        scene->layout.notify = popup_layout;
+        wl_signal_add(&server->layout->events.change, &scene->layout);
         scene->commit.notify = popup_commit;
         wl_signal_add(&surface->surface->events.commit, &scene->commit);
     }
     return true;
 }
 
-bool x12_wayland_attach_popup(struct wlr_scene_tree *parent, struct wlr_xdg_popup *popup)
+bool x12_wayland_attach_popup(struct x12_server *server, struct wlr_scene_tree *parent,
+                              struct wlr_xdg_popup *popup)
 {
-    return popup->base->data || attach_xdg_scene(parent, popup->base);
+    return popup->base->data || attach_xdg_scene(server, parent, popup->base);
 }
 
 static void new_popup(struct wl_listener *listener, void *data)
@@ -109,7 +162,7 @@ static void new_popup(struct wl_listener *listener, void *data)
             XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT, "Popup has no managed parent");
         return;
     }
-    if (!attach_xdg_scene(parent_scene->tree, popup->base))
+    if (!attach_xdg_scene(parent_scene->server, parent_scene->tree, popup->base))
         wl_resource_post_no_memory(popup->resource);
 }
 
@@ -565,7 +618,7 @@ static void new_toplevel(struct wl_listener *listener, void *data)
         wl_resource_post_no_memory(xdg->resource);
         return;
     }
-    if (!attach_xdg_scene(view->window.tree, xdg->base)) {
+    if (!attach_xdg_scene(server, view->window.tree, xdg->base)) {
         wlr_scene_node_destroy(&view->window.tree->node);
         free(view);
         wl_resource_post_no_memory(xdg->resource);

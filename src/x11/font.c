@@ -1,7 +1,7 @@
 #include "font.h"
 
-#include <ft2build.h>
-#include FT_FREETYPE_H
+#include <stdlib.h>
+#include <zlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -25,62 +25,104 @@ int x11_font_index(const char *name, size_t length)
     return -1;
 }
 
-bool x11_bitmap_font_load(struct x11_bitmap_font *font, unsigned index)
-{
-    if (font->width)
-        return true;
-    if (index >= X11_FONT_COUNT)
-        return false;
-    FT_Library library;
-    if (FT_Init_FreeType(&library))
-        return false;
-    FT_Face face;
-    char path[128];
-    snprintf(path, sizeof(path), "/usr/share/fonts/X11/misc/%s.pcf.gz", font_files[index]);
-    if (FT_New_Face(library, path, 0, &face)) {
-        FT_Done_FreeType(library);
-        return false;
-    }
-    if (FT_Select_Size(face, 0)) {
-        FT_Done_Face(face);
-        FT_Done_FreeType(library);
-        return false;
-    }
+/* Only the fixed-cell PCF fonts exposed by the core X11 font API are
+ * needed here. Directory entries are little endian, tables have their
+ * own byte order, and bitmap scan units can have a separate bit order. */
+struct pcf_table {
+    const uint8_t *data;
+    size_t size;
+    uint32_t format;
+};
 
-    const FT_Size_Metrics metrics = face->size->metrics;
-    int width = metrics.max_advance / 64;
-    int ascent = metrics.ascender / 64, descent = -metrics.descender / 64;
-    if (width < 1 || width > 32 || ascent < 0 || descent < 0 ||
-        ascent + descent < 1 || ascent + descent > X11_FONT_ROWS) {
-        FT_Done_Face(face);
-        FT_Done_FreeType(library);
-        return false;
+static uint16_t pcf16(const uint8_t *p, unsigned format)
+{
+    return format & 4 ? p[0] * 256u + p[1] : p[1] * 256u + p[0];
+}
+
+static uint32_t pcf32(const uint8_t *p, unsigned format)
+{
+    uint32_t a = pcf16(p, format), b = pcf16(p + 2, format);
+    return format & 4 ? (a << 16) | b : (b << 16) | a;
+}
+
+static bool decode_pcf(struct x11_bitmap_font *font, const uint8_t *data, size_t size)
+{
+    if (size < 8 || memcmp(data, "\1fcp", 4)) return false;
+    uint32_t tables = pcf32(data + 4, 0);
+    if (tables > (size - 8) / 16) return false;
+    struct pcf_table metrics = {0}, bits = {0}, encoding = {0};
+    for (uint32_t i = 0; i < tables; i++) {
+        const uint8_t *entry = data + 8 + 16 * i;
+        uint32_t type = pcf32(entry, 0), offset = pcf32(entry + 12, 0);
+        if (offset > size || size - offset < 4) return false;
+        size_t length = pcf32(entry + 8, 0);
+        /* Some PCF writers omit trailing padding from the last table. */
+        if (length > size - offset) length = size - offset;
+        struct pcf_table t = {data + offset, length, pcf32(data + offset, 0)};
+        if (type == 2 || type == 256) metrics = t;
+        if (type == 8) bits = t;
+        if (type == 32) encoding = t;
+    }
+    if (metrics.size < 48 || bits.size < 24 || encoding.size < 14) return false;
+    const uint8_t *m = metrics.data;
+    unsigned width = pcf16(m + 28, metrics.format);
+    unsigned ascent = pcf32(m + 12, metrics.format), descent = pcf32(m + 16, metrics.format);
+    if (!m[6] || !m[7] || !width || width > 32 || ascent > X11_FONT_ROWS ||
+        descent > X11_FONT_ROWS - ascent || !(ascent + descent)) return false;
+
+    const uint8_t *e = encoding.data;
+    unsigned first = pcf16(e + 4, encoding.format), last = pcf16(e + 6, encoding.format);
+    if (first > '?' || last < '?' || last > 255 || pcf16(e + 8, encoding.format) ||
+        (last - first + 1) * 2 > encoding.size - 14) return false;
+    uint16_t missing = pcf16(e + 14 + ('?' - first) * 2, encoding.format);
+    unsigned format = bits.format;
+    uint32_t count = pcf32(bits.data + 4, format);
+    if (count > (bits.size - 24) / 4) return false;
+    size_t start = 24 + count * 4;
+    unsigned pad = 1u << (format & 3), unit = 1u << ((format >> 4) & 3);
+    unsigned stride = ((width + 7) / 8 + pad - 1) & ~(pad - 1);
+    bool reverse = !!(format & 4) != !!(format & 8);
+    if (reverse && stride % unit) return false;
+    for (unsigned ch = 0; ch < 256; ch++) {
+        uint16_t glyph = ch < first || ch > last ? missing :
+            pcf16(e + 14 + (ch - first) * 2, encoding.format);
+        if (glyph == UINT16_MAX) glyph = missing;
+        if (glyph >= count) return false;
+        size_t offset = pcf32(bits.data + 8 + glyph * 4, format);
+        if (offset > bits.size - start ||
+            stride * (ascent + descent) > bits.size - start - offset) return false;
+        const uint8_t *row = bits.data + start + offset;
+        for (unsigned y = 0; y < ascent + descent; y++, row += stride) {
+            uint32_t mask = 0;
+            for (unsigned x = 0; x < width; x++) {
+                unsigned byte = (x / 8) ^ (reverse ? unit - 1 : 0);
+                unsigned bit = (x & 7) ^ (format & 8 ? 7 : 0);
+                if (row[byte] & (1u << bit)) mask |= 1u << x;
+            }
+            font->rows[ch][y] = mask;
+        }
     }
     font->width = width;
     font->ascent = ascent;
     font->descent = descent;
-    for (unsigned ch = 0; ch < 256; ++ch) {
-        unsigned code = FT_Get_Char_Index(face, ch) ? ch : '?';
-        if (FT_Load_Char(face, code, FT_LOAD_RENDER | FT_LOAD_MONOCHROME))
-            continue;
-        FT_GlyphSlot glyph = face->glyph;
-        if (glyph->bitmap.pixel_mode != FT_PIXEL_MODE_MONO)
-            continue;
-        for (unsigned row = 0; row < glyph->bitmap.rows; ++row) {
-            int y = ascent - glyph->bitmap_top + (int)row;
-            if (y < 0 || y >= (ascent + descent))
-                continue;
-            const uint8_t *bits = glyph->bitmap.buffer + (ptrdiff_t)row * glyph->bitmap.pitch;
-            for (unsigned col = 0; col < glyph->bitmap.width; ++col) {
-                int x = glyph->bitmap_left + (int)col;
-                if (x >= 0 && x < width && (bits[col / 8] & (0x80 >> (col % 8))))
-                    font->rows[ch][y] |= 1u << x;
-            }
-        }
-    }
-    FT_Done_Face(face);
-    FT_Done_FreeType(library);
     return true;
+}
+
+bool x11_bitmap_font_load(struct x11_bitmap_font *font, unsigned index)
+{
+    if (font->width) return true;
+    if (index >= X11_FONT_COUNT) return false;
+    char path[128];
+    snprintf(path, sizeof(path), "/usr/share/fonts/X11/misc/%s.pcf.gz", font_files[index]);
+    gzFile file = gzopen(path, "rb");
+    if (!file) return false;
+    enum { max_size = 2 * 1024 * 1024 };
+    uint8_t *data = malloc(max_size);
+    int size = data ? gzread(file, data, max_size) : -1;
+    bool ok = gzclose(file) == Z_OK && size > 0 && size < max_size &&
+              decode_pcf(font, data, (size_t)size);
+    free(data);
+    return ok;
 }
 
 const char *x11_cursor_glyph_name(unsigned glyph)

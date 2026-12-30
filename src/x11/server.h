@@ -12,6 +12,7 @@ struct x12_window;
 struct wlr_keyboard_modifiers;
 struct xkb_keymap *x12_x11_keymap(struct x12_x11 *server);
 
+void x12_x11_flush_input(struct x12_x11 *server);
 void x12_x11_modifiers(struct x12_x11 *server, const struct wlr_keyboard_modifiers *state);
 
 const char *x12_x11_export_display(const struct x12_x11 *server);

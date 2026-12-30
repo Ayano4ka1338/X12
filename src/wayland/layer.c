@@ -24,6 +24,7 @@ struct layer_configure {
 
 struct x12_layer {
     struct x12_window window;
+    struct wlr_scene_tree *popup_tree;
     struct wl_resource *resource;
     struct wlr_output *output;
     struct wlr_surface_synced synced;
@@ -124,6 +125,8 @@ static void arrange_output(struct x12_server *server, struct wlr_output *output)
                     state->anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM,
                     state->margin.top, state->margin.bottom, &geometry.height);
                 wlr_scene_node_set_position(&layer->window.tree->node, geometry.x, geometry.y);
+                if (layer->popup_tree)
+                    wlr_scene_node_set_position(&layer->popup_tree->node, geometry.x, geometry.y);
                 if (geometry.width != layer->width || geometry.height != layer->height) {
                     layer->width = geometry.width;
                     layer->height = geometry.height;
@@ -145,6 +148,7 @@ static void update_keyboard_focus(struct x12_server *server)
         struct wlr_scene_node *node;
         wl_list_for_each_reverse(node, &server->layers[level]->children, link) {
             struct x12_window *window = node->data;
+            if (node != &window->tree->node) continue;
             struct x12_layer *layer = wl_container_of(window, layer, window);
             if (node->enabled && layer->current.keyboard_interactive ==
                     ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
@@ -180,6 +184,10 @@ static void dismiss_popups(struct x12_layer *layer)
     while (!wl_list_empty(&layer->popups)) {
         struct wlr_xdg_popup *popup = wl_container_of(layer->popups.next, popup, link);
         wlr_xdg_popup_destroy(popup);
+    }
+    if (layer->popup_tree) {
+        wlr_scene_node_destroy(&layer->popup_tree->node);
+        layer->popup_tree = NULL;
     }
 }
 
@@ -421,15 +429,25 @@ static void get_popup(struct wl_client *client, struct wl_resource *resource,
     }
     popup->parent = layer->window.surface;
     wl_list_insert(&layer->popups, &popup->link);
-    if (!x12_wayland_attach_popup(layer->window.tree, popup)) {
-        wl_resource_post_no_memory(popup->resource);
-        return;
+    struct x12_server *server = layer->window.server;
+    struct wlr_scene_tree *parent = layer->window.tree;
+    /* A background menu must receive input above transparent icon layers
+     * and normal windows, without raising the desktop itself. */
+    if (layer->current.layer < ZWLR_LAYER_SHELL_V1_LAYER_TOP) {
+        if (!layer->popup_tree) {
+            layer->popup_tree = wlr_scene_tree_create(server->layers[ZWLR_LAYER_SHELL_V1_LAYER_TOP]);
+            if (!layer->popup_tree) {
+                wl_resource_post_no_memory(popup->resource);
+                return;
+            }
+            layer->popup_tree->node.data = &layer->window;
+        }
+        wlr_scene_node_set_position(&layer->popup_tree->node, parent->node.x, parent->node.y);
+        wlr_scene_node_raise_to_top(&layer->popup_tree->node);
+        parent = layer->popup_tree;
     }
-    struct wlr_box bounds;
-    wlr_output_layout_get_box(layer->window.server->layout, layer->output, &bounds);
-    bounds.x -= layer->window.tree->node.x;
-    bounds.y -= layer->window.tree->node.y;
-    wlr_xdg_popup_unconstrain_from_box(popup, &bounds);
+    if (!x12_wayland_attach_popup(server, parent, popup))
+        wl_resource_post_no_memory(popup->resource);
 }
 
 static void destroy_resource(struct wl_client *client, struct wl_resource *resource)

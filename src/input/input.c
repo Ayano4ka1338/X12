@@ -410,14 +410,11 @@ static void move_pointer(struct x12_server *server, struct wlr_input_device *dev
         bool locked = server->constraint &&
             server->constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED;
         if (captured || locked) {
+            /* Locked clients may read either pair. Keep both in device counts. */
             raw_x *= server->capture_scale;
             raw_y *= server->capture_scale;
-            /* A nested backend can use either pair as its device motion.
-             * Keep both in mouse counts when it owns the hidden cursor. */
-            if (captured) {
-                rel_x = raw_x;
-                rel_y = raw_y;
-            }
+            rel_x = raw_x;
+            rel_y = raw_y;
         }
         if (!nested || captured || server->constraint)
             wlr_relative_pointer_manager_v1_send_relative_motion(server->relative_pointer,
@@ -433,8 +430,12 @@ static void move_pointer(struct x12_server *server, struct wlr_input_device *dev
     } else if (server->pointer_grab || server->pointer_hover) {
         if (server->pointer_grab && server->pointer_grab->explicit_pointer_grab &&
             server->cursor_name && !strcmp(server->cursor_name, "none")) {
+            /* Warp-based games consume core motion instead of XI_RawMotion.
+             * Use the same deltas before confinement on both paths. */
             raw_x *= server->capture_scale;
             raw_y *= server->capture_scale;
+            dx = rel_x = raw_x;
+            dy = rel_y = raw_y;
         }
         x12_x11_relative_motion(server->x11, time, rel_x, rel_y, raw_x, raw_y);
     }
@@ -616,6 +617,9 @@ static void frame(struct wl_listener *listener, void *data)
     (void)data;
     struct x12_server *server = wl_container_of(listener, server, frame);
     wlr_seat_pointer_notify_frame(server->seat);
+    x12_x11_flush_input(server->x11);
+    struct wlr_seat_client *target = server->seat->pointer_state.focused_client;
+    if (target) wl_client_flush(target->client);
 }
 
 static void request_cursor(struct wl_listener *listener, void *data)
@@ -648,15 +652,14 @@ static int repeat_x11_key(void *data)
     uint32_t time = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
     deliver_input_event(server->focused, X12_KEYBOARD_KEY, time, keyboard->repeat_key, false, true);
     deliver_input_event(server->focused, X12_KEYBOARD_KEY, time, keyboard->repeat_key, true, true);
+    x12_x11_flush_input(server->x11);
     wl_event_source_timer_update(keyboard->repeat_timer, 40);
     return 0;
 }
 
-static void key(struct wl_listener *listener, void *data)
+static void dispatch_key(struct x12_keyboard *keyboard, struct wlr_keyboard_key_event *event)
 {
-    struct x12_keyboard *keyboard = wl_container_of(listener, keyboard, key);
     x12_screen_saver_set(keyboard->server, false);
-    struct wlr_keyboard_key_event *event = data;
     bool pressed = event->state == WL_KEYBOARD_KEY_STATE_PRESSED;
     uint32_t code = event->keycode;
     if (keyboard->repeat_timer && code == keyboard->repeat_key)
@@ -734,6 +737,20 @@ static void key(struct wl_listener *listener, void *data)
                                  event->keycode, event->state);
 }
 
+static void flush_keyboard(struct x12_server *server)
+{
+    x12_x11_flush_input(server->x11);
+    struct wlr_seat_client *target = server->seat->keyboard_state.focused_client;
+    if (target) wl_client_flush(target->client);
+}
+
+static void key(struct wl_listener *listener, void *data)
+{
+    struct x12_keyboard *keyboard = wl_container_of(listener, keyboard, key);
+    dispatch_key(keyboard, data);
+    flush_keyboard(keyboard->server);
+}
+
 static void modifiers(struct wl_listener *listener, void *data)
 {
     (void)data;
@@ -752,6 +769,7 @@ static void modifiers(struct wl_listener *listener, void *data)
     wlr_seat_set_keyboard(keyboard->server->seat, keyboard->device);
     wlr_seat_keyboard_notify_modifiers(keyboard->server->seat, state);
     x12_x11_modifiers(keyboard->server->x11, state);
+    flush_keyboard(keyboard->server);
 }
 
 static void keyboard_destroy(struct wl_listener *listener, void *data)

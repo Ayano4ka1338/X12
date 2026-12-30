@@ -13,7 +13,7 @@ On Debian 13, install the dependencies and build with Meson.
 ```sh
 sudo apt install build-essential meson ninja-build pkg-config libwayland-dev \
   wayland-protocols libwlroots-0.18-dev libxkbcommon-dev libpixman-1-dev \
-  libdrm-dev libfreetype-dev x11proto-dev libvulkan-dev
+  libdrm-dev zlib1g-dev xfonts-base x11proto-dev libvulkan-dev
 meson setup build
 meson compile -C build
 ```

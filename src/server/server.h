@@ -26,6 +26,8 @@ struct x12_server {
     struct x12_window *layer_keyboard;
     struct wlr_scene_rect *screen_saver;
     struct wlr_output_layout *layout;
+    struct wlr_output_manager_v1 *output_manager;
+    struct wl_listener layout_changed, test_outputs, apply_outputs;
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_seat *seat;
     struct wlr_xdg_decoration_manager_v1 *decorations;
@@ -83,6 +85,9 @@ bool x12_layer_init(struct x12_server *server);
 void x12_output_get_workarea(struct x12_server *server, struct wlr_output *output,
                              struct wlr_box *box);
 void x12_output_set_workarea(struct wlr_output *output, const struct wlr_box *box);
-bool x12_wayland_attach_popup(struct wlr_scene_tree *parent, struct wlr_xdg_popup *popup);
+bool x12_wayland_attach_popup(struct x12_server *server, struct wlr_scene_tree *parent,
+                              struct wlr_xdg_popup *popup);
+struct wlr_box x12_popup_bounds(struct x12_server *server, double x, double y);
+void x12_fit_popup(struct wlr_box *box, const struct wlr_box *bounds);
 
 #endif

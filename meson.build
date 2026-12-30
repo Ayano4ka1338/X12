@@ -9,7 +9,7 @@ xkbcommon = dependency('xkbcommon')
 pixman = dependency('pixman-1')
 xproto = dependency('xproto')
 drm = dependency('libdrm')
-freetype = dependency('freetype2')
+zlib = dependency('zlib')
 threads = dependency('threads')
 vulkan = dependency('vulkan', required: false)
 scanner = find_program('wayland-scanner', native: true)
@@ -88,10 +88,13 @@ executable('x12',
   xdg_shell,
   constraints_header,
   c_args: [vulkan.found() ? '-DX12_VULKAN=1' : '-DX12_VULKAN=0', '-DWLR_USE_UNSTABLE', '-DX12_VERSION="@0@"'.format(meson.project_version())],
-  dependencies: [wayland_server, wayland_client, wlroots, xkbcommon, pixman, xproto, drm, freetype, threads, vulkan],
+  dependencies: [wayland_server, wayland_client, wlroots, xkbcommon, pixman, xproto, drm, zlib, threads, vulkan],
   install: true)
 
 install_data('startx12', 'tools/x12-portal', install_dir: get_option('bindir'), install_mode: 'rwxr-xr-x')
 
 gpu_probe = executable('detect-test', 'tests/detect.c', 'src/output/detect.c')
 test('GPU selection', find_program('sh'), args: [files('tests/detect.sh'), gpu_probe])
+
+font_test = executable('font-test', 'tests/font.c', 'src/x11/font.c', dependencies: zlib)
+test('X11 bitmap fonts', font_test)

@@ -143,7 +143,7 @@ struct x12_x11 {
     uint16_t width, height, mm_width, mm_height;
     uint32_t config_time, refresh;
     struct wl_event_source *listener, *abstract_listener, *visibility_idle;
-    struct wl_list clients, windows, root_properties, pixmaps, pending_pixels;
+    struct wl_list clients, windows, root_properties, pixmaps, pending_pixels, event_clients;
     struct x11_atoms atoms;
     struct clip_state *clips;
     struct x11_selection selections[64];
@@ -281,7 +281,7 @@ struct x11_segment {
 struct x11_client {
     struct x12_x11 *server;
     struct wl_event_source *source;
-    struct wl_list link;
+    struct wl_list link, event_link;
     int fd;
     unsigned slot;
     pid_t pid;
@@ -672,6 +672,10 @@ static void set_server_grab(struct x12_x11 *server, struct x11_client *owner)
 /* Release oversized GetImage storage once the socket has drained. */
 static void reset_output(struct x11_client *client)
 {
+    if (!wl_list_empty(&client->event_link)) {
+        wl_list_remove(&client->event_link);
+        wl_list_init(&client->event_link);
+    }
     if (client->output && client->output != client->initial_output) {
         client->server->image_reply_bytes -= client->output_capacity;
         free(client->output);
@@ -1027,7 +1031,10 @@ static uint8_t *queue_sized_event(struct x11_client *client, uint8_t type, size_
     memset(out, 0, size);
     out[0] = type;
     put16(client, out + 2, client->sequence);
-    wl_event_source_fd_update(client->source, WL_EVENT_WRITABLE);
+    if (wl_list_empty(&client->event_link)) {
+        wl_list_insert(&client->server->event_clients, &client->event_link);
+        wl_event_source_fd_update(client->source, WL_EVENT_WRITABLE);
+    }
     return out;
 }
 
@@ -2778,6 +2785,49 @@ static void position_client_frame(struct x11_window *window)
     close(fd);
 }
 
+static bool fit_menu(struct x11_window *window, int16_t *x, int16_t *y,
+                     unsigned width, unsigned height, unsigned border)
+{
+    struct x12_x11 *server = window->owner->server;
+    if (window->parent || !window->override_redirect || window->input_only ||
+        x12_export_ready(server->export)) return false;
+
+    /* Override-redirect also covers drag icons, panels and invisible helpers.
+     * Only move menu-like surfaces. Legacy popup shells use WM_TRANSIENT_FOR. */
+    struct x11_property *type = export_property(window, "_NET_WM_WINDOW_TYPE");
+    if (type && type->format == 32 && type->size >= 4) {
+        uint32_t atom;
+        size_t length;
+        memcpy(&atom, type->value, sizeof(atom));
+        const char *name = x11_atom_name(&server->atoms, atom, &length);
+        if (!name || (strcmp(name, "_NET_WM_WINDOW_TYPE_POPUP_MENU") &&
+                      strcmp(name, "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU") &&
+                      strcmp(name, "_NET_WM_WINDOW_TYPE_MENU") &&
+                      strcmp(name, "_NET_WM_WINDOW_TYPE_COMBO") &&
+                      strcmp(name, "_NET_WM_WINDOW_TYPE_TOOLTIP"))) return false;
+    } else if (!export_property(window, "WM_TRANSIENT_FOR")) {
+        return false;
+    }
+
+    struct wlr_box bounds = x12_popup_bounds(server->compositor, *x, *y);
+    struct wlr_box box = {*x, *y, width + 2 * border, height + 2 * border};
+    x12_fit_popup(&box, &bounds);
+    if (box.x == *x && box.y == *y) return false;
+    *x = box.x;
+    *y = box.y;
+    return true;
+}
+
+static void place_menu(struct x11_window *window)
+{
+    unsigned border = window->border_width;
+    if (!fit_menu(window, &window->x, &window->y, window->width, window->height, border))
+        return;
+    wlr_scene_node_set_position(&window->view.tree->node, window->x + (int)border,
+                                window->y + (int)border);
+    structure_event(window, ConfigureNotify);
+}
+
 static void window_request(struct x11_client *client, uint8_t opcode, uint32_t id)
 {
     struct x11_window *window = find_window(client->server, id);
@@ -2807,6 +2857,7 @@ static void window_request(struct x11_client *client, uint8_t opcode, uint32_t i
             send_structure(manager, window, MapRequest, window->parent ? window->parent->id : X11_ROOT);
             return;
         }
+        place_menu(window);
         window->mapped = true;
         initialize_window_background(window);
         bool nested_popup = !window->parent && window->override_redirect &&
@@ -2958,6 +3009,8 @@ static void configure_window(struct x11_client *client, size_t size)
         if (denied && x == window->x && y == window->y)
             structure_event(window, ConfigureNotify);
     }
+    bool adjusted = window->mapped && (mask & (CWX | CWY | CWWidth | CWHeight | CWBorderWidth)) &&
+        fit_menu(window, &x, &y, width, height, border);
     bool resized = width != window->width || height != window->height;
     bool moved = x != window->x || y != window->y;
     bool border_changed = border != window->border_width;
@@ -3016,7 +3069,7 @@ static void configure_window(struct x11_client *client, size_t size)
      * clipping against X11 ancestors. */
     if (resized || border_changed || (moved && window->parent))
         clip_window_scene(window, true);
-    if (resized || moved || border_changed || mask & CWStackMode)
+    if (adjusted || resized || moved || border_changed || mask & CWStackMode)
         structure_event(window, ConfigureNotify);
     if (resized && window->wayland && window->wayland->configure_size)
         window->wayland->configure_size(window->wayland, width, height);
@@ -3441,11 +3494,16 @@ static bool publish_pixels(struct x11_window *window, struct x12_pixels *pixels)
         0, 0, pixels->buffer.width, pixels->buffer.height});
 }
 
-static uint64_t monotonic_ms(void)
+static uint64_t monotonic_ns(void)
 {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+static uint64_t monotonic_ms(void)
+{
+    return monotonic_ns() / 1000000;
 }
 
 /* Keep the old drawable visible until the replacement buffer is populated. */
@@ -5934,6 +5992,9 @@ static void layout_changed(struct wl_listener *listener, void *data)
     struct x12_modes modes;
     x12_output_modes(server->compositor, &modes);
     uint32_t refresh = modes.count ? modes.items[modes.current].refresh : 60000;
+    struct x11_window *window;
+    wl_list_for_each(window, &server->windows, link)
+        if (window->mapped && window->override_redirect) place_menu(window);
     bool resized = box.width != server->width || box.height != server->height;
     if (box.width <= 0 || box.height <= 0 || box.width > UINT16_MAX ||
         box.height > UINT16_MAX || (!resized && refresh == server->refresh))
@@ -8665,28 +8726,48 @@ static int read_message(struct x11_client *client)
     return 1;
 }
 
+/* A short write keeps its place in the stream. Never read a new request
+ * into a client with a pending reply or destroy a client inside input dispatch. */
+static int drain_output(struct x11_client *client)
+{
+    while (client->output_sent < client->output_size) {
+        ssize_t n = send(client->fd, client->output + client->output_sent,
+                         client->output_size - client->output_sent, MSG_NOSIGNAL);
+        if (n > 0) client->output_sent += (size_t)n;
+        else if (n < 0 && errno == EINTR) continue;
+        else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+        else return -1;
+    }
+    reset_output(client);
+    return 1;
+}
+
+void x12_x11_flush_input(struct x12_x11 *server)
+{
+    if (!server) return;
+    struct x11_client *client, *next;
+    wl_list_for_each_safe(client, next, &server->event_clients, event_link) {
+        /* Leave slow readers and bulk replies to the writable callback. */
+        if (!client->source || client->closing || client->output_sent ||
+            client->output_size > 16384) continue;
+        if (drain_output(client) == 1) update_client_interest(client);
+    }
+}
+
 static int client_ready(int fd, uint32_t mask, void *data)
 {
+    (void)fd;
     struct x11_client *client = data;
     if ((mask & WL_EVENT_ERROR) ||
         (!client_requests_allowed(client) && (mask & WL_EVENT_HANGUP)))
         goto disconnect;
 
+    /* Yield between requests so one busy renderer cannot monopolize input. */
+    const uint64_t deadline = monotonic_ns() + 500000; /* 0.5 ms */
     for (unsigned processed = 0; processed < 32; ++processed) {
-        while (client->output_sent < client->output_size) {
-            ssize_t count = send(fd, client->output + client->output_sent,
-                                 client->output_size - client->output_sent,
-                                 MSG_NOSIGNAL);
-            if (count > 0) {
-                client->output_sent += (size_t)count;
-            } else if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                wl_event_source_fd_update(client->source, WL_EVENT_WRITABLE);
-                return 0;
-            } else if (count == 0 || errno != EINTR) {
-                goto disconnect;
-            }
-        }
-        reset_output(client);
+        int sent = drain_output(client);
+        if (sent < 0) goto disconnect;
+        if (!sent) break;
         if (!client_requests_allowed(client))
             break;
         if (client->closing)
@@ -8694,7 +8775,7 @@ static int client_ready(int fd, uint32_t mask, void *data)
         int result = read_message(client);
         if (result < 0 || (result == 0 && (mask & WL_EVENT_HANGUP)))
             goto disconnect;
-        if (result == 0)
+        if (result == 0 || monotonic_ns() >= deadline)
             break;
     }
     update_client_interest(client);
@@ -8741,6 +8822,7 @@ static int listener_ready(int fd, uint32_t mask, void *data)
         client->server = server;
         client->fd = client_fd;
         client->pid = peer.pid;
+        wl_list_init(&client->event_link);
         reset_output(client);
         while (server->slots[client->slot])
             client->slot++;
@@ -8773,6 +8855,7 @@ struct x12_x11 *x12_x11_create(struct x12_server *compositor)
     server->fd = server->abstract_fd = -1;
     server->display = -1;
     wl_list_init(&server->clients);
+    wl_list_init(&server->event_clients);
     wl_list_init(&server->windows);
     wl_list_init(&server->pending_pixels);
     wl_list_init(&server->root_properties);

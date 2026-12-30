@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "export.h"
+#include "../x11/server.h"
 #include "data-control-client-protocol.h"
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_seat.h>
@@ -212,9 +213,11 @@ static void input(struct x12_export *bridge, struct export_view *view, enum x12_
             break;
         }
     }
-    if (view)
+    if (view) {
         x12_x11_export_input(bridge->x11, view->id, kind, time, code, pressed,
                             x, y, bridge->mods, bridge->buttons);
+        x12_x11_flush_input(bridge->x11);
+    }
 }
 static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial,
                           struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y)

@@ -2,6 +2,7 @@
 // Run only on an isolated X12 display. The i3 test moves the pointer.
 #define _DEFAULT_SOURCE
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <X11/XKBlib.h>
 #include <X11/keysym.h>
 #include <X11/cursorfont.h>
@@ -189,6 +190,38 @@ static int popup_test(Display *d)
     return 0;
 }
 
+static int popup_bounds_test(Display *d)
+{
+    Window root = DefaultRootWindow(d);
+    int w = DisplayWidth(d, DefaultScreen(d)), h = DisplayHeight(d, DefaultScreen(d));
+    XSetWindowAttributes attrs = {.override_redirect = True};
+    Window menu = XCreateWindow(d, root, w - 5, h - 5, 120, 80, 2, CopyFromParent,
+                                InputOutput, CopyFromParent, CWOverrideRedirect, &attrs);
+    Atom type = XInternAtom(d, "_NET_WM_WINDOW_TYPE", False);
+    Atom popup = XInternAtom(d, "_NET_WM_WINDOW_TYPE_POPUP_MENU", False);
+    XChangeProperty(d, menu, type, XA_ATOM, 32, PropModeReplace, (unsigned char *)&popup, 1);
+    XMapWindow(d, menu);
+    XWindowAttributes actual;
+    if (!XGetWindowAttributes(d, menu, &actual) || actual.x != w - 124 || actual.y != h - 84)
+        return 31;
+    XMoveResizeWindow(d, menu, -30, -15, 150, 100);
+    if (!XGetWindowAttributes(d, menu, &actual) || actual.x || actual.y)
+        return 32;
+    XMoveWindow(d, menu, w - 150, h - 100);
+    if (!XGetWindowAttributes(d, menu, &actual) || actual.x != w - 154 || actual.y != h - 104)
+        return 33;
+    XUnmapWindow(d, menu);
+    Atom drag = XInternAtom(d, "_NET_WM_WINDOW_TYPE_DND", False);
+    XChangeProperty(d, menu, type, XA_ATOM, 32, PropModeReplace, (unsigned char *)&drag, 1);
+    XMoveWindow(d, menu, -20, -10);
+    XMapWindow(d, menu);
+    if (!XGetWindowAttributes(d, menu, &actual) || actual.x != -20 || actual.y != -10)
+        return 34;
+    XDestroyWindow(d, menu);
+    puts("Popup positioning, borders and drag icons OK");
+    return 0;
+}
+
 static int confinement_test(Display *d)
 {
     Window root = DefaultRootWindow(d), r, child;
@@ -298,6 +331,8 @@ int main(int argc, char **argv)
     status = i3 ? focus_test(d) : popup_test(d);
     if (!status)
         status = i3 ? frame_test(d) : image_test(d);
+    if (!i3 && !status)
+        status = popup_bounds_test(d);
     if (!i3 && !status)
         status = confinement_test(d);
     if (!i3 && !status)
