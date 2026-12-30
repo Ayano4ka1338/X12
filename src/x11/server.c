@@ -6,6 +6,7 @@
 #include "font.h"
 #include "properties.h"
 #include "../core/window.h"
+#include "../core/i3_ipc.h"
 #include "../output/modes.h"
 #include "../core/pixels.h"
 #include "../wayland/export.h"
@@ -2765,24 +2766,12 @@ static void position_client_frame(struct x11_window *window)
     if (!path || path->format != 8 || !path->size || path->size >= sizeof(addr.sun_path) ||
         path->value[0] != '/')
         return;
-    /* The path is a public root property. Verify the socket belongs to
-     * the actual redirect owner before sending an i3 IPC command. */
     memcpy(addr.sun_path, path->value, path->size);
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0)
-        return;
-    struct ucred peer;
-    socklen_t len = sizeof(peer);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
-        getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 &&
-        peer.pid == wm->pid && peer.uid == geteuid()) {
-        char packet[128] = "i3-ipc";
-        uint32_t bytes = snprintf(packet + 14, sizeof(packet) - 14,
-            "[id=%u] floating enable, border none", window->id);
-        memcpy(packet + 6, &bytes, 4);
-        window->positioned = send(fd, packet, 14 + bytes, MSG_NOSIGNAL) == 14 + bytes;
-    }
-    close(fd);
+    char command[80];
+    snprintf(command, sizeof(command), "[id=%u] floating enable, border none", window->id);
+    int fd = x12_i3_command(&addr, wm->pid, command);
+    window->positioned = fd >= 0;
+    if (fd >= 0) close(fd);
 }
 
 static bool fit_menu(struct x11_window *window, int16_t *x, int16_t *y,

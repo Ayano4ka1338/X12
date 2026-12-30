@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "export.h"
+#include "../core/i3_ipc.h"
 #include "../x11/server.h"
 #include "data-control-client-protocol.h"
 #include <wlr/types/wlr_data_device.h>
@@ -24,7 +25,8 @@
 struct x12_export {
     struct x12_x11 *x11;
     struct wl_event_source *timer;
-    struct wl_event_source *socket_source;
+    struct wl_event_source *socket_source, *ipc_source;
+    int ipc_fd;
     struct wl_event_loop *loop;
     struct wl_event_source *repeat_timer;
     struct xkb_keymap *keymap;
@@ -654,6 +656,37 @@ void x12_export_window(struct x12_export *bridge, uint32_t id, int width, int he
     schedule_draw(view);
 }
 
+/* Sway drops unread commands if it sees a hangup first. Keep the socket
+ * open until the reply is ready without blocking the input loop. */
+static int finish_ipc(int fd, uint32_t mask, void *data)
+{
+    (void)mask;
+    struct x12_export *bridge = data;
+    wl_event_source_remove(bridge->ipc_source);
+    bridge->ipc_source = NULL;
+    close(fd);
+    return 0;
+}
+
+/* A tray menu without a parent is sent by Qt as an unconstrained
+ * xdg_toplevel directly to Sway. Keep its natural size at the pointer.
+ * Match the menu title as well as the app ID to leave dialogs alone. */
+static void sway_tray_menu(struct x12_export *bridge, const char *runtime, pid_t pid)
+{
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    int n = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/sway-ipc.%u.%d.sock",
+                     runtime, (unsigned)getuid(), (int)pid);
+    if (n < 0 || (size_t)n >= sizeof(addr.sun_path)) return;
+    int fd = x12_i3_command(&addr, pid,
+        "for_window [app_id=\"^nm-tray$\" title=\"^nm-tray$\"] floating enable; "
+        "for_window [app_id=\"^nm-tray$\" title=\"^nm-tray$\"] border none; "
+        "for_window [app_id=\"^nm-tray$\" title=\"^nm-tray$\"] move position cursor");
+    if (fd < 0) return;
+    bridge->ipc_fd = fd;
+    bridge->ipc_source = wl_event_loop_add_fd(bridge->loop, fd, WL_EVENT_READABLE, finish_ipc, bridge);
+    if (!bridge->ipc_source) close(fd);
+}
+
 /* Only connect to a Wayland compositor in the process group started by X12.
  * A host compositor may have an identically numbered socket in the runtime directory. */
 static bool connect_session(struct x12_export *bridge)
@@ -679,6 +712,7 @@ static bool connect_session(struct x12_export *bridge)
             wl_display_disconnect(display);
             continue;
         }
+        sway_tray_menu(bridge, runtime, peer.pid);
         bridge->display = display;
         snprintf(bridge->socket_name, sizeof(bridge->socket_name), "%s", entry->d_name);
         bridge->registry = wl_display_get_registry(display);
@@ -823,6 +857,7 @@ bool x12_export_ready(const struct x12_export *bridge)
 void x12_export_destroy(struct x12_export *bridge)
 {
     if (!bridge) return;
+    if (bridge->ipc_source) finish_ipc(bridge->ipc_fd, 0, bridge);
     if (bridge->timer) wl_event_source_remove(bridge->timer);
     if (bridge->socket_source) wl_event_source_remove(bridge->socket_source);
     if (bridge->repeat_timer) wl_event_source_remove(bridge->repeat_timer);
