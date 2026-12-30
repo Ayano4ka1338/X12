@@ -1,4 +1,5 @@
 #include "nvidia.h"
+#include "damage.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -277,9 +278,29 @@ static bool initialize(struct x12_nvidia *nv, bool probe)
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
         .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE,
     };
-    if (!caps.maxImageCount || chain.minImageCount < caps.maxImageCount)
-        chain.minImageCount++;
-    TRY(vkCreateSwapchainKHR(nv->device, &chain, NULL, &nv->chain));
+    /* Prefer replacing a queued frame over building up a FIFO of old input. */
+    uint32_t mode_count = 0;
+    if (vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, nv->surface, &mode_count, NULL)
+            == VK_SUCCESS && mode_count) {
+        VkPresentModeKHR *modes = calloc(mode_count, sizeof(*modes));
+        if (modes && vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, nv->surface,
+                &mode_count, modes) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < mode_count; ++i)
+                if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR)
+                    chain.presentMode = modes[i];
+        }
+        free(modes);
+    }
+    if (chain.presentMode == VK_PRESENT_MODE_MAILBOX_KHR) {
+        if (!caps.maxImageCount || chain.minImageCount < caps.maxImageCount)
+            chain.minImageCount++;
+        if (vkCreateSwapchainKHR(nv->device, &chain, NULL, &nv->chain) != VK_SUCCESS) {
+            chain.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+            chain.minImageCount = caps.minImageCount;
+        }
+    }
+    if (chain.presentMode == VK_PRESENT_MODE_FIFO_KHR)
+        TRY(vkCreateSwapchainKHR(nv->device, &chain, NULL, &nv->chain));
     TRY(vkGetSwapchainImagesKHR(nv->device, nv->chain, &nv->count, NULL));
     nv->images = calloc(nv->count, sizeof(*nv->images));
     if (!nv->images)
@@ -302,8 +323,11 @@ struct x12_nvidia *x12_nvidia_open(bool probe, struct x12_modes *modes)
     return nv;
 }
 
-bool x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride)
+bool x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
+                        const pixman_region32_t *damage)
 {
+    /* Keep staging current even when image acquisition times out. */
+    x12_copy_damage(nv->mapped, (size_t)nv->extent.width * 4, pixels, stride, damage);
     uint32_t index;
     VkResult r = vkAcquireNextImageKHR(nv->device, nv->chain, 50000000,
                                         VK_NULL_HANDLE, nv->ready, &index);
@@ -313,9 +337,6 @@ bool x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride
         return false;
     TRY(vkWaitForFences(nv->device, 1, &nv->ready, VK_TRUE, UINT64_MAX));
     TRY(vkResetFences(nv->device, 1, &nv->ready));
-    size_t row = (size_t)nv->extent.width * 4;
-    for (uint32_t y = 0; y < nv->extent.height; y++)
-        memcpy((uint8_t *)nv->mapped + y * row, (const uint8_t *)pixels + y * stride, row);
 
     VkCommandBuffer cmd = nv->cmd;
     VkCommandBufferBeginInfo begin = {
@@ -370,9 +391,10 @@ struct x12_nvidia *x12_nvidia_open(bool probe, struct x12_modes *modes)
     return NULL;
 }
 void x12_nvidia_close(struct x12_nvidia *nv) { (void)nv; }
-bool x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride)
+bool x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
+                        const pixman_region32_t *damage)
 {
-    (void)nv; (void)pixels; (void)stride;
+    (void)nv; (void)pixels; (void)stride; (void)damage;
     return false;
 }
 #endif

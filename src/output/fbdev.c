@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fbdev.h"
+#include "damage.h"
 #include "nvidia.h"
 #include "../server/server.h"
 #include <drm_fourcc.h>
@@ -41,6 +42,7 @@ struct x12_fbdev {
     pixman_image_t *back_image;
     uint32_t *shadow;
     pixman_image_t *pending_frame, *worker_frame;
+    pixman_region32_t pending_damage, worker_damage;
     pthread_mutex_t lock;
     pthread_cond_t ready;
     pthread_t worker;
@@ -115,14 +117,15 @@ static bool frame_is_current(struct x12_fbdev *fbdev, uint64_t generation)
     return current;
 }
 
-static void present_frame(struct x12_fbdev *fbdev, uint64_t generation)
+static void present_frame(struct x12_fbdev *fbdev, uint64_t generation,
+                          const pixman_region32_t *upload)
 {
     pixman_image_t *source = fbdev->worker_frame;
     if (!frame_is_current(fbdev, generation))
         return;
     if (fbdev->nvidia) {
         if (!x12_nvidia_present(fbdev->nv, pixman_image_get_data(source),
-                                pixman_image_get_stride(source)))
+                                pixman_image_get_stride(source), upload))
             eventfd_write(fbdev->error_fd, 1);
         return;
     }
@@ -170,9 +173,18 @@ static void *present_frames(void *data)
             pthread_cond_wait(&fbdev->ready, &fbdev->lock);
             continue;
         }
+        /* The staging buffer matches the last worker snapshot. Keep its
+         * damage stable while new commits update both snapshot regions. */
+        pixman_region32_t upload;
+        pixman_region32_init(&upload);
+        if (fbdev->nvidia)
+            pixman_region32_copy(&upload, &fbdev->worker_damage);
         pixman_image_t *next = fbdev->pending_frame;
         fbdev->pending_frame = fbdev->worker_frame;
         fbdev->worker_frame = next;
+        pixman_region32_t damage = fbdev->pending_damage;
+        fbdev->pending_damage = fbdev->worker_damage;
+        fbdev->worker_damage = damage;
         fbdev->pending = false;
         uint64_t generation = fbdev->session_generation;
         pthread_mutex_unlock(&fbdev->lock);
@@ -180,7 +192,8 @@ static void *present_frames(void *data)
         if (generation != previous_generation)
             fbdev->shadow_valid = false;
         previous_generation = generation;
-        present_frame(fbdev, generation);
+        present_frame(fbdev, generation, &upload);
+        pixman_region32_fini(&upload);
 
         pthread_mutex_lock(&fbdev->lock);
     }
@@ -219,6 +232,8 @@ static void stop_presenter(struct x12_fbdev *fbdev)
         pthread_cond_signal(&fbdev->ready);
         pthread_mutex_unlock(&fbdev->lock);
         pthread_join(fbdev->worker, NULL);
+        pixman_region32_fini(&fbdev->pending_damage);
+        pixman_region32_fini(&fbdev->worker_damage);
         pthread_cond_destroy(&fbdev->ready);
         pthread_mutex_destroy(&fbdev->lock);
     }
@@ -376,8 +391,20 @@ static void commit(struct wl_listener *listener, void *data)
         pthread_mutex_lock(&fbdev->lock);
         uint8_t *target = (uint8_t *)pixman_image_get_data(fbdev->pending_frame);
         const uint8_t *source = pixels;
-        for (int y = 0; y < buffer->height; ++y)
-            memcpy(target + y * row_bytes, source + y * stride, row_bytes);
+        /* Each snapshot may skip different commits while presentation blocks. */
+        pixman_region32_t *regions[] = {&fbdev->pending_damage, &fbdev->worker_damage};
+        for (unsigned i = 0; i < 2; ++i) {
+            if (event->state->committed & WLR_OUTPUT_STATE_DAMAGE) {
+                pixman_region32_union(regions[i], regions[i], &event->state->damage);
+                pixman_region32_intersect_rect(regions[i], regions[i], 0, 0,
+                                               buffer->width, buffer->height);
+            } else {
+                pixman_region32_union_rect(regions[i], regions[i], 0, 0,
+                                           buffer->width, buffer->height);
+            }
+        }
+        x12_copy_damage(target, row_bytes, source, stride, &fbdev->pending_damage);
+        pixman_region32_clear(&fbdev->pending_damage);
         fbdev->pending = true;
         pthread_cond_signal(&fbdev->ready);
         pthread_mutex_unlock(&fbdev->lock);
@@ -404,6 +431,8 @@ static bool start_presenter(struct x12_fbdev *fbdev)
         pthread_mutex_destroy(&fbdev->lock);
         return false;
     }
+    pixman_region32_init_rect(&fbdev->pending_damage, 0, 0, width, height);
+    pixman_region32_init_rect(&fbdev->worker_damage, 0, 0, width, height);
     fbdev->worker_started = true;
     return true;
 }

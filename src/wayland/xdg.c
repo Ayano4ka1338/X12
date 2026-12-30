@@ -28,7 +28,7 @@ struct x12_toplevel {
     uint32_t bridge_serial;
     int bridge_width, bridge_height;
     int fitted_width, fitted_height;
-    bool covers_output, nested_output;
+    bool covers_output;
     int normal_x, normal_y;
 };
 
@@ -272,8 +272,10 @@ static void map(struct wl_listener *listener, void *data)
         geometry.width, geometry.height, view->xdg->title, view->xdg->app_id,
         server_decorated(view));
     wlr_scene_node_set_enabled(&view->window.tree->node, true);
-    if (!bridged)
+    if (!bridged) {
         x12_window_focus(&view->window);
+        x12_pointer_recheck(view->window.server, 0);
+    }
 }
 
 static void update_bridge_surface(struct x12_toplevel *view, bool fit)
@@ -332,6 +334,8 @@ static void unmap(struct wl_listener *listener, void *data)
     struct x12_toplevel *view = wl_container_of(listener, view, unmap);
     x12_window_hide(&view->window);
     x12_x11_unbridge_window(&view->window);
+    /* Restore pointer focus to the uncovered surface before the next click. */
+    x12_pointer_recheck(view->window.server, 0);
     view->bridge_serial = 0;
     view->fitted_width = view->fitted_height = 0;
     if (view->bridge_fit_timer)
@@ -349,7 +353,7 @@ static struct wlr_box output_box(struct x12_toplevel *view)
     if (!output)
         output = wlr_output_layout_get_center_output(layout);
     struct wlr_box box = {0};
-    if (output && !view->nested_output && !view->xdg->requested.fullscreen &&
+    if (output && !view->window.nested_output && !view->xdg->requested.fullscreen &&
         view->xdg->requested.maximized)
         x12_output_get_workarea(view->window.server, output, &box);
     else
@@ -364,7 +368,7 @@ static void configure_toplevel(struct x12_toplevel *view)
         return;
 
     struct wlr_box box = output_box(view);
-    bool fullscreen = (view->nested_output || xdg->requested.fullscreen) && box.width && box.height;
+    bool fullscreen = (view->window.nested_output || xdg->requested.fullscreen) && box.width && box.height;
     bool maximized = !fullscreen && xdg->requested.maximized && box.width && box.height;
     wlr_xdg_toplevel_set_fullscreen(xdg, fullscreen);
     wlr_xdg_toplevel_set_maximized(xdg, maximized);
@@ -390,7 +394,7 @@ static void layout_change(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_toplevel *view = wl_container_of(listener, view, layout_change);
-    if (view->nested_output || view->xdg->requested.fullscreen || view->xdg->requested.maximized)
+    if (view->window.nested_output || view->xdg->requested.fullscreen || view->xdg->requested.maximized)
         configure_toplevel(view);
 }
 
@@ -402,18 +406,32 @@ static void workarea_change(struct wl_listener *listener, void *data)
         configure_toplevel(view);
 }
 
+static void configure_decoration(struct x12_server *server,
+                                 struct wlr_xdg_toplevel_decoration_v1 *decoration)
+{
+    wlr_xdg_toplevel_decoration_v1_set_mode(decoration,
+        x12_x11_has_wm(server->x11) ? WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE :
+                                     WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+}
+
 static void commit(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_toplevel *view = wl_container_of(listener, view, commit);
     struct wlr_xdg_toplevel *xdg = view->xdg;
     if (xdg->base->initial_commit) {
+        struct x12_server *server = view->window.server;
+        struct wlr_xdg_toplevel_decoration_v1 *decoration;
+        wl_list_for_each(decoration, &server->decorations->decorations, link) {
+            if (decoration->toplevel == xdg)
+                configure_decoration(server, decoration);
+        }
         /* The private parent display is reserved for the nested compositor.
          * Fill the output rather than leaving its desktop in a floating window. */
         const char *private_socket = getenv("X12_PARENT_SOCKET");
         if (private_socket && *private_socket && xdg->app_id &&
             (!strcmp(xdg->app_id, "wlroots") || !strcmp(xdg->app_id, "sway")))
-            view->nested_output = true;
+            view->window.nested_output = true;
         struct wlr_box box = output_box(view);
         wlr_xdg_toplevel_set_bounds(xdg, box.width, box.height);
         wlr_xdg_toplevel_set_wm_capabilities(xdg,
@@ -460,6 +478,8 @@ static void commit(struct wl_listener *listener, void *data)
             view->resize_edges = 0;
         }
     }
+    if (covers != view->covers_output && view->window.surface->mapped)
+        x12_pointer_recheck(view->window.server, 0);
     view->covers_output = covers;
 }
 
@@ -529,9 +549,9 @@ static void new_decoration(struct wl_listener *listener, void *data)
 {
     struct x12_server *server = wl_container_of(listener, server, new_decoration);
     struct wlr_xdg_toplevel_decoration_v1 *decoration = data;
-    wlr_xdg_toplevel_decoration_v1_set_mode(decoration,
-        x12_x11_has_wm(server->x11) ? WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE :
-                                     WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+    /* An initial configure is legal only after the first surface commit. */
+    if (decoration->toplevel->base->initialized)
+        configure_decoration(server, decoration);
 }
 
 static void new_toplevel(struct wl_listener *listener, void *data)

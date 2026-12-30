@@ -6,6 +6,7 @@
 
 struct x12_pixels {
     struct wlr_buffer buffer;
+    uint32_t format;
     uint32_t data[];
 };
 

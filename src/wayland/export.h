@@ -6,10 +6,11 @@
 #include "../core/input_event.h"
 
 struct x12_x11;
+struct wlr_seat;
 struct x12_export;
 struct wl_event_loop;
 
-struct x12_export *x12_export_create(struct x12_x11 *x11, struct wl_event_loop *loop, pid_t session_pid);
+struct x12_export *x12_export_create(struct x12_x11 *x11, struct wl_event_loop *loop, struct wlr_seat *local, pid_t session_pid);
 const char *x12_export_display(const struct x12_export *bridge);
 bool x12_export_ready(const struct x12_export *bridge);
 void x12_export_reset_input(struct x12_export *bridge);

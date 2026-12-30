@@ -7,6 +7,7 @@
 #include <wlr/types/wlr_scene.h>
 
 struct wlr_xdg_popup;
+struct xkb_keymap;
 
 struct x12_server {
     struct wl_display *display;
@@ -30,6 +31,16 @@ struct x12_server {
     struct wlr_xdg_decoration_manager_v1 *decorations;
     struct wlr_server_decoration_manager *legacy_decorations;
     struct wlr_cursor *cursor;
+    struct wlr_surface *cursor_surface;
+    struct wl_listener cursor_surface_destroy;
+    struct wlr_relative_pointer_manager_v1 *relative_pointer;
+    struct wlr_pointer_constraints_v1 *constraints;
+    struct wlr_pointer_constraint_v1 *constraint;
+    struct wl_listener new_constraint, pointer_focus, constraint_keyboard_focus;
+    struct wl_listener constraint_destroy, constraint_region;
+    struct wlr_input_device *absolute_device;
+    double absolute_x, absolute_y;
+    double capture_scale;
     struct wlr_xcursor_manager *cursor_manager;
     struct x12_window *focused, *pointer_grab, *keyboard_grab, *pointer_hover;
     unsigned pointer_grab_buttons;
@@ -59,9 +70,13 @@ void x12_terminal_reap(struct x12_server *server);
 bool x12_terminal_open(struct x12_server *server);
 void x12_terminal_finish(struct x12_server *server);
 
+uint32_t *x12_output_capture(struct x12_server *server, struct wlr_box area);
 void x12_output_repaint(struct wlr_output *output);
 bool x12_output_init(struct x12_server *server);
+bool x12_input_set_keymap(struct x12_server *server, struct xkb_keymap *map);
 bool x12_input_init(struct x12_server *server);
+void x12_pointer_recheck(struct x12_server *server, uint32_t time);
+void x12_update_cursor(struct x12_server *server);
 void x12_pointer_motion(struct x12_server *server, uint32_t time);
 bool x12_wayland_init(struct x12_server *server);
 bool x12_layer_init(struct x12_server *server);

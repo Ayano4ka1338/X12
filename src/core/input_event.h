@@ -16,7 +16,9 @@ struct x12_input_event {
     enum x12_input_kind kind;
     uint32_t time, code;
     uint32_t modifiers;
-    bool pressed;
+    uint32_t crossing_child;
+    uint8_t crossing_detail;
+    bool pressed, repeat;
     bool forwarded;
     double root_x, root_y;
     unsigned buttons;

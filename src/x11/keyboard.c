@@ -1,6 +1,7 @@
 #include "keyboard.h"
 
 #include <string.h>
+#include <stdio.h>
 
 void x11_keysyms(struct xkb_keymap *keymap, uint8_t keycode,
                  uint32_t symbols[X11_KEYSYMS_PER_KEY])
@@ -50,4 +51,37 @@ int x11_modifier_map(struct xkb_keymap *keymap, struct x11_modifier_map *map)
     }
     xkb_state_unref(state);
     return 0;
+}
+
+/* GetKbdByName contains six counted strings, not a keymap source file.
+ * Accept component expressions only, never raw XKB syntax or file paths. */
+struct xkb_keymap *x11_compile_components(const uint8_t *data, size_t size)
+{
+    char parts[6][256];
+    const char *allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "0123456789_+-().:|";
+    for (unsigned i = 0; i < 6; i++) {
+        if (!size || data[0] >= size) return NULL;
+        unsigned n = *data++;
+        memcpy(parts[i], data, n);
+        parts[i][n] = 0;
+        if (strspn(parts[i], allowed) != n) return NULL;
+        data += n;
+        size -= n + 1;
+    }
+    if (size > 3 || parts[0][0] || !parts[1][0] || !parts[2][0] ||
+        !parts[3][0] || !parts[4][0]) return NULL;
+    char source[1280];
+    int length = snprintf(source, sizeof(source),
+        "xkb_keymap { xkb_keycodes { include \"%s\" }; "
+        "xkb_types { include \"%s\" }; xkb_compatibility { include \"%s\" }; "
+        "xkb_symbols { include \"%s\" }; };",
+        parts[1], parts[2], parts[3], parts[4]);
+    if (length < 0 || (size_t)length >= sizeof(source)) return NULL;
+    struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!ctx) return NULL;
+    struct xkb_keymap *map = xkb_keymap_new_from_string(ctx, source,
+        XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    xkb_context_unref(ctx);
+    return map;
 }

@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #include "export.h"
+#include "data-control-client-protocol.h"
+#include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_seat.h>
 #include "xdg-decoration-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #include <wayland-client.h>
@@ -35,6 +38,13 @@ struct x12_export {
     struct xdg_wm_base *shell;
     struct zxdg_decoration_manager_v1 *decoration_manager;
     struct wl_seat *seat;
+    struct wlr_seat *local;
+    struct wl_listener local_change;
+    struct zwlr_data_control_manager_v1 *control;
+    struct zwlr_data_control_device_v1 *device;
+    struct zwlr_data_control_source_v1 *outgoing;
+    char marker[64];
+    bool importing;
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
     struct wl_list views, retired_buffers;
@@ -375,6 +385,8 @@ static void seat_caps(void *data, struct wl_seat *seat, uint32_t caps)
 static void seat_name(void *data, struct wl_seat *seat, const char *name)
 { (void)data; (void)seat; (void)name; }
 static const struct wl_seat_listener seat_listener = {.capabilities = seat_caps, .name = seat_name};
+#include "clipboard.inc"
+
 static void registry_global(void *data, struct wl_registry *registry, uint32_t name, const char *interface, uint32_t version)
 {
     struct x12_export *bridge = data;
@@ -390,7 +402,10 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     } else if (!strcmp(interface, "wl_seat") && !bridge->seat) {
         bridge->seat = wl_registry_bind(registry, name, &wl_seat_interface, version < 4 ? version : 4);
         wl_seat_add_listener(bridge->seat, &seat_listener, bridge);
+    } else if (!strcmp(interface, zwlr_data_control_manager_v1_interface.name) && !bridge->control) {
+        bridge->control = wl_registry_bind(registry, name, &zwlr_data_control_manager_v1_interface, 1);
     }
+    nested_clipboard_init(bridge);
 }
 static void registry_remove(void *data, struct wl_registry *registry, uint32_t name)
 { (void)data; (void)registry; (void)name; }
@@ -778,10 +793,11 @@ void x12_export_schedule(struct x12_export *bridge)
         bridge->update_scheduled = wl_event_source_timer_update(bridge->timer, 1) == 0;
 }
 
-struct x12_export *x12_export_create(struct x12_x11 *x11, struct wl_event_loop *loop, pid_t session_pid)
+struct x12_export *x12_export_create(struct x12_x11 *x11, struct wl_event_loop *loop, struct wlr_seat *local, pid_t session_pid)
 {
     if (session_pid <= 0) return NULL;
     struct x12_export *bridge = calloc(1, sizeof(*bridge)); if (!bridge) return NULL;
+    bridge->local = local;
     bridge->x11 = x11; bridge->session_pid = session_pid;
     bridge->loop = loop;
     wl_list_init(&bridge->views); wl_list_init(&bridge->retired_buffers);
@@ -814,6 +830,8 @@ void x12_export_destroy(struct x12_export *bridge)
     wl_list_for_each_safe(buffer, next_buffer, &bridge->retired_buffers, link) destroy_buffer(buffer);
     if (bridge->keyboard) wl_keyboard_destroy(bridge->keyboard);
     if (bridge->pointer) wl_pointer_destroy(bridge->pointer);
+    nested_finished(bridge, bridge->device);
+    if (bridge->control) zwlr_data_control_manager_v1_destroy(bridge->control);
     if (bridge->seat) wl_seat_destroy(bridge->seat);
     if (bridge->decoration_manager)
         zxdg_decoration_manager_v1_destroy(bridge->decoration_manager);

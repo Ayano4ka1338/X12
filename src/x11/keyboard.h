@@ -18,6 +18,7 @@ struct x11_modifier_map {
     unsigned width;
 };
 
+struct xkb_keymap *x11_compile_components(const uint8_t *data, size_t size);
 void x11_keysyms(struct xkb_keymap *keymap, uint8_t keycode,
                  uint32_t symbols[X11_KEYSYMS_PER_KEY]);
 int x11_modifier_map(struct xkb_keymap *keymap, struct x11_modifier_map *map);

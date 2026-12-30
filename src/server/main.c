@@ -250,17 +250,30 @@ static int session_exited(int signal_number, void *data)
 }
 
 static bool start_session(struct startup_session *session, const char *command,
-                          const char *socket, struct x12_x11 *x11)
+                          const char *socket, struct x12_x11 *x11, bool nested)
 {
-    char wayland[128], display[32], native_display[48];
+    char wayland[128], native_wayland[128], display[32], native_display[48];
     snprintf(wayland, sizeof(wayland), "WAYLAND_DISPLAY=%s", socket);
+    snprintf(native_wayland, sizeof(native_wayland), "X12_WAYLAND_DISPLAY=%s", socket);
     snprintf(display, sizeof(display), "DISPLAY=:%d",
              x11 ? x12_x11_display_number(x11) : 0);
     snprintf(native_display, sizeof(native_display), "X12_NATIVE_DISPLAY=:%d", x11 ? x12_x11_display_number(x11) : 0);
-    char *args[] = {"env", "-u", "WAYLAND_SOCKET", "-u", "DISPLAY", "-u", "X12_PARENT_SOCKET", wayland,
-                    x11 ? display : "XDG_SESSION_TYPE=wayland",
-                    x11 ? native_display : "X12_NATIVE_DISPLAY=",
-                    "sh", "-c", (char *)command, NULL};
+    char *args[18] = {"env", "-u", "WAYLAND_SOCKET", "-u", "DISPLAY",
+                      "-u", "X12_PARENT_SOCKET", "-u", "X12_WAYLAND_DISPLAY"};
+    size_t argc = 9;
+    args[argc++] = wayland;
+    if (x11) {
+        args[argc++] = display;
+        args[argc++] = native_display;
+        if (!nested)
+            args[argc++] = native_wayland;
+    } else {
+        args[argc++] = "XDG_SESSION_TYPE=wayland";
+    }
+    args[argc++] = "sh";
+    args[argc++] = "-c";
+    args[argc++] = (char *)command;
+    args[argc] = NULL;
     int error = x12_spawn_session_program(&session->pid, args);
     if (error != 0) {
         fprintf(stderr, "x12: could not start session: %s\n", strerror(error));
@@ -644,7 +657,7 @@ int main(int argc, char **argv)
     if (x11)
         printf("DISPLAY=:%d\n", x12_x11_display_number(x11));
     fflush(stdout);
-    if (session_command && !start_session(&startup, session_command, socket, x11))
+    if (session_command && !start_session(&startup, session_command, socket, x11, nested_wayland))
         goto cleanup;
     if (nested_wayland && !x12_x11_export_session(x11, startup.pid))
         goto cleanup;

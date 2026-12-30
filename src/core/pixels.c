@@ -17,7 +17,7 @@ static bool begin_access(struct wlr_buffer *buffer, uint32_t flags,
         return false;
     struct x12_pixels *pixels = wl_container_of(buffer, pixels, buffer);
     *data = pixels->data;
-    *format = DRM_FORMAT_XRGB8888;
+    *format = pixels->format;
     *stride = (size_t)buffer->width * sizeof(*pixels->data);
     return true;
 }
@@ -44,6 +44,7 @@ struct x12_pixels *x12_pixels_create(int width, int height)
     if (!pixels)
         return NULL;
 
+    pixels->format = DRM_FORMAT_XRGB8888;
     wlr_buffer_init(&pixels->buffer, &impl, width, height);
     return pixels;
 }

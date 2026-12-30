@@ -2,6 +2,38 @@
 #include <GL/glx.h>
 #include <stdio.h>
 
+static int offscreen(Display *d)
+{
+    const int attrs[] = {GLX_DRAWABLE_TYPE, GLX_PBUFFER_BIT,
+        GLX_RENDER_TYPE, GLX_RGBA_BIT, GLX_DOUBLEBUFFER, False,
+        GLX_RED_SIZE, 1, GLX_GREEN_SIZE, 1, GLX_BLUE_SIZE, 1, None};
+    int count = 0;
+    GLXFBConfig *configs = glXChooseFBConfig(d, DefaultScreen(d), attrs, &count);
+    if (!configs || !count) return 7;
+    const int size[] = {GLX_PBUFFER_WIDTH, 32, GLX_PBUFFER_HEIGHT, 16, None};
+    GLXPbuffer pb = glXCreatePbuffer(d, configs[0], size);
+    GLXContext ctx = glXCreateNewContext(d, configs[0], GLX_RGBA_TYPE, NULL, True);
+    XFree(configs);
+    if (!pb || !ctx || !glXMakeContextCurrent(d, pb, pb, ctx)) return 8;
+    unsigned width = 0, height = 0;
+    glXQueryDrawable(d, pb, GLX_WIDTH, &width);
+    glXQueryDrawable(d, pb, GLX_HEIGHT, &height);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    unsigned char pixel[4] = {0};
+    glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    if (width != 32 || height != 16 || pixel[0] || pixel[1] || pixel[2] != 255) {
+        fprintf(stderr, "Pbuffer %ux%u RGB %d %d %d\n", width, height, pixel[0], pixel[1], pixel[2]);
+        return 9;
+    }
+    glXMakeContextCurrent(d, None, None, NULL);
+    glXDestroyContext(d, ctx);
+    glXDestroyPbuffer(d, pb);
+    XSync(d, False);
+    puts("Single-buffered GLX pbuffer OK");
+    return 0;
+}
+
 int main(void)
 {
     Display *d = XOpenDisplay(NULL);
@@ -40,7 +72,9 @@ int main(void)
     glXDestroyContext(d, ctx);
     XDestroyWindow(d, w);
     XFree(v);
+    int status = offscreen(d);
     XCloseDisplay(d);
+    if (status) return status;
     puts("GLX OK");
     return 0;
 }

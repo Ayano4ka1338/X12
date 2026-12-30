@@ -1,0 +1,158 @@
+#!/usr/bin/python3
+"""Session-local desktop portals for X12."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+NAME = "org.freedesktop.impl.portal.desktop.x12"
+INTERFACE = "org.freedesktop.impl.portal.Screenshot"
+
+
+def documents(address):
+    """Connect the session's desktop portal to the per-user document store."""
+    from gi.repository import Gio, GLib
+
+    name = "org.freedesktop.portal.Documents"
+    path = "/org/freedesktop/portal/documents"
+    flags = Gio.DBusConnectionFlags
+    host = Gio.DBusConnection.new_for_address_sync(
+        address, flags.AUTHENTICATION_CLIENT | flags.MESSAGE_BUS_CONNECTION, None, None)
+    local = Gio.bus_get_sync(Gio.BusType.SESSION)
+    xml, = host.call_sync(name, path, "org.freedesktop.DBus.Introspectable", "Introspect",
+                          None, None, 0, 5000).unpack()
+    interface = Gio.DBusNodeInfo.new_for_xml(xml).lookup_interface(name)
+    version = host.call_sync(name, path, "org.freedesktop.DBus.Properties", "Get",
+                             GLib.Variant("(ss)", (name, "version")), None, 0, 5000)
+    version = version.get_child_value(0).get_variant()
+
+    def desktop_portal(sender):
+        def query(method, arg):
+            return local.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                   "org.freedesktop.DBus", method,
+                                   GLib.Variant("(s)", (arg,)), None, 0, 3000).unpack()[0]
+
+        if sender != query("GetNameOwner", "org.freedesktop.portal.Desktop"):
+            return False
+        pid = query("GetConnectionUnixProcessID", sender)
+        return any(os.path.exists(binary) and os.path.samefile(f"/proc/{pid}/exe", binary)
+                   for binary in ("/usr/libexec/xdg-desktop-portal", "/usr/lib/xdg-desktop-portal"))
+
+    def forward(conn, sender, obj, iface, method, args, invocation):
+        # The user bus sees our credentials. Never forward a sandbox's own
+        # document requests with the privileges of a desktop portal.
+        try:
+            if method != "GetMountPoint" and not desktop_portal(sender):
+                invocation.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied",
+                                             "Only the desktop portal may export documents")
+                return
+            fds = invocation.get_message().get_unix_fd_list()
+            result, out_fds = host.call_with_unix_fd_list_sync(
+                name, path, name, method, args, None, 0, 15000, fds)
+            invocation.return_value_with_unix_fd_list(result, out_fds)
+        except (GLib.Error, OSError) as exc:
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.Failed", str(exc))
+
+    local.register_object(path, interface, forward, lambda *args: version, None)
+    loop = GLib.MainLoop()
+    Gio.bus_own_name_on_connection(local, name, Gio.BusNameOwnerFlags.NONE,
+                                   None, lambda *_: loop.quit())
+    loop.run()
+
+
+def session(command):
+    # Keep registration private to this bus, including for uninstalled builds.
+    with tempfile.TemporaryDirectory(prefix="x12-", dir=os.environ["XDG_RUNTIME_DIR"]) as tmp:
+        root = Path(tmp)
+        services = root / "dbus-1/services"
+        services.mkdir(parents=True)
+        executable = str(Path(__file__).resolve()).replace("\\", "\\\\").replace('"', '\\"')
+        # A second document portal cannot mount over another session's FUSE
+        # filesystem. Keep display-dependent services on the new bus.
+        runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+        address = os.getenv("DBUS_SESSION_BUS_ADDRESS")
+        if not address and (runtime / "bus").is_socket():
+            address = "unix:path=" + str(runtime / "bus")
+        if address and (runtime / "doc").is_mount():
+            (root / "user-bus").write_text(address)
+            (services / "org.freedesktop.portal.Documents.service").write_text(
+                "[D-BUS Service]\nName=org.freedesktop.portal.Documents\n"
+                f'Exec="{executable}" --documents "{root}/user-bus"\n')
+        (services / (NAME + ".service")).write_text(
+            f'[D-BUS Service]\nName={NAME}\nExec="{executable}"\n')
+        config = root / "xdg-desktop-portal"
+        portals = config / "portals"
+        portals.mkdir(parents=True)
+        system = Path(os.getenv("XDG_DESKTOP_PORTAL_DIR", "/usr/share/xdg-desktop-portal/portals"))
+        for backend in system.glob("*.portal"):
+            if backend.name != "x12.portal":
+                (portals / backend.name).symlink_to(backend)
+        (portals / "x12.portal").write_text(
+            f"[portal]\nDBusName={NAME}\nInterfaces={INTERFACE};\nUseIn=X12\n")
+        (config / "x12-portals.conf").write_text(
+            f"[preferred]\ndefault=*\n{INTERFACE}=x12;\n")
+        os.environ["XDG_DESKTOP_PORTAL_DIR"] = str(portals)
+        os.environ["XDG_DATA_DIRS"] = tmp + ":" + os.getenv("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+        # D-Bus services start outside the nested compositor. Background Qt
+        # clipboard owners have no input serial on the parent Wayland seat.
+        # Let these services use X11 selection ownership when available,
+        # preserving both user overrides and the desktop's native backend.
+        activation = os.environ.copy()
+        if (activation.get("X12_NATIVE_DISPLAY") and
+                activation.get("DISPLAY") == activation["X12_NATIVE_DISPLAY"] and
+                activation.get("XDG_SESSION_TYPE") == "wayland" and
+                "QT_QPA_PLATFORM" not in activation):
+            activation["QT_QPA_PLATFORM"] = "xcb;wayland"
+            command = ["env", "-u", "QT_QPA_PLATFORM", *command]
+        # A private bus must also isolate its activated services' local IPC.
+        # Qt derives shared memory and semaphore keys from files in TMPDIR.
+        # A singleton on another display must not claim this bus's activation.
+        with tempfile.TemporaryDirectory(prefix="x12-activation-") as ipc:
+            restore = (["env", "TMPDIR=" + activation["TMPDIR"]] if "TMPDIR" in activation
+                       else ["env", "-u", "TMPDIR"])
+            activation["TMPDIR"] = ipc
+            return subprocess.call(["dbus-run-session", "--", *restore, *command], env=activation)
+
+
+if sys.argv[1:2] == ["--documents"]:
+    sys.exit(documents(Path(sys.argv[2]).read_text()))
+
+if sys.argv[1:2] == ["--session"]:
+    sys.exit(session(sys.argv[2:]))
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+
+class Screenshot(dbus.service.Object):
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        return {"version": dbus.UInt32(1)} if interface == INTERFACE else {}
+
+    @dbus.service.method(INTERFACE, in_signature="ossa{sv}",
+                         out_signature="ua{sv}", sender_keyword="sender")
+    def Screenshot(self, handle, app_id, parent, options, sender=None):
+        if sender != bus.get_name_owner("org.freedesktop.portal.Desktop"):
+            raise dbus.exceptions.DBusException("Only the desktop portal may request capture")
+        path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=os.environ["XDG_RUNTIME_DIR"],
+                                             suffix=".png", delete=False) as image:
+                path = Path(image.name)
+                subprocess.run(["grim", "-"], stdout=image, timeout=10, check=True)
+            return 0, {"uri": path.as_uri()}
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"x12: screenshot failed: {error}", file=sys.stderr)
+            if path:
+                path.unlink(missing_ok=True)
+            return 2, {}
+
+
+DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+name = dbus.service.BusName(NAME, bus)
+backend = Screenshot(bus, "/org/freedesktop/portal/desktop")
+GLib.MainLoop().run()

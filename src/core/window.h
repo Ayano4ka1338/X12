@@ -17,8 +17,8 @@ struct x12_window {
     bool (*begin_interactive)(struct x12_window *window, uint32_t edges);
     void (*update_interactive)(struct x12_window *window);
     void (*end_interactive)(struct x12_window *window);
-    const char *cursor_name;
-    bool focusable, explicit_pointer_grab;
+    const char *cursor_name, *grab_cursor_name;
+    bool focusable, explicit_pointer_grab, nested_output;
 };
 
 bool x12_window_init(struct x12_window *window, struct x12_server *server,

@@ -268,6 +268,9 @@ if [[ $protocol == wayland ]] && ! $wayland; then nested=true; fi
 if $terminal; then require_program xfce4-terminal; command+=(--terminal); fi
 if $nested; then command+=(--nested-wayland); elif ! $wayland; then command+=(--x11); fi
 
+portal=$launcher_dir/tools/x12-portal
+[[ -x $portal ]] || portal=$launcher_dir/x12-portal
+if [[ -x $portal ]]; then export X12_PORTAL_HELPER=$portal; fi
 if [[ -n $session ]]; then
     require_program "${session_command[0]}"
     environment=(env -u XAUTHORITY -u SESSION_MANAGER -u WAYLAND_SOCKET
@@ -275,15 +278,27 @@ if [[ -n $session ]]; then
     if [[ -n $entry ]]; then
         require_program dbus-run-session
         session_id=${entry##*/}
-        environment+=(-u DBUS_SESSION_BUS_ADDRESS -u DBUS_SESSION_BUS_PID
+        environment+=(-u DBUS_SESSION_BUS_PID
                       "XDG_SESSION_DESKTOP=${session_id%.desktop}")
-        if [[ -n $desktop ]]; then environment+=("XDG_CURRENT_DESKTOP=$desktop"); fi
     fi
     environment+=("XDG_SESSION_TYPE=$protocol")
+    # Both session types expose the Wayland screencopy protocol. Keep
+    # the selected X11 desktop first for its own settings and autostart.
     if [[ $protocol == wayland ]]; then
+        desktop=X12${desktop:+:$desktop}
         environment+=(WLR_BACKENDS=wayland WLR_RENDERER=pixman)
+    else
+        desktop=${desktop:+$desktop:}X12
     fi
-    if [[ -n $entry ]]; then environment+=(dbus-run-session --); fi
+    if [[ ${desktop,,} != *sway* ]]; then
+        desktop+=:sway
+    fi
+    if [[ -n $desktop ]]; then environment+=("XDG_CURRENT_DESKTOP=$desktop"); fi
+    if [[ -x $portal && ( $protocol == wayland || -n $entry ) ]] && command -v dbus-run-session >/dev/null; then
+        environment+=("$portal" --session)
+    elif [[ -n $entry ]]; then
+        environment+=(dbus-run-session --)
+    fi
     command+=(--session "exec $(quote_command "${environment[@]}" "${session_command[@]}" "$@")")
 fi
 

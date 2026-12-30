@@ -131,8 +131,7 @@ changes on an isolated virtual display.
 
 `--nvidia-glx` selects NVIDIA for GLX clients. It is the default with
 `--nvidia`. Use `--mesa` for software rendering with Mesa. Both flags also
-work independently of the output backend. Without a selection, the system
-GLX loader chooses the driver. On Debian, install `mesa-utils` for glxinfo
+work independently of the output backend. X12 advertises Mesa to GLVND by default. On Debian, install `mesa-utils` for glxinfo
 and glxgears, and `libglx-mesa0` and `libgl1-mesa-dri` for Mesa.
 
 ```sh
@@ -141,21 +140,115 @@ and glxgears, and `libglx-mesa0` and `libgl1-mesa-dri` for Mesa.
 ./startx12 --nvidia -- glxgears
 ```
 
-X12 implements a subset of GLX for direct client rendering with one
-double-buffered 24-bit TrueColor visual. Pixels travel through core X11 image
-requests, which can limit frame rates. Present supports configuration events
-only. Indirect GLX, pbuffers, GLX pixmaps, DRI3 and PresentPixmap are
+X12 implements direct GLX with single- and double-buffered 24-bit
+TrueColor visuals and offscreen pbuffers. On NVIDIA, the GLVND vendor
+list also includes Mesa so clients in a sandbox can use an available
+driver. Pixels travel through core X11 or MIT-SHM
+image requests, which can limit frame rates. Present supports configuration events
+only. Indirect GLX, GLX pixmaps, DRI3 and PresentPixmap are
 unsupported. The GLX flags do not enable GPU compositing in X12.
 
 To check actual presentation, install `libgl-dev` and `libx11-dev`, then run
 the following test. It reads back a red frame and a green frame from the
-X11 window and prints `GLX OK` on success.
+X11 window and a blue pixel from a single-buffered pbuffer. It prints
+`GLX OK` on success.
 
 ```sh
 cc tools/glx-smoke.c -o build/glx-smoke -lGL -lX11
 ./startx12 --headless --mesa -- build/glx-smoke
 ./startx12 --headless --nvidia-glx -- build/glx-smoke
 ```
+
+## Desktop applications
+
+X11 sessions export both `DISPLAY` and `WAYLAND_DISPLAY`. Wayland clients
+such as foot can start directly in i3. X12 keeps `X12_WAYLAND_DISPLAY`
+as an alias for the same socket. Steam requires the X11
+endpoint. X12 supports X-Resource client ID queries and MIT-SHM image
+transfers with System V segments. Shared pixmaps are unsupported.
+
+X12 accepts up to 128 simultaneous X11 connections. Applications such as
+OBS and Steam can each open several connections for plugins and helpers.
+
+In i3, X12 requests a floating window without an extra border through i3
+IPC when a normal X11 window requests both an undecorated frame via
+`_MOTIF_WM_HINTS` and user positioning via `WM_NORMAL_HINTS` (`USPosition`).
+This lets applications such as Steam move their own windows. The request
+is sent once, so users can switch the window back to tiling.
+For these windows, when a separate X11 client renders the frame, X12
+reserves five pixels inside each edge for resizing. Dragging a corner
+changes both dimensions. The opposite edges stay fixed and the window's
+minimum size applies. The middle third of the title strip (rows 5–29)
+also supports moving the window when the renderer grabs the pointer.
+Both operations use window manager geometry requests. The XFCE outline
+move mode uses root XOR rectangles.
+
+Native X11 pointer grabs can confine the cursor to the visible bounds of
+a window. Empty bitmap cursor masks hide the pointer during capture.
+Wayland clients can use the relative pointer and pointer constraints
+protocols for mouse look and confinement.
+
+The XKEYBOARD interface exposes the active keyboard map, modifiers,
+state notifications and per-client detectable repeat. As with core X11,
+the map covers the first two layouts and two levels per key. X12 accepts
+component-based XKB keymaps from `setxkbmap` via GetKbdByName. Layout
+switching follows the supplied XKB options. New keyboards inherit the map,
+and X11 and Wayland clients on the X12 seat receive the updated layout.
+Run `tools/layout-smoke` with Xvfb, xdotool, i3, setxkbmap and GTK 3 Python
+bindings to test both protocols on an isolated display.
+
+X12 negotiates XInput 2.0 with a master pointer and keyboard and two
+source devices. Window subscriptions distinguish physical input from
+master device events. It supports raw motion, key and button subscriptions,
+window events, pointer queries, warps and active grabs. Device hierarchy
+changes, touch devices and XI2 passive grabs remain unsupported.
+
+Captured mouse motion defaults to one output count per input count.
+In nested Sway, X12 uses the hidden cursor and relative pointer subscription
+to detect capture. To calibrate a measured difference, set
+`X12_CAPTURE_SCALE` before starting X12. Divide the physical distance for
+a full turn on X12 by the distance on Xorg with the same game settings.
+For example, 36 cm versus 30 cm gives `X12_CAPTURE_SCALE=1.2 ./startx12 sway`.
+This scales relative input during capture and leaves desktop motion alone.
+
+OBS can start in X11 sessions. Per-window capture via XComposite is unsupported.
+
+Run `flameshot gui` inside the session. X11 root image reads capture the
+composed desktop without the cursor. Wayland sessions started by `startx12`
+use a private D-Bus session and a Screenshot portal backend. Install
+`dbus-daemon`, `xdg-desktop-portal`, `python3-dbus`, `python3-gi` and
+`grim` for this path. The desktop list includes `sway` for older clients
+that detect screencopy support by desktop name. Use trusted clients only.
+Local clients can read the screen through X11 or Wayland screencopy.
+
+Desktop sessions use a private D-Bus for display-dependent services.
+If the user already has a document portal mounted at `$XDG_RUNTIME_DIR/doc`,
+X12 connects the session's desktop portal to that service over the inherited
+user bus or `$XDG_RUNTIME_DIR/bus`. This requires Python GObject bindings
+and a reachable user bus. File selection stays on the session display.
+
+With `libx11-dev` and `libxext-dev`, test concurrent connections, pointer propagation and capture
+on an isolated display. Run the second test inside a separate X12 i3
+session with focus following the mouse.
+
+```sh
+cc tools/x11-smoke.c -o build/x11-smoke -lX11 -lXext
+./startx12 --headless -- build/x11-smoke
+build/x11-smoke --i3
+```
+
+With `libxi-dev`, verify XI2 device discovery, pointer grabs and fractional
+warps on an isolated display.
+
+```sh
+cc tools/xi2-smoke.c -o build/xi2-smoke -lXi -lX11
+./startx12 --headless -- build/xi2-smoke
+```
+
+In an isolated interactive X12 session, run `build/xi2-smoke --wheel`
+and scroll one step up, then one down. The test checks the physical and
+master press/release sequence under a pointer grab and rejects duplicate
+core button events.
 
 ## Diagnostics
 
@@ -170,5 +263,17 @@ of a nested session:
 ```
 
 X12 reports `DISPLAY` and `WAYLAND_DISPLAY` for connecting clients. The X11
-server does not listen on TCP. X11 extensions and clipboard integration
-between protocols are still incomplete.
+server does not listen on TCP. Some X11 extensions remain incomplete.
+
+X12 shares the regular clipboard between native X11 and Wayland clients.
+Text and MIME types such as `image/png` transfer on demand, with X11 INCR
+for large payloads. Keep the copying application running until paste completes.
+PRIMARY (middle-click selection) is separate on the X12 seat. Nested sessions
+such as Sway share the regular clipboard through `zwlr_data_control_manager_v1`.
+Qt services activated by the private D-Bus outside a nested desktop prefer X11
+when both displays exist, because they lack a Wayland input serial. An explicit
+`QT_QPA_PLATFORM` takes precedence. Desktop applications retain their own backend.
+
+Run `/usr/bin/python3 tools/clipboard-smoke.py` from the project root to
+test UTF-8 and large PNG transfers in both directions. The isolated test
+uses Xvfb, xclip, GTK 3 Python bindings, dbus-run-session and ImageMagick.

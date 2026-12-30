@@ -1,0 +1,53 @@
+#!/bin/bash
+# Test i3's setxkbmap startup request after the client has cached the old map.
+set -eu
+if [[ ${1:-} != --inside ]]; then
+    for backend in x11 wayland; do
+        env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET GDK_BACKEND="$backend" \
+            xvfb-run -a bash "$0" --inside
+    done
+    exit
+fi
+runtime=$(mktemp -d)
+export XDG_RUNTIME_DIR="$runtime"
+printf 'font pango:monospace 10\n' >"$runtime/i3.conf"
+cat >"$runtime/entry.py" <<'PY'
+import gi
+import os
+from pathlib import Path
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+window = Gtk.Window()
+entry = Gtk.Entry()
+window.add(entry)
+entry.connect("changed", lambda e: (runtime / "result").write_text(e.get_text()))
+window.show_all()
+entry.grab_focus()
+Gtk.main()
+PY
+./startx12 -- dbus-run-session -- sh -ec '
+    i3 -c "$XDG_RUNTIME_DIR/i3.conf" &
+    sleep .3
+    /usr/bin/python3 "$XDG_RUNTIME_DIR/entry.py" &
+    sleep .6
+    setxkbmap -model pc105 -layout us,ru -option grp:alt_shift_toggle
+    setxkbmap -model pc105 -layout us,ru -option grp:alt_shift_toggle
+    touch "$XDG_RUNTIME_DIR/ready"
+    wait
+' >"$runtime/server.log" 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+for i in {1..100}; do
+    [[ -e "$runtime/ready" ]] && break
+    sleep .05
+done
+[[ -e "$runtime/ready" ]] || { cat "$runtime/server.log"; exit 1; }
+window=$(xdotool search --onlyvisible --maxdepth 1 --name '.*' | tail -1)
+xdotool windowfocus "$window" mousemove --window "$window" 400 320
+sleep .2
+xdotool key --delay 50 a alt+shift a shift+a shift+alt a
+sleep .3
+result=$(cat "$runtime/result")
+echo "$GDK_BACKEND received $result"
+[[ "$result" == aфФa ]]

@@ -14,6 +14,11 @@ threads = dependency('threads')
 vulkan = dependency('vulkan', required: false)
 scanner = find_program('wayland-scanner', native: true)
 
+constraints_header = custom_target('pointer-constraints-header',
+  input: wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',
+  output: 'pointer-constraints-unstable-v1-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+
 xdg_shell = custom_target('xdg-shell-header',
   input: wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/xdg-shell/xdg-shell.xml',
   output: 'xdg-shell-protocol.h',
@@ -48,7 +53,17 @@ layer_shell_code = custom_target('wlr-layer-shell-code',
   output: 'wlr-layer-shell-unstable-v1-protocol.c',
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 
+control_header = custom_target('data-control-client-header',
+  input: 'protocols/wlr-data-control-v1.xml',
+  output: 'data-control-client-protocol.h',
+  command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+control_code = custom_target('data-control-client-code',
+  input: 'protocols/wlr-data-control-v1.xml',
+  output: 'data-control-client-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+
 executable('x12',
+  control_header, control_code,
   'src/server/main.c',
   'src/server/terminal.c',
   'src/core/window.c',
@@ -71,11 +86,12 @@ executable('x12',
   'src/x11/font.c',
   'src/x11/properties.c',
   xdg_shell,
+  constraints_header,
   c_args: [vulkan.found() ? '-DX12_VULKAN=1' : '-DX12_VULKAN=0', '-DWLR_USE_UNSTABLE', '-DX12_VERSION="@0@"'.format(meson.project_version())],
   dependencies: [wayland_server, wayland_client, wlroots, xkbcommon, pixman, xproto, drm, freetype, threads, vulkan],
   install: true)
 
-install_data('startx12', install_dir: get_option('bindir'), install_mode: 'rwxr-xr-x')
+install_data('startx12', 'tools/x12-portal', install_dir: get_option('bindir'), install_mode: 'rwxr-xr-x')
 
 gpu_probe = executable('detect-test', 'tests/detect.c', 'src/output/detect.c')
 test('GPU selection', find_program('sh'), args: [files('tests/detect.sh'), gpu_probe])

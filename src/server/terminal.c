@@ -32,11 +32,13 @@ bool x12_terminal_open(struct x12_server *server)
     struct terminal_process *process = calloc(1, sizeof(*process));
     if (!process)
         return false;
-    char display[32], wayland[256], native_display[48];
+    bool native_wayland = !server->x11 || server->nested_wayland;
+    char display[32], wayland[256], x12_wayland[256], native_display[48];
     snprintf(display, sizeof(display), "DISPLAY=:%d", server->x11 ? x12_x11_display_number(server->x11) : 0);
     snprintf(wayland, sizeof(wayland), "WAYLAND_DISPLAY=%s", socket);
+    snprintf(x12_wayland, sizeof(x12_wayland), "X12_WAYLAND_DISPLAY=%s", socket);
     snprintf(native_display, sizeof(native_display), "X12_NATIVE_DISPLAY=:%d", server->x11 ? x12_x11_display_number(server->x11) : 0);
-    char *args[26];
+    char *args[28];
     size_t argc = 0;
     args[argc++] = "env";
     args[argc++] = "-u"; args[argc++] = "DISPLAY";
@@ -44,14 +46,22 @@ bool x12_terminal_open(struct x12_server *server)
     args[argc++] = "-u"; args[argc++] = "XAUTHORITY";
     args[argc++] = "-u"; args[argc++] = "SESSION_MANAGER";
     args[argc++] = "-u"; args[argc++] = "X12_PARENT_SOCKET";
+    args[argc++] = "-u"; args[argc++] = "X12_WAYLAND_DISPLAY";
     args[argc++] = wayland;
+    if (!native_wayland)
+        args[argc++] = x12_wayland;
     if (server->x11) {
         args[argc++] = display;
         args[argc++] = native_display;
     }
-    args[argc++] = server->x11 ? "XDG_SESSION_TYPE=x11" : "XDG_SESSION_TYPE=wayland";
-    args[argc++] = server->x11 ? "GDK_BACKEND=x11" : "GDK_BACKEND=wayland";
-    if (access("/usr/bin/dbus-run-session", X_OK) == 0) {
+    args[argc++] = native_wayland ? "XDG_SESSION_TYPE=wayland" : "XDG_SESSION_TYPE=x11";
+    args[argc++] = "XDG_CURRENT_DESKTOP=X12:sway";
+    args[argc++] = native_wayland ? "GDK_BACKEND=wayland" : "GDK_BACKEND=x11";
+    char *portal = getenv("X12_PORTAL_HELPER");
+    if (portal && access(portal, X_OK) == 0 && access("/usr/bin/dbus-run-session", X_OK) == 0) {
+        args[argc++] = portal;
+        args[argc++] = "--session";
+    } else if (access("/usr/bin/dbus-run-session", X_OK) == 0) {
         args[argc++] = "/usr/bin/dbus-run-session";
         args[argc++] = "--";
     }
