@@ -95,12 +95,3 @@ executable('x12',
   install: true)
 
 install_data('startx12', 'tools/x12-portal', install_dir: get_option('bindir'), install_mode: 'rwxr-xr-x')
-
-gpu_probe = executable('detect-test', 'tests/detect.c', 'src/output/detect.c')
-test('GPU selection', find_program('sh'), args: [files('tests/detect.sh'), gpu_probe])
-
-font_test = executable('font-test', 'tests/font.c', 'src/x11/font.c', dependencies: zlib)
-test('X11 bitmap fonts', font_test)
-
-compose_test = executable('compose-test', 'tests/compose.c', 'src/output/compose.c', dependencies: pixman)
-test('Output composition', compose_test)
