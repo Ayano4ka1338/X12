@@ -33,8 +33,8 @@ struct x12_server {
     struct wlr_output_manager_v1 *output_manager;
     struct wl_listener layout_changed, test_outputs, apply_outputs;
     struct wlr_seat *seat;
-    struct wlr_xdg_decoration_manager_v1 *decorations;
-    struct wlr_server_decoration_manager *legacy_decorations;
+    struct wl_list decoration_managers;
+    bool server_decorations;
     struct x12_cursor cursor;
     struct wlr_surface *cursor_surface;
     struct wl_list relatives, constraints;
@@ -56,7 +56,7 @@ struct x12_server {
     struct wl_event_source *terminal_timer;
     const char *terminal_socket;
     bool nested_wayland;
-    struct wl_listener backend_destroy, new_output, new_toplevel, new_popup, new_input, new_decoration;
+    struct wl_listener backend_destroy, new_output, new_toplevel, new_popup, new_input;
     struct wl_listener request_cursor;
     struct wl_listener request_selection, request_primary_selection, session_input_active;
 };

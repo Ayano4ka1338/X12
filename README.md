@@ -128,6 +128,10 @@ interval. Headless sessions use the configured virtual frame period.
 X12 manages monitor placement, publishes logical geometry through
 `xdg-output` versions 1–3 and positions menus relative to their parent.
 Pointer movement and popup placement use the same monitor boundaries.
+X12 handles `xdg-decoration` and KDE server decoration requests. It selects
+server frames for XDG windows managed through the X11 window manager and
+client frames otherwise. Window content and nested menus have separate
+origins so shadows do not displace submenus.
 X12 tracks changes per buffer and composites the software cursor on native
 virtual frames. Moving the cursor repaints its previous and current bounds.
 

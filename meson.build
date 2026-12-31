@@ -76,6 +76,15 @@ xdg_client_code = custom_target('xdg-shell-client-code',
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 
 xdg_decoration_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/xdg-decoration/xdg-decoration-unstable-v1.xml'
+xdg_decoration_server = custom_target('xdg-decoration-server-header',
+  input: xdg_decoration_xml, output: 'xdg-decoration-server.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+legacy_decoration_header = custom_target('legacy-decoration-header',
+  input: 'protocols/server-decoration.xml', output: 'legacy-decoration-server.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+legacy_decoration_code = custom_target('legacy-decoration-code',
+  input: 'protocols/server-decoration.xml', output: 'legacy-decoration.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 xdg_decoration_header = custom_target('xdg-decoration-client-header',
   input: xdg_decoration_xml,
   output: 'xdg-decoration-client-protocol.h',
@@ -137,7 +146,9 @@ executable('x12',
   layer_shell, layer_shell_code,
   'src/wayland/export.c',
   xdg_client_header, xdg_client_code,
-  xdg_decoration_header, xdg_decoration_code,
+  'src/wayland/decoration.c',
+  xdg_decoration_header, xdg_decoration_code, xdg_decoration_server,
+  legacy_decoration_header, legacy_decoration_code,
   'src/x11/server.c',
   'src/x11/atoms.c',
   'src/x11/colors.c',

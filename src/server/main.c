@@ -661,8 +661,9 @@ cleanup:
     if (startup.pid > 0)
         kill(-startup.pid, SIGTERM);
     x12_parent_stop(&server);
-    x12_x11_destroy(x11);
+    /* Unmapping Wayland clients can still send crossing events to the X11 root. */
     wl_display_destroy_clients(server.display);
+    x12_x11_destroy(x11);
     if (server.backend)
         wlr_backend_destroy(server.backend);
     x12_fbdev_destroy(fbdev);

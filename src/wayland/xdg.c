@@ -2,12 +2,11 @@
 #include "../output/scene.h"
 #include "../core/window.h"
 #include "../x11/server.h"
+#include "decoration.h"
 #include "xdg-shell-protocol.h"
 #include <stdlib.h>
 #include <string.h>
 #include <wlr/types/wlr_xdg_shell.h>
-#include <wlr/types/wlr_xdg_decoration_v1.h>
-#include <wlr/types/wlr_server_decoration.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/util/edges.h>
 #include <wlr/util/box.h>
@@ -34,16 +33,24 @@ struct x12_toplevel {
 struct x12_xdg_scene {
     struct x12_server *server;
     struct wlr_xdg_surface *surface;
-    struct wlr_scene_tree *tree;
-    struct wl_listener destroy, commit, reposition, layout;
+    struct wlr_scene_tree *tree, *content;
+    struct wl_listener destroy, commit, reposition, layout, popup_destroy, unmap;
 };
+
+/* Size and state changes share the serial of the next xdg_surface.configure. */
+static uint32_t schedule_size(struct wlr_xdg_toplevel *xdg, int width, int height)
+{
+    xdg->scheduled.width = width;
+    xdg->scheduled.height = height;
+    return wlr_xdg_surface_schedule_configure(xdg->base);
+}
 
 static int send_resize_configure(void *data)
 {
     struct x12_toplevel *view = data;
     view->resize_configure_pending = false;
     if (view->resize_edges && !view->window.x11_proxy)
-        view->resize_serial = wlr_xdg_toplevel_set_size(view->xdg,
+        view->resize_serial = schedule_size(view->xdg,
             view->requested_width, view->requested_height);
     return 0;
 }
@@ -54,6 +61,8 @@ static void xdg_scene_destroy(struct wl_listener *listener, void *data)
     struct x12_xdg_scene *scene = wl_container_of(listener, scene, destroy);
     scene->surface->data = NULL;
     wl_list_remove(&scene->destroy.link);
+    wl_list_remove(&scene->popup_destroy.link);
+    wl_list_remove(&scene->unmap.link);
     wl_list_remove(&scene->commit.link);
     wl_list_remove(&scene->reposition.link);
     wl_list_remove(&scene->layout.link);
@@ -166,11 +175,36 @@ static void popup_layout(struct wl_listener *listener, void *data)
         wlr_xdg_surface_schedule_configure(scene->surface);
 }
 
-static void popup_commit(struct wl_listener *listener, void *data)
+static void popup_destroy(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    struct x12_xdg_scene *scene = wl_container_of(listener, scene, popup_destroy);
+    wlr_scene_node_destroy(&scene->tree->node);
+}
+
+static void scene_unmap(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    struct x12_xdg_scene *scene = wl_container_of(listener, scene, unmap);
+    wlr_scene_node_set_enabled(&scene->tree->node, false);
+}
+
+static void scene_commit(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_xdg_scene *scene = wl_container_of(listener, scene, commit);
-    if (scene->surface->initial_commit) {
+    struct wlr_xdg_surface *xdg = scene->surface;
+    /* Child popups use the parent window's geometry origin. Shadows and
+     * other content outside that geometry offset only the surface tree. */
+    struct wlr_box geometry;
+    wlr_xdg_surface_get_geometry(xdg, &geometry);
+    wlr_scene_node_set_position(&scene->content->node, -geometry.x, -geometry.y);
+    if (xdg->role == WLR_XDG_SURFACE_ROLE_POPUP) {
+        const struct wlr_box *pos = &xdg->popup->current.geometry;
+        wlr_scene_node_set_position(&scene->tree->node, pos->x, pos->y);
+    }
+    wlr_scene_node_set_enabled(&scene->tree->node, xdg->surface->mapped);
+    if (xdg->role == WLR_XDG_SURFACE_ROLE_POPUP && xdg->initial_commit) {
         place_popup(scene);
         wlr_xdg_surface_schedule_configure(scene->surface);
     }
@@ -182,8 +216,11 @@ static bool attach_xdg_scene(struct x12_server *server, struct wlr_scene_tree *p
     struct x12_xdg_scene *scene = calloc(1, sizeof(*scene));
     if (!scene)
         return false;
-    scene->tree = wlr_scene_xdg_surface_create(parent, surface);
-    if (!scene->tree) {
+    scene->tree = wlr_scene_tree_create(parent);
+    if (scene->tree)
+        scene->content = wlr_scene_subsurface_tree_create(scene->tree, surface->surface);
+    if (!scene->content) {
+        if (scene->tree) wlr_scene_node_destroy(&scene->tree->node);
         free(scene);
         return false;
     }
@@ -193,7 +230,12 @@ static bool attach_xdg_scene(struct x12_server *server, struct wlr_scene_tree *p
     surface->data = scene;
     scene->destroy.notify = xdg_scene_destroy;
     wl_signal_add(&scene->tree->node.events.destroy, &scene->destroy);
-    wl_list_init(&scene->commit.link);
+    wlr_scene_node_set_enabled(&scene->tree->node, false);
+    scene->commit.notify = scene_commit;
+    wl_signal_add(&surface->surface->events.commit, &scene->commit);
+    scene->unmap.notify = scene_unmap;
+    wl_signal_add(&surface->surface->events.unmap, &scene->unmap);
+    wl_list_init(&scene->popup_destroy.link);
     wl_list_init(&scene->reposition.link);
     wl_list_init(&scene->layout.link);
     if (surface->role == WLR_XDG_SURFACE_ROLE_POPUP) {
@@ -201,8 +243,8 @@ static bool attach_xdg_scene(struct x12_server *server, struct wlr_scene_tree *p
         wl_signal_add(&surface->popup->events.reposition, &scene->reposition);
         scene->layout.notify = popup_layout;
         wl_signal_add(&server->layout.change, &scene->layout);
-        scene->commit.notify = popup_commit;
-        wl_signal_add(&surface->surface->events.commit, &scene->commit);
+        scene->popup_destroy.notify = popup_destroy;
+        wl_signal_add(&surface->popup->events.destroy, &scene->popup_destroy);
     }
     return true;
 }
@@ -234,7 +276,8 @@ static void new_popup(struct wl_listener *listener, void *data)
 static void activate(struct x12_window *window, bool active)
 {
     struct x12_toplevel *view = wl_container_of(window, view, window);
-    wlr_xdg_toplevel_set_activated(view->xdg, active);
+    view->xdg->scheduled.activated = active;
+    wlr_xdg_surface_schedule_configure(view->xdg->base);
     x12_x11_bridge_focus(window, active);
 }
 
@@ -256,8 +299,10 @@ static bool begin_interactive(struct x12_window *window, uint32_t edges)
     view->resize_edges = edges;
     view->requested_width = geometry.width;
     view->requested_height = geometry.height;
-    if (edges && !window->x11_proxy)
-        view->resize_serial = wlr_xdg_toplevel_set_resizing(view->xdg, true);
+    if (edges && !window->x11_proxy) {
+        view->xdg->scheduled.resizing = true;
+        view->resize_serial = wlr_xdg_surface_schedule_configure(view->xdg->base);
+    }
     x12_cursor_set_name(window->server,
                         edges ? x12_resize_cursor(edges) : "move");
     return true;
@@ -314,7 +359,7 @@ static void update_interactive(struct x12_window *window)
                 wl_event_source_timer_update(view->resize_configure_timer, 16);
             }
         } else
-            view->resize_serial = wlr_xdg_toplevel_set_size(view->xdg, width, height);
+            view->resize_serial = schedule_size(view->xdg, width, height);
     }
 }
 
@@ -325,9 +370,9 @@ static void end_interactive(struct x12_window *window)
         wl_event_source_timer_update(view->resize_configure_timer, 0);
     view->resize_configure_pending = false;
     if (view->resize_edges && window->surface->mapped && !window->x11_proxy) {
-        view->resize_serial = wlr_xdg_toplevel_set_size(view->xdg,
+        view->xdg->scheduled.resizing = false;
+        view->resize_serial = schedule_size(view->xdg,
             view->requested_width, view->requested_height);
-        view->resize_serial = wlr_xdg_toplevel_set_resizing(view->xdg, false);
     } else {
         view->resize_edges = 0;
     }
@@ -363,21 +408,6 @@ static void request_resize(struct wl_listener *listener, void *data)
         start_client_interactive(view, event->seat, event->serial, event->edges);
 }
 
-static bool server_decorated(struct x12_toplevel *view)
-{
-    struct wlr_xdg_toplevel_decoration_v1 *decoration;
-    wl_list_for_each(decoration, &view->window.server->decorations->decorations, link) {
-        if (decoration->toplevel == view->xdg)
-            return decoration->current.mode == WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
-    }
-    struct wlr_server_decoration *legacy;
-    wl_list_for_each(legacy, &view->window.server->legacy_decorations->decorations, link) {
-        if (legacy->surface == view->xdg->base->surface)
-            return legacy->mode == WLR_SERVER_DECORATION_MANAGER_MODE_SERVER;
-    }
-    return false;
-}
-
 static void map(struct wl_listener *listener, void *data)
 {
     (void)data;
@@ -386,7 +416,7 @@ static void map(struct wl_listener *listener, void *data)
     wlr_xdg_surface_get_geometry(view->xdg->base, &geometry);
     bool bridged = x12_x11_bridge_window(view->window.server->x11, &view->window,
         geometry.width, geometry.height, view->xdg->title, view->xdg->app_id,
-        server_decorated(view));
+        x12_server_decorated(view->xdg));
     wlr_scene_node_set_enabled(&view->window.tree->node, true);
     if (!bridged) {
         x12_window_focus(&view->window);
@@ -405,8 +435,7 @@ static void update_bridge_surface(struct x12_toplevel *view, bool fit)
         .width = view->bridge_width + (geometry.x > 0 ? geometry.x : 0),
         .height = view->bridge_height + (geometry.y > 0 ? geometry.y : 0),
     };
-    wlr_scene_subsurface_tree_set_clip(&scene->tree->node,
-                                       fit ? &clip : NULL);
+    wlr_scene_subsurface_tree_set_clip(&scene->content->node, fit ? &clip : NULL);
 }
 
 static int fit_bridge_frame(void *data)
@@ -486,10 +515,10 @@ static void configure_toplevel(struct x12_toplevel *view)
     struct wlr_box box = output_box(view);
     bool fullscreen = (view->window.nested_output || xdg->requested.fullscreen) && box.width && box.height;
     bool maximized = !fullscreen && xdg->requested.maximized && box.width && box.height;
-    wlr_xdg_toplevel_set_fullscreen(xdg, fullscreen);
-    wlr_xdg_toplevel_set_maximized(xdg, maximized);
-    wlr_xdg_toplevel_set_size(xdg, fullscreen || maximized ? box.width : 0,
-                                  fullscreen || maximized ? box.height : 0);
+    xdg->scheduled.fullscreen = fullscreen;
+    xdg->scheduled.maximized = maximized;
+    schedule_size(xdg, fullscreen || maximized ? box.width : 0,
+                  fullscreen || maximized ? box.height : 0);
 }
 
 static void maximize(struct wl_listener *listener, void *data)
@@ -522,26 +551,12 @@ static void workarea_change(struct wl_listener *listener, void *data)
         configure_toplevel(view);
 }
 
-static void configure_decoration(struct x12_server *server,
-                                 struct wlr_xdg_toplevel_decoration_v1 *decoration)
-{
-    wlr_xdg_toplevel_decoration_v1_set_mode(decoration,
-        x12_x11_has_wm(server->x11) ? WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE :
-                                     WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
-}
-
 static void commit(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_toplevel *view = wl_container_of(listener, view, commit);
     struct wlr_xdg_toplevel *xdg = view->xdg;
     if (xdg->base->initial_commit) {
-        struct x12_server *server = view->window.server;
-        struct wlr_xdg_toplevel_decoration_v1 *decoration;
-        wl_list_for_each(decoration, &server->decorations->decorations, link) {
-            if (decoration->toplevel == xdg)
-                configure_decoration(server, decoration);
-        }
         /* The private parent display is reserved for the nested compositor.
          * Fill the output rather than leaving its desktop in a floating window. */
         const char *private_socket = getenv("X12_PARENT_SOCKET");
@@ -549,10 +564,17 @@ static void commit(struct wl_listener *listener, void *data)
             (!strcmp(xdg->app_id, "wlroots") || !strcmp(xdg->app_id, "sway")))
             view->window.nested_output = true;
         struct wlr_box box = output_box(view);
-        wlr_xdg_toplevel_set_bounds(xdg, box.width, box.height);
-        wlr_xdg_toplevel_set_wm_capabilities(xdg,
-            WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE |
-            WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN);
+        int version = wl_resource_get_version(xdg->resource);
+        if (version >= XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION) {
+            xdg->scheduled.fields |= WLR_XDG_TOPLEVEL_CONFIGURE_BOUNDS;
+            xdg->scheduled.bounds.width = box.width;
+            xdg->scheduled.bounds.height = box.height;
+        }
+        if (version >= XDG_TOPLEVEL_WM_CAPABILITIES_SINCE_VERSION) {
+            xdg->scheduled.fields |= WLR_XDG_TOPLEVEL_CONFIGURE_WM_CAPABILITIES;
+            xdg->scheduled.wm_capabilities = WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE |
+                                             WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN;
+        }
         configure_toplevel(view);
     }
 
@@ -627,7 +649,7 @@ static void destroy(struct wl_listener *listener, void *data)
 static void configure_size(struct x12_window *window, int width, int height)
 {
     struct x12_toplevel *view = wl_container_of(window, view, window);
-    uint32_t serial = wlr_xdg_toplevel_set_size(view->xdg, width, height);
+    uint32_t serial = schedule_size(view->xdg, width, height);
     if (width == view->fitted_width && height == view->fitted_height) {
         view->bridge_serial = 0;
         view->fitted_width = view->fitted_height = 0;
@@ -651,7 +673,7 @@ static void configure_size(struct x12_window *window, int width, int height)
 static void close_window(struct x12_window *window)
 {
     struct x12_toplevel *view = wl_container_of(window, view, window);
-    wlr_xdg_toplevel_send_close(view->xdg);
+    xdg_toplevel_send_close(view->xdg->resource);
 }
 
 static void title_changed(struct wl_listener *listener, void *data)
@@ -659,15 +681,6 @@ static void title_changed(struct wl_listener *listener, void *data)
     (void)data;
     struct x12_toplevel *view = wl_container_of(listener, view, title);
     x12_x11_update_window_title(&view->window, view->xdg->title);
-}
-
-static void new_decoration(struct wl_listener *listener, void *data)
-{
-    struct x12_server *server = wl_container_of(listener, server, new_decoration);
-    struct wlr_xdg_toplevel_decoration_v1 *decoration = data;
-    /* An initial configure is legal only after the first surface commit. */
-    if (decoration->toplevel->base->initialized)
-        configure_decoration(server, decoration);
 }
 
 static void new_toplevel(struct wl_listener *listener, void *data)
@@ -720,24 +733,11 @@ static void new_toplevel(struct wl_listener *listener, void *data)
     wl_signal_add(&xdg->events.destroy, &view->destroy);
 }
 
-void x12_wayland_set_window_manager(struct x12_server *server, bool present)
-{
-    if (server->legacy_decorations)
-        wlr_server_decoration_manager_set_default_mode(server->legacy_decorations,
-            present ? WLR_SERVER_DECORATION_MANAGER_MODE_SERVER :
-                      WLR_SERVER_DECORATION_MANAGER_MODE_CLIENT);
-}
-
 bool x12_wayland_init(struct x12_server *server)
 {
     struct wlr_xdg_shell *shell = wlr_xdg_shell_create(server->display, 5);
-    server->decorations = wlr_xdg_decoration_manager_v1_create(server->display);
-    server->legacy_decorations = wlr_server_decoration_manager_create(server->display);
-    if (!shell || !server->decorations || !server->legacy_decorations || !x12_layer_init(server))
+    if (!shell || !x12_decoration_init(server) || !x12_layer_init(server))
         return false;
-    x12_wayland_set_window_manager(server, false);
-    server->new_decoration.notify = new_decoration;
-    wl_signal_add(&server->decorations->events.new_toplevel_decoration, &server->new_decoration);
     server->new_toplevel.notify = new_toplevel;
     wl_signal_add(&shell->events.new_toplevel, &server->new_toplevel);
     server->new_popup.notify = new_popup;

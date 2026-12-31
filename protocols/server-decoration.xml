@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="server_decoration">
+  <interface name="org_kde_kwin_server_decoration_manager" version="1">
+    <request name="create">
+      <arg name="id" type="new_id" interface="org_kde_kwin_server_decoration"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+    <enum name="mode">
+      <entry name="none" value="0"/>
+      <entry name="client" value="1"/>
+      <entry name="server" value="2"/>
+    </enum>
+    <event name="default_mode">
+      <arg name="mode" type="uint" enum="mode"/>
+    </event>
+  </interface>
+  <interface name="org_kde_kwin_server_decoration" version="1">
+    <request name="release" type="destructor"/>
+    <request name="request_mode">
+      <arg name="mode" type="uint" enum="org_kde_kwin_server_decoration_manager.mode"/>
+    </request>
+    <event name="mode">
+      <arg name="mode" type="uint" enum="org_kde_kwin_server_decoration_manager.mode"/>
+    </event>
+  </interface>
+</protocol>
