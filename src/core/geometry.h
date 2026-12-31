@@ -27,6 +27,26 @@ static inline struct x12_axes x12_buffer_axes(enum wl_output_transform transform
     return axes;
 }
 
+/* Scale shared edges rather than independent sizes. The last logical
+ * edge includes any remaining pixels after truncating the output size. */
+static inline int64_t x12_pixel_edge(int64_t edge, double scale, int extent)
+{
+    if (edge > 0 && edge == (int)(extent / scale)) return extent;
+    return (int64_t)(edge * scale + (edge < 0 ? -.5 : .5));
+}
+
+static inline bool x12_scale_box(struct wlr_box *box, double scale, int width, int height)
+{
+    int64_t x = x12_pixel_edge(box->x, scale, width);
+    int64_t y = x12_pixel_edge(box->y, scale, height);
+    int64_t w = x12_pixel_edge((int64_t)box->x + box->width, scale, width) - x;
+    int64_t h = x12_pixel_edge((int64_t)box->y + box->height, scale, height) - y;
+    if (x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX ||
+        w < 0 || w > INT32_MAX || h < 0 || h > INT32_MAX) return false;
+    *box = (struct wlr_box){x, y, w, h};
+    return true;
+}
+
 /* Output-local pixels to the untransformed backing buffer. Boxes can
  * extend past an edge, e.g. a partially visible window or cursor. */
 static inline struct wlr_box x12_buffer_box(struct x12_axes axes, int width, int height,

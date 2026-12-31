@@ -354,11 +354,8 @@ static bool clip_region(struct frame *f, const struct wlr_box *region)
     int w = axes.swap ? f->height : f->width, h = axes.swap ? f->width : f->height;
     struct wlr_box logical = {0, 0, w / f->scale, h / f->scale}, part;
     if (!x12_box_intersection(&part, region, &logical)) return false;
-    int x = part.x * f->scale + .5, y = part.y * f->scale + .5;
-    int right = part.x + part.width == logical.width ? w : (part.x + part.width) * f->scale + .5;
-    int bottom = part.y + part.height == logical.height ? h : (part.y + part.height) * f->scale + .5;
-    f->box = x12_buffer_box(axes, f->width, f->height,
-                            (struct wlr_box){x, y, right - x, bottom - y});
+    if (!x12_scale_box(&part, f->scale, w, h)) return false;
+    f->box = x12_buffer_box(axes, f->width, f->height, part);
     return !x12_box_empty(&f->box);
 }
 

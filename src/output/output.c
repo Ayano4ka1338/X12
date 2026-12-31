@@ -171,26 +171,37 @@ static bool read_capture(struct wlr_texture *texture, struct wlr_output *out,
 {
     struct wlr_box src = {part.x - bounds.x, part.y - bounds.y, part.width, part.height};
     int dx = part.x - area.x, dy = part.y - area.y;
-    if (out->transform == WL_OUTPUT_TRANSFORM_NORMAL || out->scale != 1)
+    if (out->transform == WL_OUTPUT_TRANSFORM_NORMAL && out->scale == 1)
         return wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
             .data = pixels, .format = DRM_FORMAT_XRGB8888, .stride = area.width * 4,
             .dst_x = dx, .dst_y = dy, .src_box = src,
         });
 
     struct x12_axes axes = x12_buffer_axes(out->transform);
-    src = x12_buffer_box(axes, out->width, out->height, src);
-    uint32_t *raw = malloc((size_t)src.width * src.height * 4);
+    int width = axes.swap ? out->height : out->width;
+    int height = axes.swap ? out->width : out->height;
+    /* Include every source pixel sampled by the logical pixel centres,
+     * even if a one-pixel request is smaller than one scanout pixel. */
+    int left = (src.x + .5) * out->scale, top = (src.y + .5) * out->scale;
+    int right = (src.x + src.width - .5) * out->scale;
+    int bottom = (src.y + src.height - .5) * out->scale;
+    if (right >= width || bottom >= height) return false;
+    struct wlr_box sample = {left, top, right - left + 1, bottom - top + 1};
+    sample = x12_buffer_box(axes, out->width, out->height, sample);
+    uint32_t *raw = malloc((size_t)sample.width * sample.height * 4);
     if (!raw) return false;
     bool ok = wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
-        .data = raw, .format = DRM_FORMAT_XRGB8888, .stride = src.width * 4, .src_box = src,
+        .data = raw, .format = DRM_FORMAT_XRGB8888, .stride = sample.width * 4, .src_box = sample,
     });
     for (int y = 0; ok && y < part.height; y++) {
         uint32_t *row = pixels + (size_t)(dy + y) * area.width + dx;
+        int sy = (int)((src.y + y + .5) * out->scale) - top;
         for (int x = 0; x < part.width; x++) {
-            int u = axes.swap ? y : x, v = axes.swap ? x : y;
-            if (axes.reverse_x) u = src.width - 1 - u;
-            if (axes.reverse_y) v = src.height - 1 - v;
-            row[x] = raw[(size_t)v * src.width + u];
+            int sx = (int)((src.x + x + .5) * out->scale) - left;
+            int u = axes.swap ? sy : sx, v = axes.swap ? sx : sy;
+            if (axes.reverse_x) u = sample.width - 1 - u;
+            if (axes.reverse_y) v = sample.height - 1 - v;
+            row[x] = raw[(size_t)v * sample.width + u];
         }
     }
     free(raw);
@@ -208,11 +219,7 @@ uint32_t *x12_output_capture(struct x12_server *server, struct wlr_box area)
         struct x12_output *view = entry->output->data;
         if (!view || !entry->output->enabled)
             continue;
-        struct wlr_box bounds = {entry->x, entry->y, entry->output->width, entry->output->height};
-        if (entry->output->scale == 1) {
-            bounds.width = entry->width;
-            bounds.height = entry->height;
-        }
+        struct wlr_box bounds = {entry->x, entry->y, entry->width, entry->height};
         struct wlr_box part;
         if (!x12_box_intersection(&part, &area, &bounds))
             continue;

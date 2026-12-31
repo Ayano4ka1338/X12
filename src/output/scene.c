@@ -79,6 +79,15 @@ bool x12_scene_origin(const struct wlr_scene_node *node, int *x, int *y)
     }
 }
 
+static struct wlr_box buffer_bounds(const struct wlr_scene_buffer *b, int x, int y)
+{
+    if (b->dst_width && b->dst_height)
+        return (struct wlr_box){x, y, b->dst_width, b->dst_height};
+    if (b->transform & 1)
+        return (struct wlr_box){x, y, b->buffer_height, b->buffer_width};
+    return (struct wlr_box){x, y, b->buffer_width, b->buffer_height};
+}
+
 /* Walk front to back so translucent and input-transparent surfaces can
  * pass a pointer event through to a sibling below them. */
 struct wlr_scene_node *x12_scene_hit(struct wlr_scene_node *node, double x, double y,
@@ -99,13 +108,8 @@ struct wlr_scene_node *x12_scene_hit(struct wlr_scene_node *node, double x, doub
     if (node->type != WLR_SCENE_NODE_BUFFER || x < 0 || y < 0) return NULL;
     struct wlr_scene_buffer *b = wl_container_of(node, b, node);
     if (!b->buffer && !b->texture && !b->point_accepts_input) return NULL;
-    int w = b->dst_width, h = b->dst_height;
-    if (!w || !h) {
-        bool swap = b->transform & 1;
-        w = swap ? b->buffer_height : b->buffer_width;
-        h = swap ? b->buffer_width : b->buffer_height;
-    }
-    if (x >= w || y >= h) return NULL;
+    struct wlr_box bounds = buffer_bounds(b, 0, 0);
+    if (x >= bounds.width || y >= bounds.height) return NULL;
     if (b->point_accepts_input && !b->point_accepts_input(b, &x, &y)) return NULL;
     *sx = x;
     *sy = y;
@@ -146,6 +150,8 @@ static void unmap_client(struct x12_layer_image *layer)
 }
 
 struct frame {
+    /* Logical X11 reads have no output scale. */
+    const struct wlr_output *output;
     struct x12_layer_image *layers;
     size_t count, capacity;
 };
@@ -164,10 +170,10 @@ static struct x12_layer_image *append(struct frame *frame, int x, int y)
     return &frame->layers[i];
 }
 
-static bool set_view(struct x12_layer_image *layer, const struct wlr_scene_buffer *node)
+static bool set_view(struct x12_layer_image *layer, const struct wlr_scene_buffer *node,
+                     int width, int height)
 {
     struct wlr_fbox src = node->src_box;
-    int width = layer->width, height = layer->height;
     if (src.width == 0 && src.height == 0)
         src = (struct wlr_fbox){0, 0, width, height};
     if (!(src.x >= 0 && src.y >= 0 && src.width > 0 && src.height > 0 &&
@@ -176,9 +182,6 @@ static bool set_view(struct x12_layer_image *layer, const struct wlr_scene_buffe
 
     struct x12_axes axes = x12_buffer_axes(node->transform);
     bool swap = axes.swap;
-    layer->width = node->dst_width ? node->dst_width : swap ? height : width;
-    layer->height = node->dst_height ? node->dst_height : swap ? width : height;
-    if (layer->width <= 0 || layer->height <= 0) return false;
     bool exact = src.x == (int)src.x && src.y == (int)src.y &&
         src.width == (swap ? layer->height : layer->width) &&
         src.height == (swap ? layer->width : layer->height);
@@ -220,17 +223,28 @@ static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, in
         } else if (node->type == WLR_SCENE_NODE_BUFFER) {
             struct wlr_scene_buffer *b = wl_container_of(node, b, node);
             if (!b->buffer && !b->texture) continue;
+            struct wlr_box box = buffer_bounds(b, x, y);
+            const struct wlr_output *out = frame->output;
+            if (out && out->scale != 1) {
+                bool swap = out->transform & 1;
+                int width = swap ? out->height : out->width;
+                int height = swap ? out->width : out->height;
+                if (x >= width / out->scale || y >= height / out->scale ||
+                    x <= -box.width || y <= -box.height) continue;
+                if (!x12_scale_box(&box, out->scale, width, height)) return false;
+            }
+            if (x12_box_empty(&box)) continue;
             if (!b->buffer || b->opacity != 1)
                 return false;
             struct wlr_buffer *src = source_buffer(b);
             if (!src || src->accessing_data_ptr) return false;
-            struct x12_layer_image *layer = append(frame, x, y);
+            struct x12_layer_image *layer = append(frame, box.x, box.y);
             if (!layer) return false;
+            layer->width = box.width;
+            layer->height = box.height;
             const struct x12_pixels *local = x12_pixels_from_buffer(src);
             if (local && src->width == 1 && src->height == 1 &&
                 local->format == DRM_FORMAT_XRGB8888) {
-                layer->width = b->dst_width ? b->dst_width : 1;
-                layer->height = b->dst_height ? b->dst_height : 1;
                 layer->color = 0xff000000u | *local->data;
                 continue;
             }
@@ -249,10 +263,8 @@ static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, in
                 layer->unmap = unmap_client;
             }
             if (format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ARGB8888) return false;
-            layer->width = src->width;
-            layer->height = src->height;
             layer->alpha = format == DRM_FORMAT_ARGB8888;
-            if (!set_view(layer, b)) return false;
+            if (!set_view(layer, b, src->width, src->height)) return false;
         } else return false;
     }
     return true;
@@ -273,15 +285,10 @@ static bool cursor_layer(struct frame *frame, struct wlr_output *out)
     return true;
 }
 
-static bool native_output(struct wlr_output *out)
-{
-    return x12_is_virtual(out) && out->scale == 1;
-}
-
 bool x12_scene_capture(struct wlr_scene_output *scene, uint32_t *pixels,
                        const struct wlr_box *area, const struct wlr_box *part)
 {
-    if (!native_output(scene->output)) return false;
+    if (!x12_is_virtual(scene->output)) return false;
     struct frame frame = {0};
     pixman_region32_t region;
     pixman_region32_init_rect(&region, part->x - area->x, part->y - area->y,
@@ -349,12 +356,12 @@ static void orient_frame(struct frame *frame, struct wlr_output *out, int left, 
 bool x12_scene_capture_buffer(struct wlr_scene_output *scene, uint32_t *pixels,
                               const struct wlr_box *patch)
 {
-    if (scene->output->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
+    if (scene->output->scale == 1 && scene->output->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
         struct wlr_box area = {patch->x + scene->x, patch->y + scene->y,
                                patch->width, patch->height};
         return x12_scene_capture(scene, pixels, &area, &area);
     }
-    struct frame frame = {0};
+    struct frame frame = {.output = scene->output};
     bool ok = collect(&frame, &scene->scene->tree, -scene->x, -scene->y);
     if (ok) {
         orient_frame(&frame, scene->output, patch->x, patch->y);
@@ -431,14 +438,13 @@ static bool render_frame(struct frame *frame, struct wlr_scene_output *scene,
 bool x12_scene_commit(struct wlr_scene_output *scene)
 {
     struct wlr_output *out = scene->output;
-    if (!native_output(out)) {
-        if (x12_is_virtual(out)) x12_virtual_invalidate(out);
+    if (!x12_is_virtual(out)) {
         return x12_sprite_renderer(x12_output_sprite(out), false) &&
             wlr_scene_output_commit(scene, NULL);
     }
     if (!out->needs_frame && !pixman_region32_not_empty(&scene->damage_ring.current))
         return true;
-    struct frame frame = {0};
+    struct frame frame = {.output = out};
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     bool ok = collect(&frame, &scene->scene->tree, -scene->x, -scene->y) &&

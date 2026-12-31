@@ -74,6 +74,18 @@ static struct x12_pixels *sample_image(const uint32_t *src, int sw, int sh,
     return dst;
 }
 
+/* The image and its hotspot share a pixel grid. Round both once, keeping
+ * fractional pointer coordinates separate from the image offset. */
+static bool scaled_hotspot(const struct x12_cursor *c, double scale, int *x, int *y)
+{
+    double hx = c->hotspot_x * scale, hy = c->hotspot_y * scale;
+    if (hx < INT32_MIN / 2 || hx > INT32_MAX / 2 || hy < INT32_MIN / 2 || hy > INT32_MAX / 2)
+        return false;
+    *x = hx + (hx < 0 ? -.5 : .5);
+    *y = hy + (hy < 0 ? -.5 : .5);
+    return true;
+}
+
 static void output_image(struct x12_sprite *sprite)
 {
     struct x12_server *server = sprite->server;
@@ -118,8 +130,8 @@ static void output_image(struct x12_sprite *sprite)
         return;
     }
     if (scaled) buffer = &scaled->buffer;
-    double hx = c->hotspot_x * scale, hy = c->hotspot_y * scale;
-    if (hx < INT32_MIN / 2 || hx > INT32_MAX / 2 || hy < INT32_MIN / 2 || hy > INT32_MAX / 2)
+    int hx, hy;
+    if (!scaled_hotspot(c, scale, &hx, &hy))
         wlr_output_cursor_set_buffer(out, NULL, 0, 0);
     else
         wlr_output_cursor_set_buffer(out, buffer, hx, hy);
@@ -163,8 +175,11 @@ static void sync_sprite(struct x12_sprite *sprite, bool update_image)
     }
     /* Preserve subpixel motion for clients while only repainting when the
      * raster position changes. A hidden cursor needs no display frames. */
-    double left = (int)x - c->hotspot_x, top = (int)y - c->hotspot_y;
-    bool valid = left >= INT32_MIN && left <= INT32_MAX && top >= INT32_MIN && top <= INT32_MAX;
+    double scale = scene->output->scale;
+    int hx = 0, hy = 0;
+    bool valid = scaled_hotspot(c, scale, &hx, &hy);
+    int64_t left = (int64_t)(x * scale) - hx, top = (int64_t)(y * scale) - hy;
+    valid = valid && left >= INT32_MIN && left <= INT32_MAX && top >= INT32_MIN && top <= INT32_MAX;
     if (!update_image && sprite->visible && valid &&
         sprite->x == (int)left && sprite->y == (int)top) return;
     damage_sprite(sprite);
