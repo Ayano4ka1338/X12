@@ -11,6 +11,7 @@ struct x12_window {
     struct wlr_scene_tree *tree;
     struct x11_window *x11_proxy;
     void (*configure_size)(struct x12_window *window, int width, int height);
+    void (*raise)(struct x12_window *window);
     void (*close)(struct x12_window *window);
     void (*activate)(struct x12_window *window, bool active);
     void (*input)(struct x12_window *window, const struct x12_input_event *event);
