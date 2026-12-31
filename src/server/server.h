@@ -28,7 +28,7 @@ struct x12_server {
     struct wl_signal workarea_changed;
     struct wl_listener layer_layout_change;
     struct x12_window *layer_keyboard;
-    struct wlr_scene_rect *screen_saver;
+    struct wlr_scene_buffer *screen_saver;
     struct x12_layout layout;
     struct wl_list output_managers;
     uint32_t output_serial;

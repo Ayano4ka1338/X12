@@ -95,9 +95,8 @@ bool x12_screen_saver_set(struct x12_server *server, bool active)
     }
     struct wlr_box box;
     x12_layout_box(&server->layout, NULL, &box);
-    const float black[4] = {0, 0, 0, 1};
-    server->screen_saver = wlr_scene_rect_create(&server->scene->tree,
-        box.width, box.height, black);
+    server->screen_saver = x12_scene_fill(&server->scene->tree,
+        box.width, box.height, 0xff000000u);
     if (!server->screen_saver)
         return false;
     wlr_scene_node_set_position(&server->screen_saver->node, box.x, box.y);

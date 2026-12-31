@@ -209,7 +209,7 @@ struct x11_window {
     struct x11_window *parent;
     struct x12_window *wayland;
     struct wl_list link, properties, children, sibling;
-    struct wlr_scene_rect *background, *border;
+    struct wlr_scene_buffer *background, *border;
     struct wlr_scene_buffer *content;
     struct x12_pixels *pixels;
     struct wl_list pending_link;
@@ -1111,14 +1111,6 @@ static bool resource_id_available(struct x11_client *client, uint32_t id)
 static uint32_t drawable_mask(unsigned depth)
 {
     return UINT32_MAX >> (32 - depth);
-}
-
-static void pixel_color(uint32_t pixel, float color[4])
-{
-    color[0] = ((pixel >> 16) & 255) / 255.0f;
-    color[1] = ((pixel >> 8) & 255) / 255.0f;
-    color[2] = (pixel & 255) / 255.0f;
-    color[3] = 1.0f;
 }
 
 static uint8_t *queue_sized_event(struct x11_client *client, uint8_t type, size_t size)
@@ -2243,6 +2235,16 @@ static void structure_event(struct x11_window *window, uint8_t type)
     structure_parent_event(window, window->parent, type);
 }
 
+static void clip_fill(struct wlr_scene_buffer *fill, const struct wlr_box *clip)
+{
+    if (!fill) return;
+    bool visible = !x12_box_empty(clip);
+    wlr_scene_node_set_enabled(&fill->node, visible);
+    if (!visible) return;
+    wlr_scene_node_set_position(&fill->node, clip->x, clip->y);
+    wlr_scene_buffer_set_dest_size(fill, clip->width, clip->height);
+}
+
 /* A child drawable is visible only within the inner bounds of its ancestors. */
 static void clip_window_scene(struct x11_window *window, bool descendants)
 {
@@ -2258,23 +2260,11 @@ static void clip_window_scene(struct x11_window *window, bool descendants)
         x12_box_intersection(&clip, &clip, &bounds);
         child = parent;
     }
-    if (window->border) {
-        wlr_scene_node_set_enabled(&window->border->node, !x12_box_empty(&clip));
-        if (!x12_box_empty(&clip)) {
-            wlr_scene_node_set_position(&window->border->node, clip.x, clip.y);
-            wlr_scene_rect_set_size(window->border, clip.width, clip.height);
-        }
-    }
+    clip_fill(window->border, &clip);
 
     struct wlr_box inner = {0, 0, window->width, window->height};
     x12_box_intersection(&clip, &clip, &inner);
-    if (window->background) {
-        wlr_scene_node_set_enabled(&window->background->node, !x12_box_empty(&clip));
-        if (!x12_box_empty(&clip)) {
-            wlr_scene_node_set_position(&window->background->node, clip.x, clip.y);
-            wlr_scene_rect_set_size(window->background, clip.width, clip.height);
-        }
-    }
+    clip_fill(window->background, &clip);
     if (window->content) {
         if (window->content->buffer) {
             struct wlr_box buffer = {0, 0, window->content->buffer->width,
@@ -2549,6 +2539,20 @@ static void change_window_attributes(struct x11_client *client, size_t size)
         request_error(client, X_ChangeWindowAttributes, BadAccess, id);
         return;
     }
+    bool repaint_border = window && window->border && (mask & CWBorderPixel) &&
+        window->border_pixel != border_pixel;
+    bool repaint_background = window && window->background && !window->input_only &&
+        (mask & (CWBackPixel | CWBackPixmap)) && (window->background_none != background_none ||
+        (!background_none && window->background_pixel != background));
+    struct x12_pixels *edge = repaint_border ? x12_solid_pixel(0xff000000u | border_pixel) : NULL;
+    struct x12_pixels *face = repaint_background && !background_none ?
+        x12_solid_pixel(0xff000000u | background) : NULL;
+    if ((repaint_border && !edge) || (repaint_background && !background_none && !face)) {
+        if (edge) x12_pixels_unref(edge);
+        if (face) x12_pixels_unref(face);
+        request_error(client, X_ChangeWindowAttributes, BadAlloc, id);
+        return;
+    }
     bool wm_changed = !window && ((*target ^ selected) & SubstructureRedirectMask);
     *target = selected;
     if (wm_changed)
@@ -2563,10 +2567,9 @@ static void change_window_attributes(struct x11_client *client, size_t size)
         if (mask & CWCursor)
             x12_update_cursor(client->server->compositor);
         window->border_pixel = border_pixel;
-        if (window->border && (mask & CWBorderPixel)) {
-            float color[4];
-            pixel_color(border_pixel, color);
-            wlr_scene_rect_set_color(window->border, color);
+        if (edge) {
+            wlr_scene_buffer_set_buffer(window->border, &edge->buffer);
+            x12_pixels_unref(edge);
         }
         window->override_redirect = override;
         window->bit_gravity = bit_gravity;
@@ -2574,8 +2577,6 @@ static void change_window_attributes(struct x11_client *client, size_t size)
         window->dont_propagate = dont_propagate;
         window->view.focusable = !override && !window->input_only;
         if (mask & (CWBackPixel | CWBackPixmap)) {
-            float color[4];
-            pixel_color(background, color);
             export_damage(window);
             window->background_pixel = background;
             window->background_none = background_none;
@@ -2585,10 +2586,9 @@ static void change_window_attributes(struct x11_client *client, size_t size)
                 pixmap_unref(window->background_tile);
                 window->background_tile = tile;
             }
-            if (window->background && !window->input_only) {
-                if (background_none)
-                    memset(color, 0, sizeof(color));
-                wlr_scene_rect_set_color(window->background, color);
+            if (repaint_background) {
+                wlr_scene_buffer_set_buffer(window->background, face ? &face->buffer : NULL);
+                if (face) x12_pixels_unref(face);
             }
         }
     }
@@ -2730,11 +2730,9 @@ static void create_window(struct x11_client *client, size_t size)
     }
     window->colormap = colormap;
     window->visual = visual ? visual : parent && parent->visual ? parent->visual : X11_VISUAL;
-    float color[4];
     if (border_width) {
-        pixel_color(border_pixel, color);
-        window->border = wlr_scene_rect_create(window->view.tree,
-            width + 2 * border_width, height + 2 * border_width, color);
+        window->border = x12_scene_fill(window->view.tree,
+            width + 2 * border_width, height + 2 * border_width, 0xff000000u | border_pixel);
         if (!window->border) {
             wlr_scene_node_destroy(&window->view.tree->node);
             free(window);
@@ -2743,11 +2741,9 @@ static void create_window(struct x11_client *client, size_t size)
         }
         wlr_scene_node_set_position(&window->border->node, -border_width, -border_width);
     }
-    pixel_color(background, color);
-    if (input_only || background_none)
-        memset(color, 0, sizeof(color));
     /* InputOnly windows participate in scene picking with no visible fill. */
-    window->background = wlr_scene_rect_create(window->view.tree, width, height, color);
+    window->background = x12_scene_fill(window->view.tree, width, height,
+        input_only || background_none ? 0 : 0xff000000u | background);
     if (!window->background) {
         wlr_scene_node_destroy(&window->view.tree->node);
         free(window);
@@ -3127,12 +3123,10 @@ static void configure_window(struct x11_client *client, size_t size)
     bool resized = width != window->width || height != window->height;
     bool moved = x != window->x || y != window->y;
     bool border_changed = border != window->border_width;
-    struct wlr_scene_rect *new_border = NULL;
+    struct wlr_scene_buffer *new_border = NULL;
     if (border_changed && border && !window->border) {
-        float color[4];
-        pixel_color(window->border_pixel, color);
-        new_border = wlr_scene_rect_create(window->view.tree,
-            width + 2 * border, height + 2 * border, color);
+        new_border = x12_scene_fill(window->view.tree,
+            width + 2 * border, height + 2 * border, 0xff000000u | window->border_pixel);
         if (!new_border) {
             request_error(client, X_ConfigureWindow, BadAlloc, 0);
             return;

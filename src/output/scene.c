@@ -10,6 +10,38 @@
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_scene.h>
 
+/* A single immutable pixel also represents the fill on renderer-backed
+ * outputs. Native composition expands the color directly into damaged spans. */
+struct x12_pixels *x12_solid_pixel(uint32_t argb)
+{
+    struct x12_pixels *pixel = x12_pixels_create(1, 1);
+    if (!pixel) return NULL;
+    if ((argb >> 24) != 255) pixel->format = DRM_FORMAT_ARGB8888;
+    *pixel->data = argb;
+    return pixel;
+}
+
+/* An unpainted X11 background still defines a pointer target. */
+static bool fill_input(struct wlr_scene_buffer *fill, double *x, double *y)
+{
+    return *x >= 0 && *y >= 0 && *x < fill->dst_width && *y < fill->dst_height;
+}
+
+struct wlr_scene_buffer *x12_scene_fill(struct wlr_scene_tree *parent,
+                                        int width, int height, uint32_t argb)
+{
+    struct x12_pixels *pixel = argb ? x12_solid_pixel(argb) : NULL;
+    if (argb && !pixel) return NULL;
+    struct wlr_scene_buffer *fill = wlr_scene_buffer_create(parent, pixel ? &pixel->buffer : NULL);
+    if (pixel) x12_pixels_unref(pixel);
+    if (fill) {
+        fill->point_accepts_input = fill_input;
+        wlr_scene_buffer_set_filter_mode(fill, WLR_SCALE_FILTER_NEAREST);
+        wlr_scene_buffer_set_dest_size(fill, width, height);
+    }
+    return fill;
+}
+
 /* Disabled ancestors exclude a node from input, but callers translating
  * coordinates still need its origin while it is unmapped. */
 bool x12_scene_origin(const struct wlr_scene_node *node, int *x, int *y)
@@ -42,22 +74,17 @@ struct wlr_scene_node *x12_scene_hit(struct wlr_scene_node *node, double x, doub
         }
         return NULL;
     }
-    if (x < 0 || y < 0) return NULL;
-    if (node->type == WLR_SCENE_NODE_RECT) {
-        struct wlr_scene_rect *rect = wl_container_of(node, rect, node);
-        if (x >= rect->width || y >= rect->height) return NULL;
-    } else {
-        struct wlr_scene_buffer *b = wl_container_of(node, b, node);
-        if (!b->buffer && !b->texture) return NULL;
-        int w = b->dst_width, h = b->dst_height;
-        if (!w || !h) {
-            bool swap = b->transform & 1;
-            w = swap ? b->buffer_height : b->buffer_width;
-            h = swap ? b->buffer_width : b->buffer_height;
-        }
-        if (x >= w || y >= h) return NULL;
-        if (b->point_accepts_input && !b->point_accepts_input(b, &x, &y)) return NULL;
+    if (node->type != WLR_SCENE_NODE_BUFFER || x < 0 || y < 0) return NULL;
+    struct wlr_scene_buffer *b = wl_container_of(node, b, node);
+    if (!b->buffer && !b->texture && !b->point_accepts_input) return NULL;
+    int w = b->dst_width, h = b->dst_height;
+    if (!w || !h) {
+        bool swap = b->transform & 1;
+        w = swap ? b->buffer_height : b->buffer_width;
+        h = swap ? b->buffer_width : b->buffer_height;
     }
+    if (x >= w || y >= h) return NULL;
+    if (b->point_accepts_input && !b->point_accepts_input(b, &x, &y)) return NULL;
     *sx = x;
     *sy = y;
     return node;
@@ -168,21 +195,7 @@ static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, in
         if (node->type == WLR_SCENE_NODE_TREE) {
             struct wlr_scene_tree *child = wl_container_of(node, child, node);
             if (!collect(frame, child, x, y)) return false;
-        } else if (node->type == WLR_SCENE_NODE_RECT) {
-            struct wlr_scene_rect *rect = wl_container_of(node, rect, node);
-            if (!rect->width || !rect->height || !rect->color[3]) continue;
-            struct x12_layer_image *layer = append(frame, x, y);
-            if (!layer) return false;
-            layer->width = rect->width;
-            layer->height = rect->height;
-            /* Scene colors are premultiplied. Keep the high byte of each
-             * 16-bit channel to match the fallback renderer's quantization. */
-            layer->alpha = rect->color[3] < 1;
-            for (int i = 0; i < 4; i++) {
-                uint32_t channel = (uint32_t)(rect->color[i] * 65535) >> 8;
-                layer->color |= channel << (i == 3 ? 24 : 16 - 8 * i);
-            }
-        } else {
+        } else if (node->type == WLR_SCENE_NODE_BUFFER) {
             struct wlr_scene_buffer *b = wl_container_of(node, b, node);
             if (!b->buffer && !b->texture) continue;
             if (!b->buffer || b->opacity != 1)
@@ -191,9 +204,16 @@ static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, in
             if (!src || src->accessing_data_ptr) return false;
             struct x12_layer_image *layer = append(frame, x, y);
             if (!layer) return false;
-            layer->source = b;
-            uint32_t format;
             const struct x12_pixels *local = x12_pixels_from_buffer(src);
+            if (local && src->width == 1 && src->height == 1 &&
+                local->format == DRM_FORMAT_XRGB8888) {
+                layer->width = b->dst_width ? b->dst_width : 1;
+                layer->height = b->dst_height ? b->dst_height : 1;
+                layer->color = 0xff000000u | *local->data;
+                continue;
+            }
+            uint32_t format;
+            layer->source = b;
             if (local) {
                 layer->pixels = local->data;
                 layer->stride = (size_t)src->width * 4;
@@ -211,7 +231,7 @@ static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, in
             layer->height = src->height;
             layer->alpha = format == DRM_FORMAT_ARGB8888;
             if (!set_view(layer, b)) return false;
-        }
+        } else return false;
     }
     return true;
 }

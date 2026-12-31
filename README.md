@@ -144,6 +144,9 @@ virtual frames. Moving the cursor repaints its previous and current bounds.
 X12 maintains its own X11 window hierarchy and stacking order. Tree queries,
 visibility, coordinate translation and nested X11 exports use that hierarchy.
 The compositor mirrors stacking changes into the shared render tree.
+X12 draws X11 backgrounds, borders and screen blanking as solid colors
+during native composition. Each fill uses one pixel for the shared render
+tree. Unpainted backgrounds retain their input bounds without a pixel buffer.
 
 X12 still requires wlroots for the scene tree and its damage events, core
 Wayland objects, XDG shell, seat and output integration, backend mode testing

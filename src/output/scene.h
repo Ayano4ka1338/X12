@@ -3,6 +3,12 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+struct wlr_scene_tree;
+struct wlr_scene_buffer;
+struct x12_pixels *x12_solid_pixel(uint32_t argb);
+struct wlr_scene_buffer *x12_scene_fill(struct wlr_scene_tree *parent,
+                                        int width, int height, uint32_t argb);
+
 struct wlr_scene_output;
 struct wlr_scene_node;
 bool x12_scene_origin(const struct wlr_scene_node *node, int *x, int *y);
