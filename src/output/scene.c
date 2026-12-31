@@ -42,6 +42,28 @@ struct wlr_scene_buffer *x12_scene_fill(struct wlr_scene_tree *parent,
     return fill;
 }
 
+/* Resolve a relative placement or an edge of the mixed X11/Wayland stack
+ * to its predecessor. Let the render tree damage the affected area. */
+void x12_scene_stack(struct wlr_scene_node *node, struct wlr_scene_node *sibling,
+                     enum x12_stack_position position)
+{
+    if (!node->parent || node == sibling || (sibling && sibling->parent != node->parent))
+        return;
+    struct wl_list *children = &node->parent->children;
+    struct wl_list *after;
+    if (sibling)
+        after = position == X12_ABOVE ? &sibling->link : sibling->link.prev;
+    else
+        after = position == X12_ABOVE ? children->prev : children;
+    if (after == &node->link || after == node->link.prev) return;
+    if (after == children) {
+        wlr_scene_node_lower_to_bottom(node);
+    } else {
+        struct wlr_scene_node *previous = wl_container_of(after, previous, link);
+        wlr_scene_node_place_above(node, previous);
+    }
+}
+
 /* Disabled ancestors exclude a node from input, but callers translating
  * coordinates still need its origin while it is unmapped. */
 bool x12_scene_origin(const struct wlr_scene_node *node, int *x, int *y)

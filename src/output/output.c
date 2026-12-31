@@ -129,7 +129,7 @@ static void frame(struct wl_listener *listener, void *data)
     if (output->server->x11)
         x12_x11_flush_pixels(output->server->x11);
     if (output->server->screen_saver)
-        wlr_scene_node_raise_to_top(&output->server->screen_saver->node);
+        x12_scene_stack(&output->server->screen_saver->node, NULL, X12_ABOVE);
     uint32_t previous = output->scene->output->commit_seq;
     if (x12_scene_commit(output->scene))
         x12_presentation_frame(&output->timing, output->scene,

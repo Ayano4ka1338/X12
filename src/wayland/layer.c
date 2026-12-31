@@ -1,4 +1,5 @@
 #include "../core/window.h"
+#include "../output/scene.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -441,7 +442,7 @@ static void get_popup(struct wl_client *client, struct wl_resource *resource,
             layer->popup_tree->node.data = &layer->window;
         }
         wlr_scene_node_set_position(&layer->popup_tree->node, parent->node.x, parent->node.y);
-        wlr_scene_node_raise_to_top(&layer->popup_tree->node);
+        x12_scene_stack(&layer->popup_tree->node, NULL, X12_ABOVE);
         parent = layer->popup_tree;
     }
     if (!x12_wayland_attach_popup(server, parent, popup))

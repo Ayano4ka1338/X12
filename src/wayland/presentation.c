@@ -151,16 +151,27 @@ static void submit(struct frame *frame, struct wlr_surface *surface)
     wl_list_init(&t->current);
 }
 
-static void frame_done(struct wlr_scene_buffer *buffer, int x, int y, void *data)
+/* The primary output already accounts for visibility and output overlap.
+ * Traverse in paint order, skipping entire hidden subtrees. */
+static void finish_tree(struct frame *frame, struct wlr_scene_tree *tree)
 {
-    (void)x; (void)y;
-    struct frame *frame = data;
-    if (buffer->primary_output != frame->scene) return;
-    if (frame->timing) {
-        struct wlr_scene_surface *view = wlr_scene_surface_try_from_buffer(buffer);
-        if (view) submit(frame, view->surface);
+    struct wlr_scene_node *node, *next;
+    wl_list_for_each_safe(node, next, &tree->children, link) {
+        if (!node->enabled) continue;
+        if (node->type == WLR_SCENE_NODE_TREE) {
+            struct wlr_scene_tree *child = wl_container_of(node, child, node);
+            finish_tree(frame, child);
+            continue;
+        }
+        if (node->type != WLR_SCENE_NODE_BUFFER) continue;
+        struct wlr_scene_buffer *buffer = wl_container_of(node, buffer, node);
+        if (buffer->primary_output != frame->scene) continue;
+        if (frame->timing) {
+            struct wlr_scene_surface *view = wlr_scene_surface_try_from_buffer(buffer);
+            if (view) submit(frame, view->surface);
+        }
+        wl_signal_emit_mutable(&buffer->events.frame_done, &frame->now);
     }
-    wl_signal_emit_mutable(&buffer->events.frame_done, &frame->now);
 }
 
 void x12_presentation_frame(struct x12_presentation *timing, struct wlr_scene_output *scene,
@@ -170,7 +181,7 @@ void x12_presentation_frame(struct x12_presentation *timing, struct wlr_scene_ou
      * Only a real submission can consume presentation requests. */
     struct frame frame = {.timing = submitted ? timing : NULL, .scene = scene};
     clock_gettime(CLOCK_MONOTONIC, &frame.now);
-    wlr_scene_output_for_each_buffer(scene, frame_done, &frame);
+    finish_tree(&frame, &scene->scene->tree);
     if (cursor) {
         if (submitted) submit(&frame, cursor);
         wlr_surface_send_frame_done(cursor, &frame.now);

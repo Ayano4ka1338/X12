@@ -500,7 +500,7 @@ static void attach_window(struct x11_window *window, struct x11_window *parent)
     if (view->tree->node.parent != tree)
         wlr_scene_node_reparent(&view->tree->node, tree);
     else
-        wlr_scene_node_raise_to_top(&view->tree->node);
+        x12_scene_stack(&view->tree->node, NULL, X12_ABOVE);
 }
 
 static bool overlaps(const struct x11_window *a, const struct x11_window *b)
@@ -540,33 +540,21 @@ static bool restack(struct x11_window *window, struct x11_window *sibling, unsig
         after = mode == Above ? &sibling->sibling : sibling->sibling.prev;
     else
         after = mode == Above ? stack->prev : stack;
-    if (after == &window->sibling || after == window->sibling.prev) {
-        /* Native Wayland windows may share the root with X11 windows. */
-        if (!sibling && !window->parent && mode == Above)
-            wlr_scene_node_raise_to_top(&window->view.tree->node);
-        else if (!sibling && !window->parent && mode == Below)
-            wlr_scene_node_lower_to_bottom(&window->view.tree->node);
+    bool changed = after != &window->sibling && after != window->sibling.prev;
+    if (changed) {
+        wl_list_remove(&window->sibling);
+        wl_list_insert(after, &window->sibling);
+    } else if (sibling || window->parent) {
         return false;
     }
-    wl_list_remove(&window->sibling);
-    wl_list_insert(after, &window->sibling);
 
-    /* A lowered child must still paint above its parent's own pixels. */
-    struct wlr_scene_node *node = &window->view.tree->node;
-    if (mode == Above && !sibling)
-        wlr_scene_node_raise_to_top(node);
-    else if (mode == Below && !sibling && !window->parent)
-        wlr_scene_node_lower_to_bottom(node);
-    else if (sibling && mode == Below)
-        wlr_scene_node_place_below(node, &sibling->view.tree->node);
-    else if (after != stack) {
-        struct x11_window *below = wl_container_of(after, below, sibling);
-        wlr_scene_node_place_above(node, &below->view.tree->node);
-    } else {
-        struct x11_window *above = wl_container_of(window->sibling.next, above, sibling);
-        wlr_scene_node_place_below(node, &above->view.tree->node);
-    }
-    return true;
+    /* A root may cross native Wayland windows even when XQueryTree stays
+     * unchanged. A lowered child must stay above its parent's own pixels. */
+    if (!sibling && window->parent && mode == Below)
+        sibling = wl_container_of(window->sibling.next, sibling, sibling);
+    x12_scene_stack(&window->view.tree->node, sibling ? &sibling->view.tree->node : NULL,
+                    mode == Above ? X12_ABOVE : X12_BELOW);
+    return changed;
 }
 
 static void raise_window(struct x12_window *view)
@@ -3131,7 +3119,7 @@ static void configure_window(struct x11_client *client, size_t size)
             request_error(client, X_ConfigureWindow, BadAlloc, 0);
             return;
         }
-        wlr_scene_node_lower_to_bottom(&new_border->node);
+        x12_scene_stack(&new_border->node, NULL, X12_BELOW);
     }
     struct wlr_box preserved = {0};
     if (resized && !resize_window_pixels(window, width, height,
@@ -3605,7 +3593,7 @@ static bool publish_region(struct x11_window *window, struct x12_pixels *pixels,
     schedule_pixels(window);
     /* Keep the drawable below every child regardless of X11 stacking changes. */
     if (window->background)
-        wlr_scene_node_place_above(&window->content->node, &window->background->node);
+        x12_scene_stack(&window->content->node, &window->background->node, X12_ABOVE);
     return true;
 }
 

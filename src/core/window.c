@@ -1,4 +1,5 @@
 #include "window.h"
+#include "../output/scene.h"
 #include <wlr/types/wlr_seat.h>
 
 bool x12_window_init(struct x12_window *window, struct x12_server *server,
@@ -23,7 +24,7 @@ void x12_window_focus(struct x12_window *window)
     if (window->raise)
         window->raise(window);
     else if (!window->x11_proxy)
-        wlr_scene_node_raise_to_top(&window->tree->node);
+        x12_scene_stack(&window->tree->node, NULL, X12_ABOVE);
     x12_window_set_focus(window->server, window);
 }
 
