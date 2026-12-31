@@ -27,10 +27,12 @@ static inline uint32_t mix(uint32_t a, uint32_t b, unsigned weight)
     return ((rb >> 8) & mask) | (ag & (mask << 8));
 }
 
-static inline uint32_t sample(const struct x12_layer_image *layer, double x, double y)
+/* Inline both sampling steps so the common 32-bit path resolves the
+ * format at compile time, including all four bilinear taps. */
+static inline __attribute__((always_inline)) uint32_t sample(
+        const struct x12_layer_image *layer, struct x12_format format, double x, double y)
 {
     int right = layer->buffer_width - 1, bottom = layer->buffer_height - 1;
-    size_t pitch = layer->stride / 4;
     if (!layer->nearest) {
         x -= .5;
         y -= .5;
@@ -40,22 +42,28 @@ static inline uint32_t sample(const struct x12_layer_image *layer, double x, dou
     if (x > right) x = right;
     if (y > bottom) y = bottom;
     int ix = x, iy = y;
-    const uint32_t *p = layer->pixels + layer->offset + (size_t)iy * pitch + ix;
-    if (layer->nearest) return *p;
+    const uint8_t *p = (const uint8_t *)layer->pixels + layer->offset +
+        (size_t)iy * layer->stride + (size_t)ix * format.bytes;
+    uint32_t top = x12_read_pixel(p, format);
+    if (layer->nearest) return top;
     unsigned fx = (x - ix) * 256 + .5, fy = (y - iy) * 256 + .5;
-    uint32_t top = fx ? mix(p[0], p[1], fx) : p[0];
+    if (fx) top = mix(top, x12_read_pixel(p + format.bytes, format), fx);
     if (!fy) return top;
-    p += pitch;
-    return mix(top, fx ? mix(p[0], p[1], fx) : p[0], fy);
+    p += layer->stride;
+    uint32_t lower = x12_read_pixel(p, format);
+    if (fx) lower = mix(lower, x12_read_pixel(p + format.bytes, format), fx);
+    return mix(top, lower, fy);
 }
 
-static void sample_row(const struct x12_layer_image *layer, uint32_t *dst, int x, int y, int n)
+static inline __attribute__((always_inline)) void sample_row(
+        const struct x12_layer_image *layer, struct x12_format format,
+        uint32_t *dst, int x, int y, int n)
 {
     double sx = layer->sx + y * layer->yx;
     double sy = layer->sy + y * layer->yy;
     for (int i = 0; i < n; i++) {
-        uint32_t color = sample(layer, sx + (x + i) * layer->xx, sy + (x + i) * layer->xy);
-        dst[i] = layer->alpha ? over(color, dst[i]) : color;
+        uint32_t color = sample(layer, format, sx + (x + i) * layer->xx, sy + (x + i) * layer->xy);
+        dst[i] = layer->format.alpha ? over(color, dst[i]) : color;
     }
 }
 
@@ -72,18 +80,35 @@ static void paint(uint32_t *pixels, size_t stride, const struct x12_layer_image 
             if (!layer) {
                 memset(dst, 0, (size_t)length * 4);
             } else if (!layer->pixels) {
-                if (layer->alpha) {
+                if (layer->format.alpha) {
                     for (int x = 0; x < length; x++) dst[x] = over(layer->color, dst[x]);
                 } else {
                     for (int x = 0; x < length; x++) dst[x] = layer->color;
                 }
             } else if (layer->buffer_width) {
-                sample_row(layer, dst, b->x1 - layer->x, y - layer->y, length);
+                /* XRGB and ARGB share the same channel order. The high byte
+                 * is ignored on opaque layers. Select the reader once per row. */
+                int sx = b->x1 - layer->x, sy = y - layer->y;
+                if (layer->format.code == DRM_FORMAT_XRGB8888 ||
+                    layer->format.code == DRM_FORMAT_ARGB8888)
+                    sample_row(layer, x12_format(DRM_FORMAT_ARGB8888), dst, sx, sy, length);
+                else
+                    sample_row(layer, layer->format, dst, sx, sy, length);
             } else {
-                const uint32_t *src = layer->pixels + layer->offset +
-                    (size_t)(y - layer->y) * (layer->stride / 4) + (b->x1 - layer->x);
-                if (!layer->alpha) memcpy(dst, src, (size_t)length * 4);
-                else for (int x = 0; x < length; x++) dst[x] = over(src[x], dst[x]);
+                struct x12_format format = layer->format;
+                const uint8_t *src = (const uint8_t *)layer->pixels + layer->offset +
+                    (size_t)(y - layer->y) * layer->stride + (size_t)(b->x1 - layer->x) * format.bytes;
+                if (format.code == DRM_FORMAT_XRGB8888) {
+                    memcpy(dst, src, (size_t)length * 4);
+                } else if (format.code == DRM_FORMAT_ARGB8888) {
+                    for (int x = 0; x < length; x++, src += 4)
+                        dst[x] = over(x12_read_pixel(src, x12_format(DRM_FORMAT_ARGB8888)), dst[x]);
+                } else {
+                    for (int x = 0; x < length; x++, src += format.bytes) {
+                        uint32_t color = x12_read_pixel(src, format);
+                        dst[x] = format.alpha ? over(color, dst[x]) : color;
+                    }
+                }
             }
         }
     }
@@ -106,13 +131,14 @@ bool x12_compose(uint32_t *pixels, size_t stride, int width, int height,
         pixman_region32_init(&layer->visible);
         int row_width = layer->buffer_width ? layer->buffer_width : layer->width;
         if (layer->width <= 0 || layer->height <= 0 ||
-            ((layer->pixels || layer->map) && (layer->stride % 4 || layer->stride / 4 < (size_t)row_width))) {
+            ((layer->pixels || layer->map) && (!layer->format.bytes ||
+             layer->stride / layer->format.bytes < (size_t)row_width))) {
             ok = false;
             break;
         }
         ok = pixman_region32_intersect_rect(&layer->visible, &remaining,
             layer->x, layer->y, layer->width, layer->height);
-        if (ok && !layer->alpha)
+        if (ok && !layer->format.alpha)
             ok = pixman_region32_subtract(&remaining, &remaining, &layer->visible);
     }
     if (ok) paint(pixels, stride, NULL, &remaining);

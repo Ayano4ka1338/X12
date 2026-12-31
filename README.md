@@ -103,8 +103,10 @@ unless a newer frame is ready. Display refresh and application frame rates
 can differ.
 
 Headless, NVIDIA and fbdev sessions share X12's virtual output, monotonic
-frame clock and two memory buffers. X12 composites XRGB and premultiplied
-ARGB layers directly, skipping covered and unchanged pixels. X12 implements
+frame clock and two memory buffers. X12 composites visible, changed regions
+directly from packed shared-memory buffers. It supports RGB565 and BGR565,
+the eight 8888 layouts and the four 2101010 layouts. The compositor converts
+10-bit channels to 8 bits for the destination page. X12 implements
 `wp_viewporter` for client cropping and scaling. Source rectangles are checked
 on surface commit after applying the buffer transform and scale. The software
 compositor samples rotated and mirrored buffers with nearest or bilinear
@@ -250,7 +252,9 @@ X12 reads Xcursor themes directly, including inherited themes and animated
 cursors. It honors `XCURSOR_THEME`, `XCURSOR_PATH` and `XCURSOR_SIZE` (24 by
 default). The core theme uses the installed cursor.pcf.gz font, including
 its masks and hotspots. X12 draws built-in shapes for missing cursors.
-Applications can still supply their own Wayland cursor surfaces.
+Applications can supply Wayland cursor surfaces. X12 samples shared-memory
+cursors directly into the sprite, including cropping, rotation and scaling.
+GPU-only images and released sources can still use texture readback.
 
 Native X11 pointer grabs can confine the cursor to the visible bounds of
 a window. Empty bitmap cursor masks hide the pointer during capture.

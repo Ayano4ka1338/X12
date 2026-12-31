@@ -134,8 +134,7 @@ static bool map_client(struct x12_layer_image *layer)
     size_t stride;
     if (!wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
                                           &pixels, &format, &stride)) return false;
-    if (stride != layer->stride ||
-        format != (layer->alpha ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_XRGB8888)) {
+    if (stride != layer->stride || format != layer->format.code) {
         wlr_buffer_end_data_ptr_access(buffer);
         return false;
     }
@@ -178,7 +177,7 @@ static bool set_view(struct x12_layer_image *layer, const struct wlr_scene_buffe
         src = (struct wlr_fbox){0, 0, width, height};
     if (!(src.x >= 0 && src.y >= 0 && src.width > 0 && src.height > 0 &&
           src.x + src.width <= width && src.y + src.height <= height) ||
-        layer->stride / 4 < (size_t)width) return false;
+        layer->stride / layer->format.bytes < (size_t)width) return false;
 
     struct x12_axes axes = x12_buffer_axes(node->transform);
     bool swap = axes.swap;
@@ -186,7 +185,7 @@ static bool set_view(struct x12_layer_image *layer, const struct wlr_scene_buffe
         src.width == (swap ? layer->height : layer->width) &&
         src.height == (swap ? layer->width : layer->height);
     if (exact && node->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
-        layer->offset = (size_t)src.y * (layer->stride / 4) + (size_t)src.x;
+        layer->offset = (size_t)src.y * layer->stride + (size_t)src.x * layer->format.bytes;
         return true;
     }
 
@@ -262,8 +261,8 @@ static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, in
                 layer->map = map_client;
                 layer->unmap = unmap_client;
             }
-            if (format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ARGB8888) return false;
-            layer->alpha = format == DRM_FORMAT_ARGB8888;
+            layer->format = x12_format(format);
+            if (!layer->format.bytes) return false;
             if (!set_view(layer, b, src->width, src->height)) return false;
         } else return false;
     }
@@ -281,7 +280,7 @@ static bool cursor_layer(struct frame *frame, struct wlr_output *out)
     layer->width = sprite->image->buffer.width;
     layer->height = sprite->image->buffer.height;
     layer->stride = (size_t)layer->width * 4;
-    layer->alpha = true;
+    layer->format = x12_format(DRM_FORMAT_ARGB8888);
     return true;
 }
 

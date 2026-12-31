@@ -5,7 +5,7 @@
 #include "../wayland/viewport.h"
 #include "../server/server.h"
 #include "../core/pixels.h"
-#include <drm_fourcc.h>
+#include "../core/format.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,11 +51,14 @@ bool x12_cursor_absolute(struct x12_server *server, struct wlr_pointer *pointer,
     return isfinite(*x) && isfinite(*y);
 }
 
-/* The output cursor API takes a pixel buffer. Keep the direct path for
- * matching buffers and sample scaled or cropped images only on commits. */
-static struct x12_pixels *sample_image(const uint32_t *src, int sw, int sh,
-        const struct wlr_fbox *box, enum wl_output_transform transform, int w, int h)
+/* Snapshot only the requested cursor image while the client buffer is
+ * accessible. The sprite must not retain a pointer into a shared pool. */
+static struct x12_pixels *sample_image(const void *src, size_t stride, uint32_t code,
+        int sw, int sh, const struct wlr_fbox *box, enum wl_output_transform transform,
+        int w, int h)
 {
+    struct x12_format format = x12_format(code);
+    if (!format.bytes || stride / format.bytes < (size_t)sw) return NULL;
     struct x12_pixels *dst = x12_pixels_create(w, h);
     if (!dst) return NULL;
     dst->format = DRM_FORMAT_ARGB8888;
@@ -67,11 +70,52 @@ static struct x12_pixels *sample_image(const uint32_t *src, int sw, int sh,
             if (axes.reverse_x) a = 1 - a;
             if (axes.reverse_y) b = 1 - b;
             int sx = box->x + a * box->width, sy = box->y + b * box->height;
-            if (sx >= 0 && sx < sw && sy >= 0 && sy < sh)
-                dst->data[(size_t)y * w + x] = src[(size_t)sy * sw + sx];
+            if (sx >= 0 && sx < sw && sy >= 0 && sy < sh) {
+                const uint8_t *row = (const uint8_t *)src + (size_t)sy * stride;
+                dst->data[(size_t)y * w + x] = x12_read_pixel(row + (size_t)sx * format.bytes, format);
+            }
         }
     }
     return dst;
+}
+
+static struct x12_pixels *surface_image(struct wlr_surface *surface, int w, int h)
+{
+    struct wlr_buffer *buffer = surface->buffer->source;
+    struct wlr_fbox box;
+    x12_viewport_source(&surface->current, &box);
+    enum wl_output_transform transform = surface->current.transform;
+    struct wlr_shm_attributes shm;
+    if (buffer && !buffer->accessing_data_ptr && wlr_buffer_get_shm(buffer, &shm)) {
+        void *data;
+        size_t stride;
+        uint32_t code;
+        if (wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
+                                             &data, &code, &stride)) {
+            struct x12_pixels *image = sample_image(data, stride, code,
+                buffer->width, buffer->height, &box, transform, w, h);
+            wlr_buffer_end_data_ptr_access(buffer);
+            if (image) return image;
+        }
+    }
+
+    /* GPU-only buffers and released sources may have just a texture. */
+    struct wlr_texture *texture = surface->buffer->texture;
+    if (!texture || (uint64_t)texture->width * texture->height > 4096 * 4096) return NULL;
+    struct x12_pixels *raw = x12_pixels_create(texture->width, texture->height);
+    if (!raw) return NULL;
+    raw->format = DRM_FORMAT_ARGB8888;
+    size_t stride = (size_t)texture->width * 4;
+    struct x12_pixels *image = NULL;
+    if (wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
+            .data = raw->data, .format = raw->format, .stride = stride})) {
+        if (!surface->current.viewport.has_src && !transform &&
+            w == raw->buffer.width && h == raw->buffer.height) return raw;
+        image = sample_image(raw->data, stride, raw->format, raw->buffer.width,
+                             raw->buffer.height, &box, transform, w, h);
+    }
+    x12_pixels_unref(raw);
+    return image;
 }
 
 /* The image and its hotspot share a pixel grid. Round both once, keeping
@@ -97,31 +141,21 @@ static void output_image(struct x12_sprite *sprite)
     double scale = sprite->scene->output->scale;
     if (surface && surface->buffer) {
         const struct wlr_surface_state *state = &surface->current;
-        struct wlr_texture *texture = surface->buffer->texture;
         buffer = surface->buffer->source;
         double width = state->width * scale, height = state->height * scale;
-        bool sample = state->viewport.has_src || state->transform || !texture ||
-                      width != texture->width || height != texture->height;
-        if (texture && (!out || !buffer || sample)) {
-            struct wlr_fbox box;
-            x12_viewport_source(state, &box);
+        if (!out || !buffer || state->viewport.has_src || state->transform ||
+            width != buffer->width || height != buffer->height) {
             /* Bound allocations for untrusted viewport destinations. */
-            if (width > 0 && height > 0 && width * height <= 4096 * 4096 &&
-                (uint64_t)texture->width * texture->height <= 4096 * 4096) {
-                struct x12_pixels *raw = x12_pixels_create(texture->width, texture->height);
-                if (raw && wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
-                        .data = raw->data, .format = DRM_FORMAT_ARGB8888,
-                        .stride = texture->width * 4})) {
-                    raw->format = DRM_FORMAT_ARGB8888;
-                    scaled = sample ? sample_image(raw->data, texture->width, texture->height,
-                        &box, state->transform, width + .5, height + .5) : x12_pixels_ref(raw);
-                }
-                if (raw) x12_pixels_unref(raw);
+            if (width > 0 && height > 0 && width <= INT32_MAX && height <= INT32_MAX) {
+                int w = width < 1 ? 1 : (int)(width + .5);
+                int h = height < 1 ? 1 : (int)(height + .5);
+                if ((uint64_t)w * h <= 4096 * 4096) scaled = surface_image(surface, w, h);
             }
         }
     } else if (c->image && scale != 1) {
         int w = buffer->width, h = buffer->height;
-        scaled = sample_image(c->image->data, w, h, &(struct wlr_fbox){0, 0, w, h},
+        scaled = sample_image(c->image->data, (size_t)w * 4, c->image->format,
+                              w, h, &(struct wlr_fbox){0, 0, w, h},
                               WL_OUTPUT_TRANSFORM_NORMAL, w * scale + .5, h * scale + .5);
     }
     if (!out) {

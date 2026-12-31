@@ -1,15 +1,16 @@
 #ifndef X12_COMPOSE_H
 #define X12_COMPOSE_H
 
+#include "../core/format.h"
 #include <pixman.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 
-/* Pixel coordinates, strides in bytes. Layers are ordered back to front.
+/* Pixel coordinates, strides and offsets in bytes. Layers are ordered back to front.
  * Without pixels or a mapping callback the layer is a solid fill. ARGB channels are premultiplied. */
 struct x12_layer_image {
-    const uint32_t *pixels;
+    const void *pixels;
     size_t stride;
     void *source;
     bool (*map)(struct x12_layer_image *);
@@ -22,7 +23,7 @@ struct x12_layer_image {
     bool nearest;
     int x, y, width, height;
     uint32_t color;
-    bool alpha;
+    struct x12_format format;
     pixman_region32_t visible;
 };
 
