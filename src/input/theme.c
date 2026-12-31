@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "theme.h"
+#include "../x11/font.h"
 #include "../core/pixels.h"
 #include <drm_fourcc.h>
 #include <endian.h>
@@ -16,6 +17,7 @@ struct x12_theme {
     unsigned size, count, visited;
     char *dirs[MAX_DIRS], *names[MAX_THEMES];
     struct x12_shape *shapes, *builtins;
+    struct x11_cursor_font *core;
     size_t remaining;
 };
 
@@ -140,9 +142,58 @@ struct x12_theme *x12_theme_create(void)
     theme->size = value > 0 && value <= 1024 ? value : 24;
     const char *paths = getenv("XCURSOR_PATH");
     if (!paths || !*paths) paths = "~/.icons:~/.local/share/icons:/usr/local/share/icons:/usr/share/icons:/usr/share/pixmaps";
-    add_theme(theme, paths, getenv("XCURSOR_THEME"));
-    add_theme(theme, paths, "default");
+    const char *name = getenv("XCURSOR_THEME");
+    if (!name || strcmp(name, "core")) {
+        add_theme(theme, paths, name);
+        add_theme(theme, paths, "default");
+    }
+    if (!theme->count) theme->core = x11_cursor_font_load();
     return theme;
+}
+
+static bool glyph_pixel(const struct x11_cursor_glyph *g, int x, int y)
+{
+    x -= g->left;
+    y -= g->top;
+    return x >= 0 && x < g->width && y >= 0 && y < g->height &&
+           (g->rows[y] & (1u << x));
+}
+
+/* The core font stores a source and mask for each shape. Bearings are
+ * offsets from the hotspot, which is shared by the two glyphs. */
+static struct x12_shape *core_shape(const struct x11_cursor_font *font, const char *name)
+{
+    static const struct { const char *name, *glyph; } aliases[] = {
+        {"default", "left_ptr"}, {"pointer", "hand2"}, {"move", "fleur"},
+        {"text", "xterm"}, {"wait", "watch"}, {"ew-resize", "sb_h_double_arrow"},
+        {"ns-resize", "sb_v_double_arrow"}, {"nwse-resize", "bottom_right_corner"},
+        {"nesw-resize", "bottom_left_corner"},
+    };
+    for (size_t i = 0; i < sizeof(aliases) / sizeof(*aliases); i++)
+        if (!strcmp(name, aliases[i].name)) name = aliases[i].glyph;
+    for (unsigned i = 0; i < 256; i += 2) {
+        const char *glyph = x11_cursor_glyph_name(i);
+        if (!glyph || strcmp(glyph, name)) continue;
+        const struct x11_cursor_glyph *src = &font->glyphs[i], *mask = &font->glyphs[i + 1];
+        if (!mask->width || !mask->height) return NULL;
+        struct x12_shape *s = calloc(1, sizeof(*s) + sizeof(*s->frames));
+        if (!s) return NULL;
+        struct x12_pixels *image = x12_pixels_create(mask->width, mask->height);
+        if (!image) {
+            free(s);
+            return NULL;
+        }
+        image->format = DRM_FORMAT_ARGB8888;
+        for (int y = 0; y < mask->height; y++)
+            for (int x = 0; x < mask->width; x++)
+                if (mask->rows[y] & (1u << x))
+                    image->data[y * mask->width + x] =
+                        glyph_pixel(src, x + mask->left, y + mask->top) ? 0xff000000 : 0xffffffff;
+        s->count = 1;
+        s->frames[0] = (struct x12_cursor_frame){image, -mask->left, -mask->top, 0};
+        return s;
+    }
+    return NULL;
 }
 
 const struct x12_shape *x12_theme_lookup(struct x12_theme *theme, const char *name)
@@ -150,7 +201,7 @@ const struct x12_shape *x12_theme_lookup(struct x12_theme *theme, const char *na
     if (!theme || !name || strchr(name, '/')) return NULL;
     for (struct x12_shape *s = theme->shapes; s; s = s->next)
         if (!strcmp(s->name, name)) return s->count ? s : NULL;
-    struct x12_shape *shape = NULL;
+    struct x12_shape *shape = theme->core ? core_shape(theme->core, name) : NULL;
     for (unsigned i = 0; !shape && i < theme->count; i++) {
         char path[PATH_MAX];
         int n = snprintf(path, sizeof(path), "%s/%s", theme->dirs[i], name);
@@ -265,6 +316,7 @@ static void free_shapes(struct x12_shape *shape)
 void x12_theme_destroy(struct x12_theme *theme)
 {
     if (!theme) return;
+    free(theme->core);
     free_shapes(theme->shapes);
     free_shapes(theme->builtins);
     for (unsigned i = 0; i < theme->count; i++) free(theme->dirs[i]);

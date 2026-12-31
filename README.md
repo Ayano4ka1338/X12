@@ -212,7 +212,8 @@ move mode uses root XOR rectangles.
 
 X12 reads Xcursor themes directly, including inherited themes and animated
 cursors. It honors `XCURSOR_THEME`, `XCURSOR_PATH` and `XCURSOR_SIZE` (24 by
-default). When a theme is incomplete, X12 draws built-in pointer shapes.
+default). The core theme uses the installed cursor.pcf.gz font, including
+its masks and hotspots. X12 draws built-in shapes for missing cursors.
 Applications can still supply their own Wayland cursor surfaces.
 
 Native X11 pointer grabs can confine the cursor to the visible bounds of
