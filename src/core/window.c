@@ -40,11 +40,14 @@ void x12_window_set_focus(struct x12_server *server, struct x12_window *window)
         window->activate(window, true);
 
     struct wlr_keyboard *keyboard = server->seat->keyboard_state.keyboard;
-    if (keyboard && window && window->surface) {
+    /* Seat focus also routes selection offers on pointer-only seats. */
+    if (window && window->surface) {
+        const struct wlr_keyboard_modifiers idle = {0};
         wlr_seat_keyboard_notify_enter(server->seat, window->surface,
-                                       keyboard->keycodes, keyboard->num_keycodes,
-                                       &keyboard->modifiers);
-    } else if (!window || !window->surface) {
+                                       keyboard ? keyboard->keycodes : NULL,
+                                       keyboard ? keyboard->num_keycodes : 0,
+                                       keyboard ? &keyboard->modifiers : &idle);
+    } else {
         wlr_seat_keyboard_notify_clear_focus(server->seat);
     }
 }

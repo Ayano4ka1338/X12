@@ -5,7 +5,6 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <wlr/types/wlr_data_device.h>
-#include <wlr/types/wlr_primary_selection.h>
 
 enum { CLIP_SLOTS = 16, CLIP_CHUNK = 65536, CLIP_TIMEOUT = 15000 };
 
@@ -37,8 +36,10 @@ struct clip_state {
 static struct wl_array *clip_types(struct clipboard *c)
 {
     struct wlr_seat *seat = c->server->compositor->seat;
-    if (c->primary)
-        return seat->primary_selection_source ? &seat->primary_selection_source->mime_types : NULL;
+    if (c->primary) {
+        struct x12_primary_source *source = c->server->compositor->primary.source;
+        return source ? &source->mime_types : NULL;
+    }
     return seat->selection_source ? &seat->selection_source->mime_types : NULL;
 }
 
@@ -124,7 +125,7 @@ struct x_source {
     struct clipboard *clip;
     union {
         struct wlr_data_source regular;
-        struct wlr_primary_selection_source primary;
+        struct x12_primary_source primary;
     };
     uint32_t text;
 };
@@ -142,7 +143,7 @@ static void send_regular(struct wlr_data_source *src, const char *mime, int fd)
     clip_send(x, mime, fd);
 }
 
-static void send_primary(struct wlr_primary_selection_source *src, const char *mime, int fd)
+static void send_primary(struct x12_primary_source *src, const char *mime, int fd)
 {
     struct x_source *x = wl_container_of(src, x, primary);
     clip_send(x, mime, fd);
@@ -154,7 +155,7 @@ static void destroy_regular(struct wlr_data_source *src)
     free(x);
 }
 
-static void destroy_primary(struct wlr_primary_selection_source *src)
+static void destroy_primary(struct x12_primary_source *src)
 {
     struct x_source *x = wl_container_of(src, x, primary);
     free(x);
@@ -162,9 +163,6 @@ static void destroy_primary(struct wlr_primary_selection_source *src)
 
 static const struct wlr_data_source_impl regular_impl = {
     .send = send_regular, .destroy = destroy_regular,
-};
-static const struct wlr_primary_selection_source_impl primary_impl = {
-    .send = send_primary, .destroy = destroy_primary,
 };
 
 static void clip_add_type(struct wl_array *types, const char *name)
@@ -186,7 +184,9 @@ static void clip_publish(struct clipboard *c, struct x11_property *targets)
         x->clip = c;
         struct wl_array *types;
         if (c->primary) {
-            wlr_primary_selection_source_init(&x->primary, &primary_impl);
+            wl_array_init(&x->primary.mime_types);
+            x->primary.send = send_primary;
+            x->primary.destroy = destroy_primary;
             types = &x->primary.mime_types;
         } else {
             wlr_data_source_init(&x->regular, &regular_impl);
@@ -210,7 +210,7 @@ static void clip_publish(struct clipboard *c, struct x11_property *targets)
     uint32_t serial = wl_display_next_serial(server->display);
     c->publishing = true;
     if (c->primary)
-        wlr_seat_set_primary_selection(server->seat, x ? &x->primary : NULL, serial);
+        x12_primary_set(&server->primary, x ? &x->primary : NULL, serial);
     else
         wlr_seat_set_selection(server->seat, x ? &x->regular : NULL, serial);
     c->publishing = false;
@@ -413,8 +413,12 @@ static bool clip_convert(struct x11_client *client, uint32_t selection, uint32_t
         return false;
     }
     struct wlr_seat *seat = s->compositor->seat;
-    if (c->primary) wlr_primary_selection_source_send(seat->primary_selection_source, mime, fds[1]);
-    else wlr_data_source_send(seat->selection_source, mime, fds[1]);
+    if (c->primary) {
+        struct x12_primary_source *source = s->compositor->primary.source;
+        source->send(source, mime, fds[1]);
+    } else {
+        wlr_data_source_send(seat->selection_source, mime, fds[1]);
+    }
     return true;
 }
 
@@ -474,7 +478,7 @@ static bool clip_init(struct x12_x11 *s)
         c->utf8 = server_atom(s, "UTF8_STRING");
         c->incr = server_atom(s, "INCR");
         c->changed.notify = clip_seat_changed;
-        wl_signal_add(i ? &seat->events.set_primary_selection : &seat->events.set_selection, &c->changed);
+        wl_signal_add(i ? &s->compositor->primary.changed : &seat->events.set_selection, &c->changed);
     }
     return true;
 }

@@ -16,6 +16,14 @@ threads = dependency('threads')
 vulkan = dependency('vulkan', required: false)
 scanner = find_program('wayland-scanner', native: true)
 
+primary_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/primary-selection/primary-selection-unstable-v1.xml'
+primary_header = custom_target('primary-selection-header',
+  input: primary_xml, output: 'primary-server.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+primary_code = custom_target('primary-selection-code',
+  input: primary_xml, output: 'primary-server.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+
 presentation_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/presentation-time/presentation-time.xml'
 presentation_header = custom_target('presentation-time-header',
   input: presentation_xml, output: 'presentation-server.h',
@@ -153,6 +161,7 @@ executable('x12',
   'src/output/nvidia.c',
   'src/wayland/xdg.c',
   'src/wayland/pointer.c',
+  'src/wayland/primary.c', primary_header, primary_code,
   'src/wayland/presentation.c',
   presentation_header, presentation_client, presentation_code,
   'src/wayland/viewport.c',

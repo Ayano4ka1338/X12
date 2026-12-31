@@ -12,8 +12,6 @@
 #include "../output/parent.h"
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/types/wlr_data_device.h>
-#include <wlr/types/wlr_primary_selection.h>
-#include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_pointer.h>
 #include "../wayland/pointer.h"
 #include <wlr/types/wlr_scene.h>
@@ -780,14 +778,6 @@ static void request_selection(struct wl_listener *listener, void *data)
     wlr_seat_set_selection(server->seat, event->source, event->serial);
 }
 
-static void request_primary_selection(struct wl_listener *listener, void *data)
-{
-    struct x12_server *server =
-        wl_container_of(listener, server, request_primary_selection);
-    struct wlr_seat_request_set_primary_selection_event *event = data;
-    wlr_seat_set_primary_selection(server->seat, event->source, event->serial);
-}
-
 static void session_input_active(struct wl_listener *listener, void *data)
 {
     (void)data;
@@ -848,7 +838,7 @@ bool x12_input_init(struct x12_server *server)
     server->seat = wlr_seat_create(server->display, server->session ? server->session->seat : "seat0");
     if (!server->seat || !x12_pointer_protocols_init(server) ||
         !wlr_data_device_manager_create(server->display) ||
-        !wlr_primary_selection_v1_device_manager_create(server->display))
+        !x12_primary_init(server))
         return false;
 
     x12_cursor_init(server);
@@ -865,11 +855,8 @@ bool x12_input_init(struct x12_server *server)
     server->new_input.notify = new_input;
     server->request_cursor.notify = request_cursor;
     server->request_selection.notify = request_selection;
-    server->request_primary_selection.notify = request_primary_selection;
     wl_signal_add(&server->backend->events.new_input, &server->new_input);
     wl_signal_add(&server->seat->events.request_set_cursor, &server->request_cursor);
     wl_signal_add(&server->seat->events.request_set_selection, &server->request_selection);
-    wl_signal_add(&server->seat->events.request_set_primary_selection,
-                  &server->request_primary_selection);
     return true;
 }

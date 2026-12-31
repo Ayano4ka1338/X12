@@ -352,8 +352,13 @@ server does not listen on TCP. Some X11 extensions remain incomplete.
 X12 shares the regular clipboard between native X11 and Wayland clients.
 Text and MIME types such as `image/png` transfer on demand, with X11 INCR
 for large payloads. Keep the copying application running until paste completes.
-PRIMARY (middle-click selection) is separate on the X12 seat. Nested sessions
-such as Sway share the regular clipboard through `zwlr_data_control_manager_v1`.
+X12 implements `zwp_primary_selection_device_manager_v1` and bridges PRIMARY
+(middle-click selection) separately between X11 and Wayland. Only the
+Wayland client with keyboard focus receives offers. Changing the owner or
+losing focus invalidates old offers. The headless seat supplies a virtual
+keyboard so clients receive a keymap and focus serials without a host display.
+Nested sessions such as Sway share the regular clipboard through
+`zwlr_data_control_manager_v1`.
 Qt services activated by the private D-Bus outside a nested desktop prefer X11
 when both displays exist, because they lack a Wayland input serial. An explicit
 `QT_QPA_PLATFORM` takes precedence. Desktop applications retain their own backend.

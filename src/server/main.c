@@ -19,6 +19,7 @@
 #include <string.h>
 #include <time.h>
 #include <wlr/backend.h>
+#include <wlr/interfaces/wlr_keyboard.h>
 #include "../output/virtual.h"
 #include <wlr/backend/session.h>
 #include "../output/parent.h"
@@ -531,6 +532,7 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
 
     struct x12_server server = {.nested_wayland = nested_wayland};
+    struct wlr_keyboard headless_keyboard = {0};
     wl_list_init(&server.terminals);
     server.display = wl_display_create();
     if (!server.display)
@@ -614,9 +616,14 @@ int main(int argc, char **argv)
     if (direct) {
         if (!x12_fbdev_add_output(fbdev))
             goto cleanup;
-    } else if (headless)
+    } else if (headless) {
+        /* There is no host seat to supply the keymap and keyboard enter
+         * serials used by Wayland clients for selection ownership. */
+        static const struct wlr_keyboard_impl keyboard = {.name = "X12 headless keyboard"};
+        wlr_keyboard_init(&headless_keyboard, &keyboard, keyboard.name);
+        wl_signal_emit_mutable(&server.backend->events.new_input, &headless_keyboard.base);
         x12_virtual_add(server.backend, 1024, 768);
-    else if (!tty && !x12_parent_start(&server, getenv("WAYLAND_DISPLAY") || getenv("WAYLAND_SOCKET"))) {
+    } else if (!tty && !x12_parent_start(&server, getenv("WAYLAND_DISPLAY") || getenv("WAYLAND_SOCKET"))) {
         fputs("x12: could not open parent window (use --tty or --headless)\n", stderr);
         goto cleanup;
     }
@@ -661,6 +668,7 @@ cleanup:
     if (startup.pid > 0)
         kill(-startup.pid, SIGTERM);
     x12_parent_stop(&server);
+    if (headless_keyboard.impl) wlr_keyboard_finish(&headless_keyboard);
     /* Unmapping Wayland clients can still send crossing events to the X11 root. */
     wl_display_destroy_clients(server.display);
     x12_x11_destroy(x11);

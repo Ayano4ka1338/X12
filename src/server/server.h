@@ -2,6 +2,7 @@
 #define X12_SERVER_H
 
 #include "../input/cursor.h"
+#include "../wayland/primary.h"
 #include "../output/layout.h"
 #include <sys/types.h>
 #include <wayland-server-core.h>
@@ -59,7 +60,8 @@ struct x12_server {
     bool nested_wayland;
     struct wl_listener backend_destroy, new_output, new_toplevel, new_popup, new_input;
     struct wl_listener request_cursor;
-    struct wl_listener request_selection, request_primary_selection, session_input_active;
+    struct x12_primary primary;
+    struct wl_listener request_selection, session_input_active;
 };
 
 void x12_wayland_set_window_manager(struct x12_server *server, bool present);
