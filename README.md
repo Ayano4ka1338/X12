@@ -148,6 +148,11 @@ Only pointer presses on the toplevel or its mapped subsurfaces can start a
 client-requested move or resize.
 X12 tracks changes per buffer and composites the software cursor on native
 virtual frames. Moving the cursor repaints its previous and current bounds.
+X12 skips idle outputs and submits frames to the output backend. On native
+frames it transfers the damage region directly, transforming rectangles
+only for rotated or flipped outputs. Buffers outside the target or entirely
+covered by opaque layers do not force a switch to the fallback renderer.
+The first frame back on that renderer repaints the whole output.
 
 X12 maintains its own X11 window hierarchy and stacking order. Tree queries,
 visibility, coordinate translation and nested X11 exports use that hierarchy.
@@ -163,7 +168,7 @@ tree. Unpainted backgrounds retain their input bounds without a pixel buffer.
 
 X12 still requires wlroots for the scene tree and its damage events, core
 Wayland objects, XDG shell, seat and output integration, backend mode testing
-and DRM/KMS. Physical DRM/KMS outputs and unsupported buffer formats use
+and DRM/KMS. Physical DRM/KMS outputs and visible unsupported buffers use
 the wlroots renderer. Physical outputs and the fallback renderer use the
 wlroots output cursor API.
 

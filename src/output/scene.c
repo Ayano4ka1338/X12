@@ -153,6 +153,8 @@ static void unmap_client(struct x12_layer_image *layer)
 struct frame {
     /* Logical X11 reads have no output scale. */
     const struct wlr_output *output;
+    struct wlr_box clip;
+    pixman_region32_t unsupported;
     struct x12_layer_snapshot patch;
     struct x12_layer_image *layers;
     size_t count, capacity;
@@ -213,7 +215,71 @@ static bool set_view(struct x12_layer_image *layer, const struct wlr_scene_buffe
     return true;
 }
 
-static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, int py)
+static bool prepare_buffer(struct x12_layer_image *layer, struct wlr_scene_buffer *b)
+{
+    if (!b->buffer || b->opacity != 1) return false;
+    struct wlr_buffer *src = source_buffer(b);
+    if (!src || src->accessing_data_ptr) return false;
+    const struct x12_pixels *local = x12_pixels_from_buffer(src);
+    if (local && src->width == 1 && src->height == 1 &&
+        local->format == DRM_FORMAT_XRGB8888) {
+        layer->color = 0xff000000u | *local->data;
+        return true;
+    }
+    uint32_t format;
+    layer->source = b;
+    if (local) {
+        layer->pixels = local->data;
+        layer->stride = (size_t)src->width * 4;
+        format = local->format;
+    } else {
+        struct wlr_shm_attributes shm;
+        if (!wlr_buffer_get_shm(src, &shm) || shm.stride <= 0) return false;
+        layer->stride = shm.stride;
+        format = shm.format;
+        layer->map = map_client;
+        layer->unmap = unmap_client;
+    }
+    layer->format = x12_format(format);
+    if (!layer->format.bytes) return false;
+    return set_view(layer, b, src->width, src->height);
+}
+
+/* Paint order lets later opaque surfaces hide an unsupported buffer.
+ * Only the portion inside the output or capture rectangle matters. */
+static bool collect_buffer(struct frame *frame, struct wlr_scene_buffer *b, int x, int y)
+{
+    if ((!b->buffer && !b->texture) || b->opacity == 0) return true;
+    struct wlr_box box = buffer_bounds(b, x, y), visible;
+    if (x12_box_empty(&box)) return true;
+    const struct wlr_output *out = frame->output;
+    if (out && out->scale != 1) {
+        int width = frame->clip.width, height = frame->clip.height;
+        if (x >= width / out->scale || y >= height / out->scale ||
+            x <= -box.width || y <= -box.height) return true;
+        if (!x12_scale_box(&box, out->scale, width, height)) return false;
+    }
+    if (!x12_box_intersection(&visible, &box, &frame->clip)) return true;
+
+    struct x12_layer_image *layer = append(frame, box.x, box.y);
+    if (!layer) return false;
+    layer->width = box.width;
+    layer->height = box.height;
+    pixman_region32_t *blocked = &frame->unsupported;
+    if (!prepare_buffer(layer, b)) {
+        frame->count--;
+        return pixman_region32_union_rect(blocked, blocked, visible.x, visible.y,
+                                          visible.width, visible.height);
+    }
+    if (layer->format.alpha || !pixman_region32_not_empty(blocked)) return true;
+    pixman_region32_t cover;
+    pixman_region32_init_rect(&cover, visible.x, visible.y, visible.width, visible.height);
+    bool ok = pixman_region32_subtract(blocked, blocked, &cover);
+    pixman_region32_fini(&cover);
+    return ok;
+}
+
+static bool collect_tree(struct frame *frame, struct wlr_scene_tree *tree, int px, int py)
 {
     struct wlr_scene_node *node;
     wl_list_for_each(node, &tree->children, link) {
@@ -221,55 +287,21 @@ static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, in
         int x = px + node->x, y = py + node->y;
         if (node->type == WLR_SCENE_NODE_TREE) {
             struct wlr_scene_tree *child = wl_container_of(node, child, node);
-            if (!collect(frame, child, x, y)) return false;
+            if (!collect_tree(frame, child, x, y)) return false;
         } else if (node->type == WLR_SCENE_NODE_BUFFER) {
             struct wlr_scene_buffer *b = wl_container_of(node, b, node);
-            if (!b->buffer && !b->texture) continue;
-            struct wlr_box box = buffer_bounds(b, x, y);
-            const struct wlr_output *out = frame->output;
-            if (out && out->scale != 1) {
-                bool swap = out->transform & 1;
-                int width = swap ? out->height : out->width;
-                int height = swap ? out->width : out->height;
-                if (x >= width / out->scale || y >= height / out->scale ||
-                    x <= -box.width || y <= -box.height) continue;
-                if (!x12_scale_box(&box, out->scale, width, height)) return false;
-            }
-            if (x12_box_empty(&box)) continue;
-            if (!b->buffer || b->opacity != 1)
-                return false;
-            struct wlr_buffer *src = source_buffer(b);
-            if (!src || src->accessing_data_ptr) return false;
-            struct x12_layer_image *layer = append(frame, box.x, box.y);
-            if (!layer) return false;
-            layer->width = box.width;
-            layer->height = box.height;
-            const struct x12_pixels *local = x12_pixels_from_buffer(src);
-            if (local && src->width == 1 && src->height == 1 &&
-                local->format == DRM_FORMAT_XRGB8888) {
-                layer->color = 0xff000000u | *local->data;
-                continue;
-            }
-            uint32_t format;
-            layer->source = b;
-            if (local) {
-                layer->pixels = local->data;
-                layer->stride = (size_t)src->width * 4;
-                format = local->format;
-            } else {
-                struct wlr_shm_attributes shm;
-                if (!wlr_buffer_get_shm(src, &shm) || shm.stride <= 0) return false;
-                layer->stride = shm.stride;
-                format = shm.format;
-                layer->map = map_client;
-                layer->unmap = unmap_client;
-            }
-            layer->format = x12_format(format);
-            if (!layer->format.bytes) return false;
-            if (!set_view(layer, b, src->width, src->height)) return false;
+            if (!collect_buffer(frame, b, x, y)) return false;
         } else return false;
     }
     return true;
+}
+
+static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int x, int y)
+{
+    pixman_region32_init(&frame->unsupported);
+    bool ok = collect_tree(frame, tree, x, y) && !pixman_region32_not_empty(&frame->unsupported);
+    pixman_region32_fini(&frame->unsupported);
+    return ok;
 }
 
 static bool cursor_layer(struct frame *frame, struct wlr_output *out)
@@ -291,10 +323,9 @@ bool x12_scene_capture(struct wlr_scene_output *scene, uint32_t *pixels,
                        const struct wlr_box *area, const struct wlr_box *part)
 {
     if (!x12_is_virtual(scene->output)) return false;
-    struct frame frame = {0};
+    struct frame frame = {.clip = {part->x - area->x, part->y - area->y, part->width, part->height}};
     pixman_region32_t region;
-    pixman_region32_init_rect(&region, part->x - area->x, part->y - area->y,
-                              part->width, part->height);
+    pixman_region32_init_rect(&region, frame.clip.x, frame.clip.y, part->width, part->height);
     bool ok = collect(&frame, &scene->scene->tree, -area->x, -area->y) &&
         x12_compose(pixels, (size_t)area->width * 4, area->width, area->height,
                     &region, frame.layers, frame.count);
@@ -389,7 +420,12 @@ static bool set_frame_damage(struct wlr_scene_output *scene, struct wlr_output_s
     int count;
     const pixman_box32_t *boxes = pixman_region32_rectangles(&scene->damage_ring.current, &count);
     if (!count || out->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
-        wlr_output_state_set_damage(state, &scene->damage_ring.current);
+        /* Transfer the region into this submission. New damage raised by
+         * callbacks during the commit belongs to the next frame. */
+        pixman_region32_t empty = state->damage;
+        state->damage = scene->damage_ring.current;
+        scene->damage_ring.current = empty;
+        state->committed |= WLR_OUTPUT_STATE_DAMAGE;
         return true;
     }
 
@@ -405,12 +441,13 @@ static bool set_frame_damage(struct wlr_scene_output *scene, struct wlr_output_s
         b = x12_buffer_box(axes, out->width, out->height, b);
         mapped[i] = (pixman_box32_t){b.x, b.y, b.x + b.width, b.y + b.height};
     }
-    pixman_region32_t damage;
-    bool ok = pixman_region32_init_rects(&damage, mapped, count);
+    pixman_region32_fini(&state->damage);
+    bool ok = pixman_region32_init_rects(&state->damage, mapped, count);
     if (mapped != local) free(mapped);
-    if (ok) wlr_output_state_set_damage(state, &damage);
-    pixman_region32_fini(&damage);
-    return ok;
+    if (!ok) return false;
+    state->committed |= WLR_OUTPUT_STATE_DAMAGE;
+    pixman_region32_clear(&scene->damage_ring.current);
+    return true;
 }
 
 static bool render_frame(struct frame *frame, struct wlr_scene_output *scene,
@@ -427,7 +464,6 @@ static bool render_frame(struct frame *frame, struct wlr_scene_output *scene,
         pixman_region32_fini(&damage);
         return false;
     }
-    pixman_region32_clear(&scene->damage_ring.current);
     bool ok = prepare_patch(frame, out, &damage) &&
         x12_compose(page->data, (size_t)out->width * 4, out->width, out->height,
                     &damage, frame->layers, frame->count);
@@ -436,16 +472,14 @@ static bool render_frame(struct frame *frame, struct wlr_scene_output *scene,
     return ok;
 }
 
-bool x12_scene_commit(struct wlr_scene_output *scene)
+static bool submit_native(struct wlr_scene_output *scene)
 {
     struct wlr_output *out = scene->output;
-    if (!x12_is_virtual(out)) {
-        return x12_sprite_renderer(x12_output_sprite(out), false) &&
-            wlr_scene_output_commit(scene, NULL);
-    }
-    if (!out->needs_frame && !pixman_region32_not_empty(&scene->damage_ring.current))
-        return true;
-    struct frame frame = {.output = out};
+    bool swap = out->transform & 1;
+    struct frame frame = {
+        .output = out,
+        .clip = {0, 0, swap ? out->height : out->width, swap ? out->width : out->height},
+    };
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     bool ok = collect(&frame, &scene->scene->tree, -scene->x, -scene->y) &&
@@ -472,6 +506,27 @@ bool x12_scene_commit(struct wlr_scene_output *scene)
             x12_scene_damage_all(scene);
     }
     wlr_output_state_finish(&state);
-    return ok || (x12_sprite_renderer(x12_output_sprite(out), false) &&
-                  wlr_scene_output_commit(scene, NULL));
+    return ok;
+}
+
+bool x12_scene_commit(struct wlr_scene_output *scene)
+{
+    struct wlr_output *out = scene->output;
+    if (!out->needs_frame && !pixman_region32_not_empty(&scene->damage_ring.current))
+        return true;
+    if (x12_is_virtual(out) && submit_native(scene)) return true;
+
+    /* Hardware scanout and non-CPU buffers still need the renderer. Keep
+     * submission and recovery here, with a fresh state for each attempt. */
+    struct x12_sprite *sprite = x12_output_sprite(out);
+    /* Renderer pages missed the damage consumed by native frames. */
+    if (!sprite->backend) x12_scene_damage_all(scene);
+    if (!x12_sprite_renderer(sprite, false)) return false;
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    bool ok = wlr_scene_output_build_state(scene, &state, NULL) &&
+              wlr_output_commit_state(out, &state);
+    wlr_output_state_finish(&state);
+    if (!ok) x12_scene_damage_all(scene);
+    return ok;
 }
