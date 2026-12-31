@@ -15,7 +15,8 @@ enum x12_stack_position { X12_BELOW, X12_ABOVE };
 void x12_scene_stack(struct wlr_scene_node *node, struct wlr_scene_node *sibling,
                      enum x12_stack_position position);
 bool x12_scene_origin(const struct wlr_scene_node *node, int *x, int *y);
-struct wlr_scene_node *x12_scene_hit(struct wlr_scene_node *node, double x, double y,
+struct wlr_scene_node *x12_scene_hit(struct wlr_scene_node *node, const struct wlr_scene_node *ignore,
+                                      double x, double y,
                                       double *sx, double *sy);
 struct wlr_box;
 

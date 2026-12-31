@@ -349,7 +349,8 @@ of a nested session:
 X12 reports `DISPLAY` and `WAYLAND_DISPLAY` for connecting clients. The X11
 server does not listen on TCP. Some X11 extensions remain incomplete.
 
-X12 shares the regular clipboard between native X11 and Wayland clients.
+X12 implements `wl_data_device_manager` versions 1–3 and shares the regular
+clipboard between native X11 and Wayland clients.
 Text and MIME types such as `image/png` transfer on demand, with X11 INCR
 for large payloads. Keep the copying application running until paste completes.
 X12 implements `zwp_primary_selection_device_manager_v1` and bridges PRIMARY
@@ -364,6 +365,12 @@ directly between clients without staging a second copy in the bridge.
 Qt services activated by the private D-Bus outside a nested desktop prefer X11
 when both displays exist, because they lack a Wayland input serial. An explicit
 `QT_QPA_PLATFORM` takes precedence. Desktop applications retain their own backend.
+
+Native Wayland clients can drag data between surfaces with the mouse.
+X12 negotiates the MIME type and action, draws the drag icon outside the
+input hit test and keeps the selected offer available for reads after
+the drop. Escape cancels an active drag. This path does not bridge Xdnd
+or implement touch drags.
 
 Run `/usr/bin/python3 tools/clipboard-smoke.py` from the project root to
 test UTF-8 and large PNG transfers in both directions. The isolated test

@@ -4,7 +4,6 @@
 #include <X11/Xatom.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <wlr/types/wlr_data_device.h>
 
 enum { CLIP_SLOTS = 16, CLIP_CHUNK = 65536, CLIP_TIMEOUT = 15000 };
 
@@ -13,7 +12,8 @@ struct clipboard {
     struct x11_selection *entry;
     struct wl_listener changed;
     uint32_t targets, incr, timestamp, utf8;
-    bool primary, publishing;
+    struct x12_selection *selection;
+    bool publishing;
 };
 
 struct conversion {
@@ -35,12 +35,8 @@ struct clip_state {
 
 static struct wl_array *clip_types(struct clipboard *c)
 {
-    struct wlr_seat *seat = c->server->compositor->seat;
-    if (c->primary) {
-        struct x12_primary_source *source = c->server->compositor->primary.source;
-        return source ? &source->mime_types : NULL;
-    }
-    return seat->selection_source ? &seat->selection_source->mime_types : NULL;
+    struct x12_selection_source *source = c->selection->source;
+    return source ? &source->mime_types : NULL;
 }
 
 static void clip_notify(struct conversion *t, bool ok)
@@ -123,47 +119,23 @@ static void clip_request(struct clipboard *c, uint32_t target, int fd)
 
 struct x_source {
     struct clipboard *clip;
-    union {
-        struct wlr_data_source regular;
-        struct x12_primary_source primary;
-    };
+    struct x12_selection_source base;
     uint32_t text;
 };
 
-static void clip_send(struct x_source *x, const char *mime, int fd)
+static void clip_send(struct x12_selection_source *base, const char *mime, int fd)
 {
+    struct x_source *x = wl_container_of(base, x, base);
     uint32_t target = x->text && (!strcmp(mime, "text/plain;charset=utf-8") ||
         !strcmp(mime, "text/plain")) ? x->text : server_atom(x->clip->server, mime);
     clip_request(x->clip, target, fd);
 }
 
-static void send_regular(struct wlr_data_source *src, const char *mime, int fd)
+static void clip_source_destroy(struct x12_selection_source *base)
 {
-    struct x_source *x = wl_container_of(src, x, regular);
-    clip_send(x, mime, fd);
-}
-
-static void send_primary(struct x12_primary_source *src, const char *mime, int fd)
-{
-    struct x_source *x = wl_container_of(src, x, primary);
-    clip_send(x, mime, fd);
-}
-
-static void destroy_regular(struct wlr_data_source *src)
-{
-    struct x_source *x = wl_container_of(src, x, regular);
+    struct x_source *x = wl_container_of(base, x, base);
     free(x);
 }
-
-static void destroy_primary(struct x12_primary_source *src)
-{
-    struct x_source *x = wl_container_of(src, x, primary);
-    free(x);
-}
-
-static const struct wlr_data_source_impl regular_impl = {
-    .send = send_regular, .destroy = destroy_regular,
-};
 
 static void clip_add_type(struct wl_array *types, const char *name)
 {
@@ -182,16 +154,10 @@ static void clip_publish(struct clipboard *c, struct x11_property *targets)
     struct x_source *x = targets ? calloc(1, sizeof(*x)) : NULL;
     if (x) {
         x->clip = c;
-        struct wl_array *types;
-        if (c->primary) {
-            wl_array_init(&x->primary.mime_types);
-            x->primary.send = send_primary;
-            x->primary.destroy = destroy_primary;
-            types = &x->primary.mime_types;
-        } else {
-            wlr_data_source_init(&x->regular, &regular_impl);
-            types = &x->regular.mime_types;
-        }
+        x->base.send = clip_send;
+        x->base.destroy = clip_source_destroy;
+        struct wl_array *types = &x->base.mime_types;
+        wl_array_init(types);
         for (size_t i = 0; i + 4 <= targets->size; i += 4) {
             uint32_t id;
             memcpy(&id, targets->value + i, 4);
@@ -209,10 +175,7 @@ static void clip_publish(struct clipboard *c, struct x11_property *targets)
     struct x12_server *server = c->server->compositor;
     uint32_t serial = wl_display_next_serial(server->display);
     c->publishing = true;
-    if (c->primary)
-        x12_primary_set(&server->primary, x ? &x->primary : NULL, serial);
-    else
-        wlr_seat_set_selection(server->seat, x ? &x->regular : NULL, serial);
+    x12_selection_set(c->selection, x ? &x->base : NULL, serial);
     c->publishing = false;
 }
 
@@ -412,13 +375,8 @@ static bool clip_convert(struct x11_client *client, uint32_t selection, uint32_t
         clip_finish(t);
         return false;
     }
-    struct wlr_seat *seat = s->compositor->seat;
-    if (c->primary) {
-        struct x12_primary_source *source = s->compositor->primary.source;
-        source->send(source, mime, fds[1]);
-    } else {
-        wlr_data_source_send(seat->selection_source, mime, fds[1]);
-    }
+    struct x12_selection_source *source = c->selection->source;
+    source->send(source, mime, fds[1]);
     return true;
 }
 
@@ -466,10 +424,9 @@ static bool clip_init(struct x12_x11 *s)
 {
     s->clips = calloc(1, sizeof(*s->clips));
     if (!s->clips) return false;
-    struct wlr_seat *seat = s->compositor->seat;
     for (unsigned i = 0; i < 2; i++) {
         struct clipboard *c = &s->clips->channels[i];
-        c->primary = i == 1;
+        c->selection = i ? &s->compositor->primary : &s->compositor->clipboard;
         c->server = s;
         c->entry = &s->selections[i];
         c->entry->atom = i ? XA_PRIMARY : server_atom(s, "CLIPBOARD");
@@ -478,7 +435,7 @@ static bool clip_init(struct x12_x11 *s)
         c->utf8 = server_atom(s, "UTF8_STRING");
         c->incr = server_atom(s, "INCR");
         c->changed.notify = clip_seat_changed;
-        wl_signal_add(i ? &s->compositor->primary.changed : &seat->events.set_selection, &c->changed);
+        wl_signal_add(&c->selection->changed, &c->changed);
     }
     return true;
 }

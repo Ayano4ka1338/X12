@@ -4,7 +4,6 @@
 #include "../core/i3_ipc.h"
 #include "../x11/server.h"
 #include "data-control-client-protocol.h"
-#include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_seat.h>
 #include "xdg-decoration-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
@@ -26,6 +25,7 @@
 struct selection_channel {
     struct x12_export *bridge;
     struct wl_listener local_change;
+    struct x12_selection *selection;
     struct nested_offer *incoming;
     struct zwlr_data_control_source_v1 *outgoing;
     bool importing;

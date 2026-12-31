@@ -1435,7 +1435,7 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
 static struct x11_window *window_at_point(struct x12_server *server, double x, double y)
 {
     double sx, sy;
-    struct wlr_scene_node *node = x12_scene_hit(&server->scene->tree.node, x, y, &sx, &sy);
+    struct wlr_scene_node *node = x12_scene_hit(&server->scene->tree.node, server->drag_icon, x, y, &sx, &sy);
     for (struct wlr_scene_tree *tree = node ? node->parent : NULL; tree; tree = tree->node.parent) {
         struct x12_window *view = tree->node.data;
         if (view && view->input == window_input) {

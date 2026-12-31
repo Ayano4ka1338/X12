@@ -91,17 +91,18 @@ static struct wlr_box buffer_bounds(const struct wlr_scene_buffer *b, int x, int
 
 /* Walk front to back so translucent and input-transparent surfaces can
  * pass a pointer event through to a sibling below them. */
-struct wlr_scene_node *x12_scene_hit(struct wlr_scene_node *node, double x, double y,
+struct wlr_scene_node *x12_scene_hit(struct wlr_scene_node *node, const struct wlr_scene_node *ignore,
+                                      double x, double y,
                                       double *sx, double *sy)
 {
-    if (!node->enabled) return NULL;
+    if (!node->enabled || node == ignore) return NULL;
     x -= node->x;
     y -= node->y;
     if (node->type == WLR_SCENE_NODE_TREE) {
         struct wlr_scene_tree *tree = wl_container_of(node, tree, node);
         struct wlr_scene_node *child;
         wl_list_for_each_reverse(child, &tree->children, link) {
-            struct wlr_scene_node *hit = x12_scene_hit(child, x, y, sx, sy);
+            struct wlr_scene_node *hit = x12_scene_hit(child, ignore, x, y, sx, sy);
             if (hit) return hit;
         }
         return NULL;

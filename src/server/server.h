@@ -2,7 +2,7 @@
 #define X12_SERVER_H
 
 #include "../input/cursor.h"
-#include "../wayland/primary.h"
+#include "../wayland/selection.h"
 #include "../output/layout.h"
 #include <sys/types.h>
 #include <wayland-server-core.h>
@@ -60,8 +60,10 @@ struct x12_server {
     bool nested_wayland;
     struct wl_listener backend_destroy, new_output, new_toplevel, new_popup, new_input;
     struct wl_listener request_cursor;
-    struct x12_primary primary;
-    struct wl_listener request_selection, session_input_active;
+    struct x12_selection primary, clipboard;
+    struct x12_drag *drag;
+    struct wlr_scene_node *drag_icon;
+    struct wl_listener session_input_active;
 };
 
 void x12_wayland_set_window_manager(struct x12_server *server, bool present);

@@ -11,7 +11,6 @@
 #include <wlr/backend/session.h>
 #include "../output/parent.h"
 #include <wlr/interfaces/wlr_keyboard.h>
-#include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_pointer.h>
 #include "../wayland/pointer.h"
 #include <wlr/types/wlr_scene.h>
@@ -31,7 +30,7 @@ struct x12_keyboard {
     struct wlr_keyboard local;
     bool vt_keys[KEY_CNT];
     bool wayland_keys[KEY_CNT];
-    bool terminal_key;
+    bool terminal_key, drag_escape;
     struct wl_event_source *repeat_timer;
     struct x12_window *repeat_window;
     uint32_t repeat_key;
@@ -72,7 +71,7 @@ static struct x12_window *window_at(struct x12_server *server,
                                     double *sx, double *sy)
 {
     struct wlr_scene_node *node = x12_scene_hit(
-        &server->scene->tree.node, server->cursor.x, server->cursor.y, sx, sy);
+        &server->scene->tree.node, server->drag_icon, server->cursor.x, server->cursor.y, sx, sy);
     if (!node)
         return server->nested_wayland ? NULL : x12_x11_root_input(server->x11);
     struct wlr_scene_buffer *scene_buffer = NULL;
@@ -185,6 +184,13 @@ void x12_pointer_motion(struct x12_server *server, uint32_t time)
         return;
     }
     struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
+    if (server->drag) {
+        struct wlr_surface *surface = NULL;
+        double sx = 0, sy = 0;
+        window_at(server, &surface, &sx, &sy);
+        x12_drag_motion(server, surface, sx, sy, time);
+        return;
+    }
     if (pointer->button_count && !x12_pointer_grabbed(server->seat)) {
         if (pointer->focused_surface) {
             wlr_seat_pointer_notify_motion(server->seat, time,
@@ -410,7 +416,9 @@ void x12_pointer_button(struct x12_server *server, uint32_t time, uint32_t code,
     if (pressed == wayland_pressed ||
         (pressed && pointer->button_count == WLR_POINTER_BUTTONS_CAP))
         return;
+    bool drop = server->drag && !pressed && code == pointer->grab_button;
     wlr_seat_pointer_notify_button(seat, time, code, pressed);
+    if (drop) x12_drag_end(server, true);
     if (!pressed && !pointer->button_count)
         x12_pointer_motion(server, time);
 }
@@ -515,6 +523,11 @@ static void dispatch_key(struct x12_keyboard *keyboard, struct wlr_keyboard_key_
     uint32_t code = event->keycode;
     if (keyboard->repeat_timer && code == keyboard->repeat_key)
         wl_event_source_timer_update(keyboard->repeat_timer, 0);
+    if (code == KEY_ESC && (keyboard->drag_escape || (pressed && keyboard->server->drag))) {
+        keyboard->drag_escape = pressed;
+        if (pressed) x12_drag_end(keyboard->server, false);
+        return;
+    }
     if (code == KEY_ENTER) {
         if (!pressed && keyboard->terminal_key) {
             keyboard->terminal_key = false;
@@ -771,13 +784,6 @@ static void new_input(struct wl_listener *listener, void *data)
         x12_window_focus(server->focused);
 }
 
-static void request_selection(struct wl_listener *listener, void *data)
-{
-    struct x12_server *server = wl_container_of(listener, server, request_selection);
-    struct wlr_seat_request_set_selection_event *event = data;
-    wlr_seat_set_selection(server->seat, event->source, event->serial);
-}
-
 static void session_input_active(struct wl_listener *listener, void *data)
 {
     (void)data;
@@ -792,6 +798,7 @@ static void session_input_active(struct wl_listener *listener, void *data)
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     uint32_t time = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    x12_drag_end(server, false);
     wlr_seat_pointer_end_grab(server->seat);
     struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
     for (size_t i = pointer->button_count; i > 0; --i)
@@ -837,8 +844,7 @@ bool x12_input_init(struct x12_server *server)
     wl_list_init(&server->keyboards);
     server->seat = wlr_seat_create(server->display, server->session ? server->session->seat : "seat0");
     if (!server->seat || !x12_pointer_protocols_init(server) ||
-        !wlr_data_device_manager_create(server->display) ||
-        !x12_primary_init(server))
+        !x12_selection_init(server))
         return false;
 
     x12_cursor_init(server);
@@ -854,9 +860,7 @@ bool x12_input_init(struct x12_server *server)
     wl_signal_add(&server->seat->pointer_state.events.focus_change, &server->pointer_focus);
     server->new_input.notify = new_input;
     server->request_cursor.notify = request_cursor;
-    server->request_selection.notify = request_selection;
     wl_signal_add(&server->backend->events.new_input, &server->new_input);
     wl_signal_add(&server->seat->events.request_set_cursor, &server->request_cursor);
-    wl_signal_add(&server->seat->events.request_set_selection, &server->request_selection);
     return true;
 }
