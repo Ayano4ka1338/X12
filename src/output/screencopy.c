@@ -212,12 +212,11 @@ static bool native_copy(struct frame *f, const struct x12_pixels *page, struct x
     if (!f->overlay && sprite->visible) {
         struct wlr_box cursor = {sprite->x, sprite->y, sprite->image->buffer.width,
                                  sprite->image->buffer.height};
+        cursor = x12_buffer_box(x12_buffer_axes(f->transform), f->width, f->height, cursor);
         if (x12_box_intersection(&patch, &cursor, &b)) {
             clean = malloc((size_t)patch.width * patch.height * 4);
             if (!clean) return false;
-            struct wlr_box area = {patch.x + sprite->scene->x, patch.y + sprite->scene->y,
-                                   patch.width, patch.height};
-            if (!x12_scene_capture(sprite->scene, clean, &area, &area)) {
+            if (!x12_scene_capture_buffer(sprite->scene, clean, &patch)) {
                 free(clean);
                 return false;
             }
@@ -358,12 +357,9 @@ static bool clip_region(struct frame *f, const struct wlr_box *region)
     int x = part.x * f->scale + .5, y = part.y * f->scale + .5;
     int right = part.x + part.width == logical.width ? w : (part.x + part.width) * f->scale + .5;
     int bottom = part.y + part.height == logical.height ? h : (part.y + part.height) * f->scale + .5;
-    struct wlr_box b = axes.swap ? (struct wlr_box){y, x, bottom - y, right - x} :
-                                   (struct wlr_box){x, y, right - x, bottom - y};
-    if (axes.reverse_x) b.x = f->width - b.x - b.width;
-    if (axes.reverse_y) b.y = f->height - b.y - b.height;
-    f->box = b;
-    return !x12_box_empty(&b);
+    f->box = x12_buffer_box(axes, f->width, f->height,
+                            (struct wlr_box){x, y, right - x, bottom - y});
+    return !x12_box_empty(&f->box);
 }
 
 static void capture(struct wl_client *client, struct wl_resource *manager, uint32_t id,

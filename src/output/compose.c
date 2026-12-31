@@ -40,7 +40,7 @@ static inline uint32_t sample(const struct x12_layer_image *layer, double x, dou
     if (x > right) x = right;
     if (y > bottom) y = bottom;
     int ix = x, iy = y;
-    const uint32_t *p = layer->pixels + (size_t)iy * pitch + ix;
+    const uint32_t *p = layer->pixels + layer->offset + (size_t)iy * pitch + ix;
     if (layer->nearest) return *p;
     unsigned fx = (x - ix) * 256 + .5, fy = (y - iy) * 256 + .5;
     uint32_t top = fx ? mix(p[0], p[1], fx) : p[0];

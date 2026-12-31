@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "parent.h"
 #include "../core/pixels.h"
+#include "../core/geometry.h"
 #include <sys/mman.h>
 #include <unistd.h>
 #include "virtual.h"
@@ -122,7 +123,17 @@ bool x12_parent_submit(struct x12_parent *parent, const struct wlr_output_state 
 
 void x12_parent_motion(struct x12_parent *parent, uint32_t time, double x, double y)
 {
-    x12_pointer_absolute(parent->server, parent, time, x, y);
+    /* Both host protocols report coordinates on the unrotated page. */
+    struct wlr_output *out = nested(parent)->output;
+    if (!out) return;
+    struct x12_monitor *monitor = x12_layout_get(&parent->server->layout, out);
+    if (!monitor) return;
+    struct x12_axes axes = x12_buffer_axes(out->transform);
+    if (axes.reverse_x) x = out->width - 1 - x;
+    if (axes.reverse_y) y = out->height - 1 - y;
+    x12_pointer_absolute(parent->server, parent, time,
+                         monitor->x + (axes.swap ? y : x) / out->scale,
+                         monitor->y + (axes.swap ? x : y) / out->scale);
     x12_pointer_frame(parent->server);
 }
 

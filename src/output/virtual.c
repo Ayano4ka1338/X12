@@ -21,7 +21,7 @@ struct memory_backend {
 struct memory_output {
     struct wlr_output base;
     struct x12_parent *parent;
-    struct wl_event_source *timer;
+    struct wl_event_source *timer, *reconfigure;
     int fd;
     uint64_t deadline;
     uint32_t sequence;
@@ -126,11 +126,29 @@ static bool check_state(struct wlr_output *output, const struct wlr_output_state
     return true;
 }
 
+/* A configuration-only commit can leave a virtual output waiting for
+ * a frame even though there is no buffer in flight. Resume after the
+ * layout has been published, respecting any intervening presentation. */
+static void configuration_ready(void *data)
+{
+    struct memory_output *out = data;
+    out->reconfigure = NULL;
+    if (out->base.frame_pending && !out->pending && !(out->parent && out->parent->waiting))
+        wlr_output_send_frame(&out->base);
+}
+
 static bool submit(struct wlr_output *output, const struct wlr_output_state *s)
 {
     if (!check_state(output, s)) return false;
     struct memory_output *out = wl_container_of(output, out, base);
-    if (!(s->committed & (WLR_OUTPUT_STATE_BUFFER | WLR_OUTPUT_STATE_MODE))) return true;
+    if (!(s->committed & WLR_OUTPUT_STATE_BUFFER) &&
+        (out->parent || !(s->committed & WLR_OUTPUT_STATE_MODE))) {
+        if (out->reconfigure || out->pending || (out->parent && out->parent->waiting))
+            return true;
+        struct memory_backend *backend = wl_container_of(output->backend, backend, base);
+        out->reconfigure = wl_event_loop_add_idle(backend->loop, configuration_ready, out);
+        return out->reconfigure != NULL;
+    }
     bool modeset = s->committed & WLR_OUTPUT_STATE_MODE;
     int rate = modeset ? s->custom_mode.refresh : output->refresh;
     if (rate <= 0) return false;
@@ -164,6 +182,7 @@ static void destroy_output(struct wlr_output *output)
         if (out->pages[i]) x12_pixels_unref(out->pages[i]);
         pixman_region32_fini(&out->stale[i]);
     }
+    if (out->reconfigure) wl_event_source_remove(out->reconfigure);
     if (out->timer) {
         wl_event_source_remove(out->timer);
         close(out->fd);

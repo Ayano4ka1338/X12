@@ -275,7 +275,7 @@ static bool cursor_layer(struct frame *frame, struct wlr_output *out)
 
 static bool native_output(struct wlr_output *out)
 {
-    return x12_is_virtual(out) && out->scale == 1 && out->transform == WL_OUTPUT_TRANSFORM_NORMAL;
+    return x12_is_virtual(out) && out->scale == 1;
 }
 
 bool x12_scene_capture(struct wlr_scene_output *scene, uint32_t *pixels,
@@ -294,13 +294,127 @@ bool x12_scene_capture(struct wlr_scene_output *scene, uint32_t *pixels,
     return ok;
 }
 
+/* Compose the output orientation with the layer's existing viewport.
+ * Reverse each buffer axis around the last pixel centre, not the edge. */
+static void orient_frame(struct frame *frame, struct wlr_output *out, int left, int top)
+{
+    struct x12_axes axes = x12_buffer_axes(out->transform);
+    for (size_t i = 0; i < frame->count; i++) {
+        struct x12_layer_image *l = &frame->layers[i];
+        struct wlr_box box = {l->x, l->y, l->width, l->height};
+        /* Cull before reflecting distant coordinates across a buffer edge. */
+        int width = axes.swap ? out->height : out->width;
+        int height = axes.swap ? out->width : out->height;
+        if (box.x >= width || box.y >= height || box.x <= -box.width || box.y <= -box.height) {
+            l->x = -l->width;
+            continue;
+        }
+        box = x12_buffer_box(axes, out->width, out->height, box);
+        if (l->pixels || l->map) {
+            if (!l->buffer_width) {
+                l->buffer_width = l->width;
+                l->buffer_height = l->height;
+                l->sx = l->sy = .5;
+                l->xx = l->yy = 1;
+                l->nearest = true;
+            }
+            if (axes.swap) {
+                double xx = l->xx, xy = l->xy;
+                l->xx = l->yx;
+                l->xy = l->yy;
+                l->yx = xx;
+                l->yy = xy;
+            }
+            if (axes.reverse_x) {
+                l->sx += (box.width - 1) * l->xx;
+                l->sy += (box.width - 1) * l->xy;
+                l->xx = -l->xx;
+                l->xy = -l->xy;
+            }
+            if (axes.reverse_y) {
+                l->sx += (box.height - 1) * l->yx;
+                l->sy += (box.height - 1) * l->yy;
+                l->yx = -l->yx;
+                l->yy = -l->yy;
+            }
+        }
+        l->x = box.x - left;
+        l->y = box.y - top;
+        l->width = box.width;
+        l->height = box.height;
+    }
+}
+
+/* Screencopy patches use buffer coordinates, unlike logical X11 reads. */
+bool x12_scene_capture_buffer(struct wlr_scene_output *scene, uint32_t *pixels,
+                              const struct wlr_box *patch)
+{
+    if (scene->output->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
+        struct wlr_box area = {patch->x + scene->x, patch->y + scene->y,
+                               patch->width, patch->height};
+        return x12_scene_capture(scene, pixels, &area, &area);
+    }
+    struct frame frame = {0};
+    bool ok = collect(&frame, &scene->scene->tree, -scene->x, -scene->y);
+    if (ok) {
+        orient_frame(&frame, scene->output, patch->x, patch->y);
+        pixman_region32_t region;
+        pixman_region32_init_rect(&region, 0, 0, patch->width, patch->height);
+        ok = x12_compose(pixels, (size_t)patch->width * 4, patch->width, patch->height,
+                         &region, frame.layers, frame.count);
+        pixman_region32_fini(&region);
+    }
+    free(frame.layers);
+    return ok;
+}
+
+void x12_scene_damage_all(struct wlr_scene_output *scene)
+{
+    struct wlr_damage_ring *ring = &scene->damage_ring;
+    pixman_region32_reset(&ring->current, &(pixman_box32_t){0, 0, ring->width, ring->height});
+}
+
+/* Rotating rectangles can reorder the region's bands. Rebuild them once
+ * instead of repeatedly merging the growing region for each rectangle. */
+static bool set_frame_damage(struct wlr_scene_output *scene, struct wlr_output_state *state)
+{
+    struct wlr_output *out = scene->output;
+    int count;
+    const pixman_box32_t *boxes = pixman_region32_rectangles(&scene->damage_ring.current, &count);
+    if (!count || out->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
+        wlr_output_state_set_damage(state, &scene->damage_ring.current);
+        return true;
+    }
+
+    struct x12_axes axes = x12_buffer_axes(out->transform);
+    pixman_box32_t local[32], *mapped = local;
+    if (count > 32) {
+        mapped = calloc(count, sizeof(*mapped));
+        if (!mapped) return false;
+    }
+    for (int i = 0; i < count; i++) {
+        const pixman_box32_t *r = boxes + i;
+        struct wlr_box b = {r->x1, r->y1, r->x2 - r->x1, r->y2 - r->y1};
+        b = x12_buffer_box(axes, out->width, out->height, b);
+        mapped[i] = (pixman_box32_t){b.x, b.y, b.x + b.width, b.y + b.height};
+    }
+    pixman_region32_t damage;
+    bool ok = pixman_region32_init_rects(&damage, mapped, count);
+    if (mapped != local) free(mapped);
+    if (ok) wlr_output_state_set_damage(state, &damage);
+    pixman_region32_fini(&damage);
+    return ok;
+}
+
 static bool render_frame(struct frame *frame, struct wlr_scene_output *scene,
                          struct wlr_output_state *state)
 {
     struct wlr_output *out = scene->output;
+    if (!set_frame_damage(scene, state)) return false;
+    if (out->transform != WL_OUTPUT_TRANSFORM_NORMAL)
+        orient_frame(frame, out, 0, 0);
     pixman_region32_t damage;
     pixman_region32_init(&damage);
-    wlr_output_state_set_damage(state, &scene->damage_ring.current);
     struct x12_pixels *page = x12_virtual_acquire(out, &state->damage, &damage);
     if (!page) {
         pixman_region32_fini(&damage);
@@ -342,7 +456,7 @@ bool x12_scene_commit(struct wlr_scene_output *scene)
     if (!ok) {
         x12_virtual_invalidate(out);
         if (state.committed & WLR_OUTPUT_STATE_DAMAGE)
-            wlr_damage_ring_add_whole(&scene->damage_ring);
+            x12_scene_damage_all(scene);
     }
     wlr_output_state_finish(&state);
     return ok || (x12_sprite_renderer(x12_output_sprite(out), false) &&

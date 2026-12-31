@@ -1,5 +1,6 @@
 #include "../core/geometry.h"
 #include "cursor.h"
+#include "../output/scene.h"
 #include "theme.h"
 #include "../wayland/viewport.h"
 #include "../server/server.h"
@@ -140,11 +141,12 @@ static void damage_sprite(struct x12_sprite *sprite)
     struct wlr_output *output = sprite->scene->output;
     struct wlr_box image = {sprite->x, sprite->y, sprite->image->buffer.width,
                            sprite->image->buffer.height};
-    struct wlr_box bounds = {0, 0, output->width, output->height};
+    struct wlr_damage_ring *ring = &sprite->scene->damage_ring;
+    struct wlr_box bounds = {0, 0, ring->width, ring->height};
     if (!x12_box_intersection(&image, &image, &bounds)) return;
-    pixman_region32_t *damage = &sprite->scene->damage_ring.current;
+    pixman_region32_t *damage = &ring->current;
     if (!pixman_region32_union_rect(damage, damage, image.x, image.y, image.width, image.height))
-        pixman_region32_reset(damage, &(pixman_box32_t){0, 0, output->width, output->height});
+        x12_scene_damage_all(sprite->scene);
     wlr_output_schedule_frame(output);
 }
 
@@ -152,7 +154,6 @@ static void sync_sprite(struct x12_sprite *sprite, bool update_image)
 {
     struct x12_cursor *c = &sprite->server->cursor;
     struct wlr_scene_output *scene = sprite->scene;
-    struct wlr_output *out = scene->output;
     double x = c->x - scene->x, y = c->y - scene->y;
     if (sprite->backend) {
         wlr_output_cursor_move(sprite->backend, x, y);
@@ -170,7 +171,8 @@ static void sync_sprite(struct x12_sprite *sprite, bool update_image)
     if (update_image) output_image(sprite);
     sprite->x = valid ? (int)left : 0;
     sprite->y = valid ? (int)top : 0;
-    sprite->visible = valid && sprite->image && left < out->width && top < out->height &&
+    sprite->visible = valid && sprite->image &&
+        left < scene->damage_ring.width && top < scene->damage_ring.height &&
         left + sprite->image->buffer.width > 0 && top + sprite->image->buffer.height > 0;
     damage_sprite(sprite);
 }

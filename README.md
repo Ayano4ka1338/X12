@@ -108,7 +108,10 @@ ARGB layers directly, skipping covered and unchanged pixels. X12 implements
 `wp_viewporter` for client cropping and scaling. Source rectangles are checked
 on surface commit after applying the buffer transform and scale. The software
 compositor samples rotated and mirrored buffers with nearest or bilinear
-filtering.
+filtering. At unit output scale, X12 applies rotation and reflection to
+each layer, cursor and damage region directly on the destination page.
+X11 root captures stay in logical orientation. Screencopy regions use the
+underlying buffer orientation.
 These paths do not require a parent X server. The virtual clock measures
 software frame delivery, not physical scanout.
 
@@ -156,8 +159,8 @@ tree. Unpainted backgrounds retain their input bounds without a pixel buffer.
 
 X12 still requires wlroots for the scene tree and its damage events, core
 Wayland objects, XDG shell, seat and output integration, backend mode testing
-and DRM/KMS. Output scaling, output transforms and unsupported pixel
-formats use the wlroots renderer. Physical outputs and the fallback renderer use the
+and DRM/KMS. Physical DRM/KMS outputs, non-unit output scales and unsupported
+pixel formats use the wlroots renderer. Physical outputs and the fallback renderer use the
 wlroots output cursor API.
 
 When switching with Ctrl+Alt+Fn, X12 releases the NVIDIA display before

@@ -107,7 +107,7 @@ void x12_output_repaint(struct wlr_output *output)
 {
     struct x12_output *view = output->data;
     if (view)
-        wlr_damage_ring_add_whole(&view->scene->damage_ring);
+        x12_scene_damage_all(view->scene);
     wlr_output_schedule_frame(output);
 }
 
@@ -154,13 +154,47 @@ bool x12_capture_clean_frame(struct wlr_output *output, struct wlr_output_state 
     wl_list_insert_list(&cursors, &output->cursors);
     wl_list_init(&output->cursors);
     wlr_output_lock_attach_render(output, true);
-    wlr_damage_ring_add_whole(&view->scene->damage_ring);
+    x12_scene_damage_all(view->scene);
     bool ok = wlr_scene_output_build_state(view->scene, state, NULL);
     wlr_output_lock_attach_render(output, false);
     wl_list_insert_list(&output->cursors, &cursors);
     /* The capture consumed scene damage. Repaint the visible frame normally. */
     x12_output_repaint(output);
     return ok && state->buffer;
+}
+
+/* A fallback texture is in scanout order. Read only the requested portion
+ * and put it back in the logical orientation used by X11 root images. */
+static bool read_capture(struct wlr_texture *texture, struct wlr_output *out,
+                         uint32_t *pixels, struct wlr_box area, struct wlr_box part,
+                         struct wlr_box bounds)
+{
+    struct wlr_box src = {part.x - bounds.x, part.y - bounds.y, part.width, part.height};
+    int dx = part.x - area.x, dy = part.y - area.y;
+    if (out->transform == WL_OUTPUT_TRANSFORM_NORMAL || out->scale != 1)
+        return wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
+            .data = pixels, .format = DRM_FORMAT_XRGB8888, .stride = area.width * 4,
+            .dst_x = dx, .dst_y = dy, .src_box = src,
+        });
+
+    struct x12_axes axes = x12_buffer_axes(out->transform);
+    src = x12_buffer_box(axes, out->width, out->height, src);
+    uint32_t *raw = malloc((size_t)src.width * src.height * 4);
+    if (!raw) return false;
+    bool ok = wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
+        .data = raw, .format = DRM_FORMAT_XRGB8888, .stride = src.width * 4, .src_box = src,
+    });
+    for (int y = 0; ok && y < part.height; y++) {
+        uint32_t *row = pixels + (size_t)(dy + y) * area.width + dx;
+        for (int x = 0; x < part.width; x++) {
+            int u = axes.swap ? y : x, v = axes.swap ? x : y;
+            if (axes.reverse_x) u = src.width - 1 - u;
+            if (axes.reverse_y) v = src.height - 1 - v;
+            row[x] = raw[(size_t)v * src.width + u];
+        }
+    }
+    free(raw);
+    return ok;
 }
 
 uint32_t *x12_output_capture(struct x12_server *server, struct wlr_box area)
@@ -175,6 +209,10 @@ uint32_t *x12_output_capture(struct x12_server *server, struct wlr_box area)
         if (!view || !entry->output->enabled)
             continue;
         struct wlr_box bounds = {entry->x, entry->y, entry->output->width, entry->output->height};
+        if (entry->output->scale == 1) {
+            bounds.width = entry->width;
+            bounds.height = entry->height;
+        }
         struct wlr_box part;
         if (!x12_box_intersection(&part, &area, &bounds))
             continue;
@@ -184,17 +222,12 @@ uint32_t *x12_output_capture(struct x12_server *server, struct wlr_box area)
         struct wlr_texture *texture = x12_capture_clean_frame(entry->output, &state) ?
             wlr_texture_from_buffer(server->renderer, state.buffer) : NULL;
         wlr_output_state_finish(&state);
-        if (!texture || !wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
-                .data = pixels, .format = DRM_FORMAT_XRGB8888, .stride = area.width * 4,
-                .dst_x = part.x - area.x, .dst_y = part.y - area.y,
-                .src_box = {part.x - bounds.x, part.y - bounds.y, part.width, part.height},
-            })) {
-            if (texture)
-                wlr_texture_destroy(texture);
+        bool ok = texture && read_capture(texture, entry->output, pixels, area, part, bounds);
+        if (texture) wlr_texture_destroy(texture);
+        if (!ok) {
             free(pixels);
             return NULL;
         }
-        wlr_texture_destroy(texture);
     }
     return pixels;
 }

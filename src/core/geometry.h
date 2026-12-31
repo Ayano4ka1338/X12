@@ -27,6 +27,18 @@ static inline struct x12_axes x12_buffer_axes(enum wl_output_transform transform
     return axes;
 }
 
+/* Output-local pixels to the untransformed backing buffer. Boxes can
+ * extend past an edge, e.g. a partially visible window or cursor. */
+static inline struct wlr_box x12_buffer_box(struct x12_axes axes, int width, int height,
+                                             struct wlr_box box)
+{
+    if (axes.swap)
+        box = (struct wlr_box){box.y, box.x, box.height, box.width};
+    if (axes.reverse_x) box.x = width - box.width - box.x;
+    if (axes.reverse_y) box.y = height - box.height - box.y;
+    return box;
+}
+
 static inline bool x12_box_empty(const struct wlr_box *b)
 {
     return !b || b->width <= 0 || b->height <= 0;
