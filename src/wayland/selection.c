@@ -178,7 +178,7 @@ static void set_selection(struct wl_client *client, struct wl_resource *resource
         return;
     }
     if ((owner && !source) || !focus || focus->client != client ||
-        !wlr_seat_client_validate_event_serial(focus, serial) ||
+        !x12_seat_valid_serial(focus, serial) ||
         (selection->source && (int32_t)(serial - selection->serial) < 0)) return;
     x12_selection_set(selection, source ? &source->base : NULL, serial);
 }

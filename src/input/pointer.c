@@ -54,7 +54,7 @@ void x12_seat_pointer_focus(struct wlr_seat *seat, struct wlr_surface *surface, 
         x12_seat_binding(seat, wl_resource_get_client(surface->resource)) : NULL;
     struct wl_resource *res;
     if (p->focused_client) {
-        uint32_t serial = wlr_seat_client_next_serial(p->focused_client);
+        uint32_t serial = x12_seat_next_serial(p->focused_client);
         wl_resource_for_each(res, &p->focused_client->pointers) {
             if (!wl_resource_get_user_data(res)) continue;
             wl_pointer_send_leave(res, serial, p->focused_surface->resource);
@@ -73,7 +73,7 @@ void x12_seat_pointer_focus(struct wlr_seat *seat, struct wlr_surface *surface, 
         wl_signal_add(&surface->events.destroy, &p->surface_destroy);
     }
     if (next) {
-        uint32_t serial = wlr_seat_client_next_serial(next);
+        uint32_t serial = x12_seat_next_serial(next);
         wl_resource_for_each(res, &next->pointers) {
             if (!wl_resource_get_user_data(res)) continue;
             wl_pointer_send_enter(res, serial, surface->resource,
@@ -139,7 +139,7 @@ void x12_seat_button(struct x12_server *server, uint32_t time, uint32_t code, bo
         wl_resource_for_each(res, &p->focused_client->pointers) {
             if (!wl_resource_get_user_data(res)) continue;
             if (!sent) {
-                serial = wlr_seat_client_next_serial(p->focused_client);
+                serial = x12_seat_next_serial(p->focused_client);
                 sent = true;
             }
             wl_pointer_send_button(res, serial, time, code, pressed);

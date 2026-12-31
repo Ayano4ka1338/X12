@@ -4,6 +4,8 @@
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_keyboard.h>
 
+uint32_t x12_seat_next_serial(struct wlr_seat_client *client);
+bool x12_seat_valid_serial(const struct wlr_seat_client *client, uint32_t serial);
 void x12_seat_keyboard_focus(struct wlr_seat *seat, struct wlr_surface *surface);
 void x12_seat_cancel_pointer_grab(struct wlr_seat *seat);
 void x12_seat_pointer_focus(struct wlr_seat *seat, struct wlr_surface *surface, double x, double y);

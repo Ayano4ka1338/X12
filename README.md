@@ -283,8 +283,10 @@ one client, X12 groups leave and enter in one frame. Dismissing an XDG
 menu restores pointer focus under the cursor without waiting for motion.
 X12 sends pointer motion and scroll frames to focused Wayland clients.
 X12 also dispatches buttons, keys and modifiers. Multiple bindings of
-the same input device in one client share an event serial. The seat
-records these serials for clipboard and popup requests. Only the press
+the same input device in one client share an event serial. X12 tracks
+consecutive serials as ranges per seat client, including across 32-bit
+wraparound. Clipboard and primary selection requests must come from the
+focused client and pass the seat's serial check. Only the press
 that started a pointer grab can authorize a drag, move or resize, and
 its serial expires when that button is released.
 Both axes of a scroll gesture share a frame. Version 8 and newer pointers

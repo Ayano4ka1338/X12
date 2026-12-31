@@ -125,7 +125,7 @@ void x12_seat_key(struct wlr_seat *seat, uint32_t time, uint32_t code, uint32_t 
     if (!client) return;
     /* All bindings of one client receive the same serial. Register it
      * with the seat so selection and popup requests can use it. */
-    uint32_t serial = wlr_seat_client_next_serial(client);
+    uint32_t serial = x12_seat_next_serial(client);
     struct wl_resource *res;
     wl_resource_for_each(res, &client->keyboards)
         if (wl_resource_get_user_data(res)) wl_keyboard_send_key(res, serial, time, code, state);
@@ -134,7 +134,7 @@ void x12_seat_key(struct wlr_seat *seat, uint32_t time, uint32_t code, uint32_t 
 static void send_modifiers(struct wlr_seat_client *client, const struct wlr_keyboard_modifiers *mods)
 {
     if (!client || wl_list_empty(&client->keyboards)) return;
-    uint32_t serial = wlr_seat_client_next_serial(client);
+    uint32_t serial = x12_seat_next_serial(client);
     struct wl_resource *res;
     wl_resource_for_each(res, &client->keyboards) {
         if (wl_resource_get_user_data(res))
@@ -180,7 +180,7 @@ void x12_seat_keyboard_focus(struct wlr_seat *seat, struct wlr_surface *surface)
     };
     struct wl_resource *res;
     if (k->focused_client) {
-        uint32_t serial = wlr_seat_client_next_serial(k->focused_client);
+        uint32_t serial = x12_seat_next_serial(k->focused_client);
         wl_resource_for_each(res, &k->focused_client->keyboards)
             if (wl_resource_get_user_data(res))
                 wl_keyboard_send_leave(res, serial, k->focused_surface->resource);
@@ -195,7 +195,7 @@ void x12_seat_keyboard_focus(struct wlr_seat *seat, struct wlr_surface *surface)
         k->focused_client = x12_seat_binding(seat, wl_resource_get_client(surface->resource));
     }
     if (k->focused_client) {
-        uint32_t serial = wlr_seat_client_next_serial(k->focused_client);
+        uint32_t serial = x12_seat_next_serial(k->focused_client);
         wl_resource_for_each(res, &k->focused_client->keyboards)
             if (wl_resource_get_user_data(res))
                 wl_keyboard_send_enter(res, serial, surface->resource, &keys);
