@@ -18,7 +18,7 @@
 #include "../wayland/pointer.h"
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_compositor.h>
-#include <wlr/types/wlr_seat.h>
+#include "../input/seat.h"
 #include <wlr/util/log.h>
 #include <wlr/util/edges.h>
 #include <xkbcommon/xkbcommon.h>
@@ -104,7 +104,7 @@ static struct x12_window *window_at(struct x12_server *server,
 static void deliver_input_event(struct x12_window *window, enum x12_input_kind kind,
                                 uint32_t time, uint32_t code, bool pressed, bool repeat)
 {
-    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(window->server->seat);
+    struct wlr_keyboard *keyboard = window->server->seat->keyboard_state.keyboard;
     const struct x12_input_event event = {
         .kind = kind,
         .time = time,
@@ -139,14 +139,14 @@ void x12_update_cursor(struct x12_server *server)
 static void update_hover(struct x12_server *server, struct x12_window *window, uint32_t time)
 {
     if ((server->pointer_grab && !x12_x11_owner_events(server->pointer_grab)) ||
-        wlr_seat_pointer_has_grab(server->seat))
+        x12_pointer_grabbed(server->seat))
         return;
     if (window && window->x11_proxy)
         window = x12_x11_proxy_view(window);
     struct x12_window *hover = window && window->input ? window : NULL;
     if (hover == server->pointer_hover)
         return;
-    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
+    struct wlr_keyboard *keyboard = server->seat->keyboard_state.keyboard;
     uint32_t mods = keyboard ? keyboard->modifiers.depressed |
         keyboard->modifiers.latched | keyboard->modifiers.locked : 0;
     x12_x11_crossing(server->pointer_hover, hover, time, mods);
@@ -164,7 +164,7 @@ void x12_pointer_recheck(struct x12_server *server, uint32_t time)
     double sx, sy;
     struct x12_window *window = window_at(server, &surface, &sx, &sy);
     update_hover(server, window, time);
-    if (server->pointer_grab || wlr_seat_pointer_has_grab(server->seat))
+    if (server->pointer_grab || x12_pointer_grabbed(server->seat))
         return;
     if (surface) {
         /* Establish focus when the scene changes, before the next physical
@@ -187,7 +187,7 @@ void x12_pointer_motion(struct x12_server *server, uint32_t time)
         return;
     }
     struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
-    if (pointer->button_count && !wlr_seat_pointer_has_grab(server->seat)) {
+    if (pointer->button_count && !x12_pointer_grabbed(server->seat)) {
         if (pointer->focused_surface) {
             wlr_seat_pointer_notify_motion(server->seat, time,
                 server->cursor.x - server->pointer_grab_x,
@@ -201,7 +201,7 @@ void x12_pointer_motion(struct x12_server *server, uint32_t time)
     update_hover(server, window, time);
     if (server->pointer_grab)
         window = server->pointer_grab;
-    if (window && window->input && !wlr_seat_pointer_has_grab(server->seat)) {
+    if (window && window->input && !x12_pointer_grabbed(server->seat)) {
         wlr_seat_pointer_notify_clear_focus(server->seat);
         x12_update_cursor(server);
         deliver_input(window, X12_POINTER_MOTION, time, 0, false);
@@ -265,10 +265,7 @@ static void move_pointer(struct x12_server *server, const void *device,
         if (!nested || captured || server->constraint)
             x12_relative_motion(server, (uint64_t)time * 1000, rel_x, rel_y, raw_x, raw_y);
         if (captured && !server->constraint) {
-            double ox = server->cursor.x - pointer->sx;
-            double oy = server->cursor.y - pointer->sy;
-            x12_cursor_warp(server, server->cursor.x + dx, server->cursor.y + dy);
-            wlr_seat_pointer_warp(server->seat, server->cursor.x - ox, server->cursor.y - oy);
+            x12_cursor_move_focused(server, dx, dy);
             x12_screen_saver_set(server, false);
             return;
         }
@@ -347,7 +344,7 @@ void x12_pointer_button(struct x12_server *server, uint32_t time, uint32_t code,
     x12_screen_saver_set(server, false);
     struct wlr_seat *seat = server->seat;
     struct wlr_seat_pointer_state *pointer = &seat->pointer_state;
-    bool explicit_grab = wlr_seat_pointer_has_grab(seat);
+    bool explicit_grab = x12_pointer_grabbed(seat);
     bool x11_grab_active = server->pointer_grab != NULL;
     bool wayland_pressed = false;
     for (size_t i = 0; i < pointer->button_count; ++i) {
@@ -394,8 +391,8 @@ void x12_pointer_button(struct x12_server *server, uint32_t time, uint32_t code,
         }
 
         if (pressed && window && surface) {
-            struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat);
-            uint32_t modifiers = keyboard ? wlr_keyboard_get_modifiers(keyboard) : 0;
+            struct wlr_keyboard *keyboard = seat->keyboard_state.keyboard;
+            uint32_t modifiers = keyboard ? x12_active_modifiers(keyboard) : 0;
             if (!explicit_grab && (modifiers & WLR_MODIFIER_ALT) &&
                 (code == BTN_LEFT || code == BTN_RIGHT) &&
                 x12_window_begin_interactive(window,
@@ -436,7 +433,7 @@ void x12_pointer_axis(struct x12_server *server, uint32_t time, unsigned orienta
     if (server->interactive_window)
         return;
     struct wlr_seat *seat = server->seat;
-    if (!seat->pointer_state.button_count && !wlr_seat_pointer_has_grab(seat)) {
+    if (!seat->pointer_state.button_count && !x12_pointer_grabbed(seat)) {
         struct wlr_surface *surface = NULL;
         double sx, sy;
         struct x12_window *window = server->pointer_grab;
@@ -500,7 +497,7 @@ static int repeat_x11_key(void *data)
     struct x12_keyboard *keyboard = data;
     struct x12_server *server = keyboard->server;
     if (server->focused != keyboard->repeat_window || server->keyboard_grab ||
-            wlr_seat_get_keyboard(server->seat) != keyboard->device ||
+            server->seat->keyboard_state.keyboard != keyboard->device ||
             (server->session && !server->session->active))
         return 0;
     struct timespec now;
@@ -525,7 +522,7 @@ static void dispatch_key(struct x12_keyboard *keyboard, struct wlr_keyboard_key_
             keyboard->terminal_key = false;
             return;
         }
-        uint32_t mods = wlr_keyboard_get_modifiers(keyboard->device);
+        uint32_t mods = x12_active_modifiers(keyboard->device);
         if (pressed && (mods & (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL | WLR_MODIFIER_SHIFT)) == WLR_MODIFIER_LOGO) {
             if (!keyboard->terminal_key)
                 x12_terminal_open(keyboard->server);
@@ -544,7 +541,7 @@ static void dispatch_key(struct x12_keyboard *keyboard, struct wlr_keyboard_key_
         if (sym >= XKB_KEY_XF86Switch_VT_1 && sym <= XKB_KEY_XF86Switch_VT_12) {
             vt = sym - XKB_KEY_XF86Switch_VT_1 + 1;
         } else {
-            uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard->device);
+            uint32_t modifiers = x12_active_modifiers(keyboard->device);
             const uint32_t chord = WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT;
             if ((modifiers & chord) == chord) {
                 if (code >= KEY_F1 && code <= KEY_F10)
@@ -634,7 +631,7 @@ static void keyboard_destroy(struct wl_listener *listener, void *data)
     (void)data;
     struct x12_keyboard *keyboard = wl_container_of(listener, keyboard, destroy);
     struct x12_server *server = keyboard->server;
-    bool active = wlr_seat_get_keyboard(server->seat) == keyboard->device;
+    bool active = server->seat->keyboard_state.keyboard == keyboard->device;
     if (active) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -719,7 +716,7 @@ static void new_input(struct wl_listener *listener, void *data)
         pointer->server = server;
         pointer->destroy.notify = pointer_destroy;
         wl_signal_add(&device->events.destroy, &pointer->destroy);
-        struct wlr_pointer *device_pointer = wlr_pointer_from_input_device(device);
+        struct wlr_pointer *device_pointer = wl_container_of(device, device_pointer, base);
         pointer->motion.notify = motion;
         wl_signal_add(&device_pointer->events.motion, &pointer->motion);
         pointer->absolute.notify = absolute;
@@ -738,7 +735,7 @@ static void new_input(struct wl_listener *listener, void *data)
     if (device->type != WLR_INPUT_DEVICE_KEYBOARD)
         return;
 
-    struct wlr_keyboard *wlr_keyboard = wlr_keyboard_from_input_device(device);
+    struct wlr_keyboard *wlr_keyboard = wl_container_of(device, wlr_keyboard, base);
     struct xkb_keymap *configured = x12_x11_keymap(server->x11);
     if (!wlr_keyboard->keymap) {
         struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
@@ -821,7 +818,7 @@ static void session_input_active(struct wl_listener *listener, void *data)
 bool x12_input_set_keymap(struct x12_server *server, struct xkb_keymap *map)
 {
     struct x12_keyboard *kb;
-    struct wlr_keyboard *active = wlr_seat_get_keyboard(server->seat);
+    struct wlr_keyboard *active = server->seat->keyboard_state.keyboard;
     wl_list_for_each(kb, &server->keyboards, link) {
         bool selected = kb->device == active;
         if (!configure_keyboard(kb, map)) return false;

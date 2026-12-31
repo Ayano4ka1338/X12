@@ -11,6 +11,7 @@
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_pointer.h>
+#include <wlr/types/wlr_seat.h>
 #include <wlr/util/edges.h>
 #include <wlr/render/wlr_texture.h>
 
@@ -208,6 +209,17 @@ static void sync_outputs(struct x12_server *server, bool update_image)
             }
         }
     }
+}
+
+/* Silent motion during capture and lock release must keep surface coordinates
+ * in step with the actual movement after clipping to the monitor layout. */
+void x12_cursor_move_focused(struct x12_server *server, double dx, double dy)
+{
+    struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
+    double x = server->cursor.x, y = server->cursor.y;
+    x12_cursor_warp(server, x + dx, y + dy);
+    pointer->sx += server->cursor.x - x;
+    pointer->sy += server->cursor.y - y;
 }
 
 void x12_cursor_warp(struct x12_server *server, double x, double y)

@@ -46,7 +46,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
-#include <wlr/types/wlr_seat.h>
+#include "../input/seat.h"
 #include <wlr/util/box.h>
 #include <wlr/util/edges.h>
 #include <wlr/util/log.h>
@@ -1182,9 +1182,9 @@ static uint16_t core_modifiers(struct x12_x11 *server, xkb_mod_mask_t modifiers)
     static const char *const names[X11_MODIFIER_COUNT] = {
         "Shift", "Lock", "Control", "Mod1", "Mod2", "Mod3", "Mod4", "Mod5",
     };
-    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->compositor->seat);
-    struct xkb_keymap *keymap = keyboard && keyboard->keymap ?
-        keyboard->keymap : server->default_keymap;
+    struct wlr_keyboard *keyboard = server->compositor->seat->keyboard_state.keyboard;
+    if (keyboard && keyboard->keymap) return x12_modifier_mask(keyboard, modifiers);
+    struct xkb_keymap *keymap = server->default_keymap;
     uint16_t state = 0;
     for (unsigned i = 0; i < X11_MODIFIER_COUNT; ++i) {
         xkb_mod_index_t index = xkb_keymap_mod_get_index(keymap, names[i]);
@@ -5228,7 +5228,7 @@ static void color_request(struct x11_client *client, uint8_t opcode, size_t size
 static void keyboard_request(struct x11_client *client, uint8_t opcode)
 {
     struct wlr_keyboard *keyboard =
-        wlr_seat_get_keyboard(client->server->compositor->seat);
+        client->server->compositor->seat->keyboard_state.keyboard;
     struct xkb_keymap *keymap = keyboard && keyboard->keymap ?
         keyboard->keymap : client->server->default_keymap;
 
@@ -5482,9 +5482,9 @@ static void query_pointer(struct x11_client *client, uint32_t id)
     if (window)
         x12_scene_origin(&window->view.tree->node, &origin_x, &origin_y);
     uint16_t state = 0;
-    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(compositor->seat);
+    struct wlr_keyboard *keyboard = compositor->seat->keyboard_state.keyboard;
     if (keyboard)
-        state = wlr_keyboard_get_modifiers(keyboard);
+        state = x12_active_modifiers(keyboard);
     for (unsigned code = BTN_LEFT; code <= BTN_MIDDLE; ++code) {
         if (compositor->pointer_grab_buttons & (1u << (code - BTN_LEFT)))
             state |= Button1Mask << (x11_button(code) - 1);
@@ -5907,7 +5907,7 @@ static void pointer_grab_request(struct x11_client *client, uint8_t opcode, cons
     }
     if (in[11] != GrabModeAsync ||
         (exported && confine && confine != X11_ROOT) ||
-        (!exported && (seat->pointer_state.button_count || wlr_seat_pointer_has_grab(seat)))) {
+        (!exported && (seat->pointer_state.button_count || x12_pointer_grabbed(seat)))) {
         packet(client, 1)[1] = GrabFrozen;
         return;
     }
@@ -6017,7 +6017,8 @@ static void keyboard_grab_request(struct x11_client *client, uint8_t opcode, con
     else if (window && !window_viewable(window))
         status = GrabNotViewable;
     else if (!destination || in[13] != GrabModeAsync ||
-             wlr_seat_keyboard_has_grab(server->compositor->seat))
+             server->compositor->seat->keyboard_state.grab !=
+                 server->compositor->seat->keyboard_state.default_grab)
         status = GrabFrozen;
     else {
         server->keyboard_grab_owner = client;
@@ -7510,7 +7511,7 @@ static void xkb_by_name(struct x11_client *client, size_t size)
 static void xkb_request(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
-    struct wlr_keyboard *kbd = wlr_seat_get_keyboard(client->server->compositor->seat);
+    struct wlr_keyboard *kbd = client->server->compositor->seat->keyboard_state.keyboard;
     struct xkb_keymap *map = kbd && kbd->keymap ? kbd->keymap : client->server->default_keymap;
     if (client->server->debug)
         fprintf(stderr, "x12: XKB minor=%u size=%zu\n", in[1], size);
@@ -8280,7 +8281,7 @@ static void request(struct x11_client *client, size_t size)
             put32(client, out + 4, 2);
             memset(out + 8, 0, 32);
             client->output_size = 40;
-            struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(client->server->compositor->seat);
+            struct wlr_keyboard *keyboard = client->server->compositor->seat->keyboard_state.keyboard;
             if (keyboard) {
                 for (size_t i = 0; i < keyboard->num_keycodes; ++i) {
                     uint32_t code = keyboard->keycodes[i];
@@ -9146,7 +9147,7 @@ bool x12_x11_bridge_key(struct x12_window *window, uint32_t time, uint32_t code)
     struct x11_window *proxy = window->x11_proxy;
     if (!proxy || code > X11_MAX_KEYCODE - X11_MIN_KEYCODE)
         return false;
-    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(window->server->seat);
+    struct wlr_keyboard *keyboard = window->server->seat->keyboard_state.keyboard;
     const struct x12_input_event event = {
         .kind = X12_KEYBOARD_KEY,
         .time = time,

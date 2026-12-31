@@ -175,10 +175,10 @@ static void constraint_destroyed(struct wl_resource *resource)
     double x = c->current.x, y = c->current.y;
     if (server->constraint == c && c->locked && c->current.hint_changed &&
         pointer->focused_surface == c->synced.surface &&
-        wlr_surface_point_accepts_input(c->synced.surface, x, y)) {
-        double ox = server->cursor.x - pointer->sx, oy = server->cursor.y - pointer->sy;
-        x12_cursor_warp(server, ox + x, oy + y);
-        wlr_seat_pointer_warp(server->seat, server->cursor.x - ox, server->cursor.y - oy);
+        x >= 0 && y >= 0 && x < c->synced.surface->current.width &&
+        y < c->synced.surface->current.height &&
+        pixman_region32_contains_point(&c->synced.surface->input_region, x, y, NULL)) {
+        x12_cursor_move_focused(server, x - pointer->sx, y - pointer->sy);
     }
     retire(c);
 }

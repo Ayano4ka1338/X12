@@ -120,7 +120,15 @@ management_code = custom_target('output-management-code',
   input: 'protocols/output-management.xml', output: 'output-management.c',
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 
+screencopy_header = custom_target('screencopy-header',
+  input: 'protocols/screencopy.xml', output: 'screencopy-server.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+screencopy_code = custom_target('screencopy-code',
+  input: 'protocols/screencopy.xml', output: 'screencopy.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+
 executable('x12',
+  'src/output/screencopy.c', screencopy_header, screencopy_code,
   control_header, control_code,
   'src/server/main.c',
   'src/server/terminal.c',

@@ -36,7 +36,7 @@ void x12_window_set_focus(struct x12_server *server, struct x12_window *window)
     if (window && previous != window && window->activate)
         window->activate(window, true);
 
-    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
+    struct wlr_keyboard *keyboard = server->seat->keyboard_state.keyboard;
     if (keyboard && window && window->surface) {
         wlr_seat_keyboard_notify_enter(server->seat, window->surface,
                                        keyboard->keycodes, keyboard->num_keycodes,

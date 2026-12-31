@@ -276,6 +276,10 @@ use a private D-Bus session and a Screenshot portal backend. Install
 `grim` for this path. The desktop list includes `sway` for older clients
 that detect screencopy support by desktop name. Use trusted clients only.
 Local clients can read the screen through X11 or Wayland screencopy.
+X12 serves `zwlr_screencopy_manager_v1` versions 1–3, including region capture
+and damage tracking per client and output. Native virtual frames are copied
+from the composed page. When a client excludes the cursor, X12 recomposes
+only the covered pixels. GPU copies use the renderer's DMA-BUF interface.
 
 Desktop sessions use a private D-Bus for display-dependent services.
 If the user already has a document portal mounted at `$XDG_RUNTIME_DIR/doc`,

@@ -32,6 +32,7 @@ struct x12_cursor {
 const char *x12_resize_cursor(unsigned edges);
 void x12_cursor_init(struct x12_server *server);
 void x12_cursor_finish(struct x12_server *server);
+void x12_cursor_move_focused(struct x12_server *server, double dx, double dy);
 void x12_cursor_warp(struct x12_server *server, double x, double y);
 bool x12_cursor_absolute(struct x12_server *server, struct wlr_pointer *pointer,
                          double nx, double ny, double *x, double *y);

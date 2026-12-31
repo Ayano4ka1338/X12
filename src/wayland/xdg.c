@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wlr/types/wlr_xdg_shell.h>
-#include <wlr/types/wlr_seat.h>
+#include "../input/seat.h"
 #include <wlr/util/edges.h>
 #include <wlr/util/box.h>
 
@@ -385,9 +385,10 @@ static void start_client_interactive(struct x12_toplevel *view,
 {
     struct wlr_seat *seat = view->window.server->seat;
     struct wlr_surface *focus = seat->pointer_state.focused_surface;
-    if (client->seat != seat || wlr_seat_pointer_has_grab(seat) || !focus ||
-        wlr_surface_get_root_surface(focus) != view->window.surface ||
-        !wlr_seat_validate_pointer_grab_serial(seat, focus, serial))
+    if (client->seat != seat || x12_pointer_grabbed(seat) || !focus ||
+        seat->pointer_state.focused_client != client || seat->pointer_state.button_count != 1 ||
+        seat->pointer_state.grab_serial != serial ||
+        wlr_surface_get_root_surface(focus) != view->window.surface)
         return;
 
     x12_window_begin_interactive(&view->window, edges, seat->pointer_state.grab_button);

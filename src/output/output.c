@@ -8,7 +8,7 @@
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
-#include <wlr/types/wlr_screencopy_v1.h>
+#include "screencopy.h"
 #include "virtual.h"
 #include "scene.h"
 #include <stdlib.h>
@@ -147,9 +147,9 @@ static void request_state(struct wl_listener *listener, void *data)
 
 /* Root-window reads exclude the pointer even on software-only outputs.
  * Build a separate frame without committing it to the display. */
-static bool capture_frame(struct x12_output *view, struct wlr_output_state *state)
+bool x12_capture_clean_frame(struct wlr_output *output, struct wlr_output_state *state)
 {
-    struct wlr_output *output = view->scene->output;
+    struct x12_output *view = output->data;
     struct wl_list cursors;
     wl_list_init(&cursors);
     wl_list_insert_list(&cursors, &output->cursors);
@@ -182,7 +182,7 @@ uint32_t *x12_output_capture(struct x12_server *server, struct wlr_box area)
         if (x12_scene_capture(view->scene, pixels, &area, &part)) continue;
         struct wlr_output_state state;
         wlr_output_state_init(&state);
-        struct wlr_texture *texture = capture_frame(view, &state) ?
+        struct wlr_texture *texture = x12_capture_clean_frame(entry->output, &state) ?
             wlr_texture_from_buffer(server->renderer, state.buffer) : NULL;
         wlr_output_state_finish(&state);
         if (!texture || !wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
@@ -437,7 +437,7 @@ bool x12_configure_outputs(struct x12_server *server, struct x12_head_state *hea
 
 bool x12_output_init(struct x12_server *server)
 {
-    if (!wlr_screencopy_manager_v1_create(server->display))
+    if (!x12_screencopy_init(server))
         return false;
     server->scene = wlr_scene_create();
     if (!server->scene || !x12_layout_init(&server->layout, server->display) ||
