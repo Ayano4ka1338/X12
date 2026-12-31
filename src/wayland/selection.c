@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "selection.h"
 #include "../server/server.h"
+#include "../x11/server.h"
 #include "primary-server.h"
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,7 @@ struct device {
     struct wl_list link;
     struct x12_selection *selection;
     struct wl_resource *resource, *offer;
+    struct x12_drag *target_drag;
     bool focused;
 };
 
@@ -185,8 +187,7 @@ static void set_selection(struct wl_client *client, struct wl_resource *resource
 static void drop_device(struct wl_resource *resource)
 {
     struct device *device = wl_resource_get_user_data(resource);
-    struct x12_drag *drag = device->selection->server->drag;
-    if (drag && drag->target == device) drag_leave(drag, false);
+    if (device->target_drag) drag_leave(device->target_drag, false);
     revoke(device);
     wl_list_remove(&device->link);
     free(device);

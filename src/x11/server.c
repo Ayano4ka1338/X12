@@ -201,6 +201,7 @@ struct x11_key_grab {
     uint32_t window;
     uint16_t modifiers;
     uint8_t keycode;
+    uint32_t xi_events;
 };
 
 struct x11_window {
@@ -783,6 +784,16 @@ static void reset_output(struct x11_client *client)
     client->output_sent = client->output_size = 0;
 }
 
+static void release_client_buttons(struct x11_window *window, struct x11_client *client)
+{
+    for (size_t i = 0; i < 32; ++i) {
+        if (window->grabs[i].client == client)
+            window->grabs[i].client = NULL;
+    }
+    if (window->active_grab.client == client)
+        release_pointer_grab(window);
+}
+
 static void client_destroy(struct x11_client *client)
 {
     client->closing = true;
@@ -793,9 +804,8 @@ static void client_destroy(struct x11_client *client)
     sync_client_destroy(client);
     if (client->server->server_grab_owner == client)
         set_server_grab(client->server, NULL);
-    if (client->server->root_grab_window &&
-        client->server->root_grab_window->active_grab.client == client)
-        release_pointer_grab(client->server->root_grab_window);
+    if (client->server->root_grab_window)
+        release_client_buttons(client->server->root_grab_window, client);
     if (client->server->keyboard_grab_owner == client)
         release_keyboard_grab(client->server);
     for (size_t i = 0; i < X11_MAX_KEY_GRABS; ++i) {
@@ -818,12 +828,7 @@ static void client_destroy(struct x11_client *client)
     wl_list_for_each(window, &client->server->windows, link) {
         window->events[client->slot] = 0;
         memset(window->xi_masks[client->slot], 0, sizeof(window->xi_masks[client->slot]));
-        for (size_t i = 0; i < 32; ++i) {
-            if (window->grabs[i].client == client)
-                window->grabs[i].client = NULL;
-        }
-        if (window->active_grab.client == client)
-            release_pointer_grab(window);
+        release_client_buttons(window, client);
     }
     restore_save_set(client);
     bool found;
@@ -1421,6 +1426,7 @@ static bool activate_key_grab(struct x11_window *window, uint8_t keycode, uint16
         server->keyboard_grab_owner = grab->client;
         server->keyboard_grab_window = grab->window;
         server->keyboard_grab_keycode = keycode;
+        server->xi_keyboard_events = grab->xi_events;
         server->keyboard_passive_grab = true;
         server->compositor->keyboard_grab = &window->view;
         return true;
@@ -5106,6 +5112,7 @@ static uint32_t server_atom(struct x12_x11 *s, const char *name)
 }
 
 #include "selection.inc"
+#include "xdnd.inc"
 
 static void property_request(struct x11_client *client, uint8_t opcode, size_t size)
 {
@@ -5350,6 +5357,48 @@ static void keyboard_request(struct x11_client *client, uint8_t opcode)
     }
 }
 
+static int update_key_grab(struct x11_client *client, uint32_t window, uint8_t keycode,
+                           uint16_t modifiers, bool ungrab, uint32_t xi_events)
+{
+    struct x11_key_grab *available = NULL;
+    for (size_t i = 0; i < X11_MAX_KEY_GRABS; ++i) {
+        struct x11_key_grab *grab = &client->server->key_grabs[i];
+        if (!grab->client) {
+            if (!available)
+                available = grab;
+            continue;
+        }
+        if (grab->window != window ||
+            (keycode && grab->keycode && keycode != grab->keycode) ||
+            (modifiers != AnyModifier && grab->modifiers != AnyModifier &&
+             modifiers != grab->modifiers))
+            continue;
+        if (ungrab) {
+            if (grab->client == client && (!keycode || keycode == grab->keycode) &&
+                (modifiers == AnyModifier || modifiers == grab->modifiers))
+                *grab = (struct x11_key_grab){0};
+        } else if (grab->client == client && grab->keycode == keycode &&
+                   grab->modifiers == modifiers) {
+            grab->xi_events = xi_events;
+            return Success;
+        } else if (grab->client != client) {
+            return BadAccess;
+        }
+    }
+    if (ungrab)
+        return Success;
+    if (!available) {
+        return BadAlloc;
+    }
+    *available = (struct x11_key_grab){
+        .client = client,
+        .window = window,
+        .modifiers = modifiers,
+        .keycode = keycode, .xi_events = xi_events,
+    };
+    return Success;
+}
+
 static void key_grab_request(struct x11_client *client, uint8_t opcode)
 {
     const uint8_t *in = client->input;
@@ -5380,43 +5429,8 @@ static void key_grab_request(struct x11_client *client, uint8_t opcode)
         return;
     }
 
-    struct x11_key_grab *available = NULL;
-    for (size_t i = 0; i < X11_MAX_KEY_GRABS; ++i) {
-        struct x11_key_grab *grab = &client->server->key_grabs[i];
-        if (!grab->client) {
-            if (!available)
-                available = grab;
-            continue;
-        }
-        if (grab->window != window ||
-            (keycode && grab->keycode && keycode != grab->keycode) ||
-            (modifiers != AnyModifier && grab->modifiers != AnyModifier &&
-             modifiers != grab->modifiers))
-            continue;
-        if (opcode == X_UngrabKey) {
-            if (grab->client == client && (!keycode || keycode == grab->keycode) &&
-                (modifiers == AnyModifier || modifiers == grab->modifiers))
-                *grab = (struct x11_key_grab){0};
-        } else if (grab->client == client && grab->keycode == keycode &&
-                   grab->modifiers == modifiers) {
-            return;
-        } else if (grab->client != client) {
-            request_error(client, opcode, BadAccess, window);
-            return;
-        }
-    }
-    if (opcode == X_UngrabKey)
-        return;
-    if (!available) {
-        request_error(client, opcode, BadAlloc, 0);
-        return;
-    }
-    *available = (struct x11_key_grab){
-        .client = client,
-        .window = window,
-        .modifiers = modifiers,
-        .keycode = keycode,
-    };
+    int error = update_key_grab(client, window, keycode, modifiers, opcode == X_UngrabKey, 0);
+    if (error) request_error(client, opcode, error, error == BadAccess ? window : 0);
 }
 
 static void warp_pointer(struct x11_client *client)
@@ -5627,6 +5641,43 @@ static void set_input_focus(struct x11_client *client)
     x12_window_set_focus(compositor, window->wayland ? window->wayland : &window->view);
 }
 
+static int update_button_grab(struct x11_window *window, struct x11_button_grab request,
+                              bool ungrab)
+{
+    struct x11_client *client = request.client;
+    uint8_t button = request.button;
+    uint16_t modifiers = request.modifiers;
+    struct x11_button_grab *available = NULL;
+    for (size_t i = 0; i < 32; ++i) {
+        struct x11_button_grab *grab = &window->grabs[i];
+        if (!grab->client) {
+            if (!available)
+                available = grab;
+            continue;
+        }
+        if (ungrab) {
+            if (grab->client == client && (!button || grab->button == button) &&
+                (modifiers == AnyModifier || grab->modifiers == modifiers))
+                grab->client = NULL;
+        } else if ((!grab->button || !button || grab->button == button) &&
+                   (grab->modifiers == AnyModifier || modifiers == AnyModifier ||
+                    grab->modifiers == modifiers)) {
+            if (grab->client != client) {
+                return BadAccess;
+            }
+            if (grab->button == button && grab->modifiers == modifiers)
+                available = grab;
+        }
+    }
+    if (ungrab)
+        return Success;
+    if (!available) {
+        return BadAlloc;
+    }
+    *available = request;
+    return Success;
+}
+
 static void button_grab_request(struct x11_client *client, uint8_t opcode)
 {
     const uint8_t *in = client->input;
@@ -5654,40 +5705,12 @@ static void button_grab_request(struct x11_client *client, uint8_t opcode)
         request_error(client, opcode, BadWindow, confine);
         return;
     }
-    struct x11_button_grab *available = NULL;
-    for (size_t i = 0; i < 32; ++i) {
-        struct x11_button_grab *grab = &window->grabs[i];
-        if (!grab->client) {
-            if (!available)
-                available = grab;
-            continue;
-        }
-        if (ungrab) {
-            if (grab->client == client && (!button || grab->button == button) &&
-                (modifiers == AnyModifier || grab->modifiers == modifiers))
-                grab->client = NULL;
-        } else if ((!grab->button || !button || grab->button == button) &&
-                   (grab->modifiers == AnyModifier || modifiers == AnyModifier ||
-                    grab->modifiers == modifiers)) {
-            if (grab->client != client) {
-                request_error(client, opcode, BadAccess, id);
-                return;
-            }
-            if (grab->button == button && grab->modifiers == modifiers)
-                available = grab;
-        }
-    }
-    if (ungrab)
-        return;
-    if (!available) {
-        request_error(client, opcode, BadAlloc, 0);
-        return;
-    }
-    *available = (struct x11_button_grab){
-        .client = client, .modifiers = modifiers, .mask = get16(client, in + 8),
+    int error = update_button_grab(window, (struct x11_button_grab){
+        .client = client, .modifiers = modifiers, .mask = ungrab ? 0 : get16(client, in + 8),
         .button = button, .owner_events = in[1],
-        .synchronous = in[10] == GrabModeSync, .confine = confine,
-    };
+        .synchronous = !ungrab && in[10] == GrabModeSync, .confine = confine,
+    }, ungrab);
+    if (error) request_error(client, opcode, error, error == BadAccess ? id : 0);
 }
 
 static void send_event_request(struct x11_client *sender)
@@ -5723,6 +5746,7 @@ static void send_event_request(struct x11_client *sender)
     }
     const uint8_t *event = in + 12;
     if (window && window->wayland && !mask && type == ClientMessage && event[1] == 32) {
+        if (xdnd_message(sender, window, event)) return;
         uint32_t protocols = 0, delete_window = 0;
         x11_atom_intern(&server->atoms, "WM_PROTOCOLS", 12, true, &protocols);
         x11_atom_intern(&server->atoms, "WM_DELETE_WINDOW", 16, true, &delete_window);
@@ -5853,6 +5877,9 @@ static void selection_request(struct x11_client *client, uint8_t opcode)
         uint8_t *out = packet(client, 1);
         if (selection && selection->owner)
             put32(client, out + 8, selection->owner->id);
+        else if (selection == &client->server->selections[CLIP_DRAG] &&
+                 client->server->clips->xdnd.exported)
+            put32(client, out + 8, client->server->clips->xdnd.source->id);
         else if (selection && (selection == client->server->selections ||
                  selection == client->server->selections + 1) &&
                  clip_types(&client->server->clips->channels[selection == client->server->selections + 1]))
@@ -7848,6 +7875,65 @@ static void xinput_request(struct x11_client *client, size_t size)
         out[12] = in[1] == X_GetExtensionVersion;
         return;
     }
+    case X_XIPassiveGrabDevice:
+    case X_XIPassiveUngrabDevice: {
+        bool remove = in[1] == X_XIPassiveUngrabDevice;
+        size_t header = remove ? 20 : 32;
+        if (size < header) break;
+        unsigned count = get16(client, in + (remove ? 14 : 22));
+        size_t mask_bytes = remove ? 0 : 4u * get16(client, in + 24);
+        if (size != header + mask_bytes + count * 4u) break;
+        uint32_t id = get32(client, in + (remove ? 4 : 8));
+        uint32_t detail = get32(client, in + (remove ? 8 : 16));
+        unsigned device = get16(client, in + (remove ? 12 : 20));
+        unsigned kind = in[remove ? 16 : 26];
+        bool key = kind == XIGrabtypeKeycode;
+        struct x11_window *window = id == X11_ROOT ? client->server->root_grab_window :
+            find_window(client->server, id);
+        if (!window) { error = BadWindow; break; }
+        if (kind > XIGrabtypeKeycode || detail > 255 ||
+            (key && detail && detail < X11_MIN_KEYCODE)) { error = BadValue; break; }
+        if (device != (key ? 3 : 2) && device != XIAllMasterDevices && device != XIAllDevices) {
+            error = 162;
+            break;
+        }
+        if (!remove && (in[27] != XIGrabModeAsync || in[28] != XIGrabModeAsync ||
+                        in[29] > 1 || get32(client, in + 12))) {
+            error = BadImplementation;
+            break;
+        }
+        if (!remove && count > (client->output_capacity - 32) / 8) { error = BadAlloc; break; }
+        const uint8_t *mods = in + header + mask_bytes;
+        for (unsigned i = 0; i < count; ++i) {
+            uint32_t mod = get32(client, mods + i * 4);
+            if (mod > 255 && mod != XIAnyModifier) { error = BadValue; goto invalid; }
+        }
+        uint32_t events = mask_bytes ? xi_read_mask(in + header) : 0;
+        uint8_t *out = remove ? NULL : packet(client, 1);
+        unsigned failed = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            uint32_t mod = get32(client, mods + i * 4);
+            uint16_t core = mod == XIAnyModifier ? AnyModifier : mod;
+            int result = key ? update_key_grab(client, id, detail, core, remove, events) :
+                update_button_grab(window, (struct x11_button_grab){
+                    .client = client, .modifiers = core, .button = detail,
+                    .owner_events = !remove && in[29], .xi_events = events,
+                }, remove);
+            if (result && out) {
+                uint8_t *item = out + 32 + 8 * failed++;
+                put32(client, item, mod);
+                item[4] = result == BadAccess ? XIAlreadyGrabbed : XIGrabFrozen;
+                memset(item + 5, 0, 3);
+            }
+        }
+        if (out) {
+            out[1] = in[1];
+            put32(client, out + 4, failed * 2);
+            put16(client, out + 8, failed);
+            client->output_size += failed * 8;
+        }
+        return;
+    }
     case X_XIGrabDevice:
     case X_XIUngrabDevice: {
         bool grab = in[1] == X_XIGrabDevice;
@@ -9158,6 +9244,8 @@ bool x12_x11_bridge_window(struct x12_x11 *server, struct x12_window *window,
     wlr_scene_node_reparent(&window->tree->node, proxy->view.tree);
     wlr_scene_node_set_position(&window->tree->node, 0, 0);
 
+    uint32_t xdnd_version = 5;
+    bridge_property(proxy, "XdndAware", XA_ATOM, 32, &xdnd_version, sizeof(xdnd_version));
     x12_x11_update_window_title(window, title);
     if (!app_id || !*app_id)
         app_id = "wayland";

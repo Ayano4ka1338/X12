@@ -32,4 +32,12 @@ void x12_drag_motion(struct x12_server *server, struct wlr_surface *surface,
                      double sx, double sy, uint32_t time);
 void x12_drag_end(struct x12_server *server, bool drop);
 
+struct x12_drag;
+struct x12_drag *x12_drag_import(struct x12_server *server, struct x12_selection_source *data);
+void x12_drag_position(struct x12_drag *drag, struct wlr_surface *surface,
+                       double sx, double sy, uint32_t time);
+void x12_drag_drop(struct x12_drag *drag);
+void x12_drag_status(struct x12_drag *drag, bool accepted);
+void x12_drag_complete(struct x12_drag *drag, bool success);
+
 #endif

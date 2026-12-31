@@ -7,6 +7,14 @@
 
 struct wl_event_loop;
 struct x12_x11;
+struct x12_drag;
+struct wlr_surface;
+struct x12_selection_source;
+void x12_xdnd_motion(struct x12_x11 *server, struct x12_drag *drag,
+                     struct wlr_surface *origin, struct x12_selection_source *source, uint32_t time);
+bool x12_xdnd_drop(struct x12_x11 *server, struct x12_drag *drag);
+void x12_xdnd_status(struct x12_x11 *server, struct x12_drag *drag, bool accepted);
+void x12_xdnd_end(struct x12_x11 *server, struct x12_drag *drag, bool success);
 struct x12_server;
 struct x12_window;
 struct wlr_keyboard_modifiers;

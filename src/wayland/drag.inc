@@ -3,13 +3,14 @@
 struct x12_drag {
     struct x12_server *server;
     struct source *source;
+    struct x12_selection_source *data;
     struct device *target;
     struct wlr_surface *origin, *surface;
     struct wl_resource *offer;
     struct wl_listener origin_unmap, target_unmap, icon_destroy, icon_commit;
     int64_t dx, dy;
     uint32_t action, serial;
-    bool accepted, dropped;
+    bool accepted, dropped, imported;
 };
 
 enum {
@@ -48,6 +49,7 @@ static void drag_leave(struct x12_drag *drag, bool notify)
     }
     wl_list_remove(&drag->target_unmap.link);
     if (drag->offer) wl_resource_set_user_data(drag->offer, NULL);
+    drag->target->target_drag = NULL;
     drag->surface = NULL;
     drag->target = NULL;
     drag->offer = NULL;
@@ -89,24 +91,35 @@ static void detach_drag(struct x12_drag *drag)
     if (drag->server->drag_icon) wlr_scene_node_destroy(drag->server->drag_icon);
 }
 
-static void drag_cancel(struct x12_drag *drag)
+static void drag_destroy(struct x12_drag *drag)
 {
     if (!drag->dropped) {
-        detach_drag(drag);
+        if (!drag->imported) detach_drag(drag);
         drag_leave(drag, true);
     }
     if (drag->offer) wl_resource_set_user_data(drag->offer, NULL);
-    if (drag->source) dispose(&drag->source->base);
+    if (drag->data) dispose(drag->data);
     free(drag);
+}
+
+static void drag_cancel(struct x12_drag *drag)
+{
+    x12_xdnd_end(drag->server->x11, drag, false);
+    drag_destroy(drag);
 }
 
 static void drag_finished(struct x12_drag *drag)
 {
+    x12_xdnd_end(drag->server->x11, drag, true);
+    if (drag->imported) {
+        drag_destroy(drag);
+        return;
+    }
     struct wl_resource *src = drag->source->resource;
     if (wl_resource_get_version(src) >= 3) wl_data_source_send_dnd_finished(src);
     wl_resource_set_user_data(src, NULL);
     drag->source->resource = NULL;
-    drag_cancel(drag);
+    drag_destroy(drag);
 }
 
 static void drag_offer_destroyed(struct wl_resource *resource)
@@ -126,8 +139,11 @@ static void drag_accept(struct wl_client *client, struct wl_resource *resource,
     (void)client;
     struct x12_drag *drag = wl_resource_get_user_data(resource);
     if (!drag || drag->dropped || serial != drag->serial) return;
-    drag->accepted = mime && offered(&drag->source->base, mime);
-    wl_data_source_send_target(drag->source->resource, drag->accepted ? mime : NULL);
+    drag->accepted = mime && offered(drag->data, mime);
+    if (drag->imported)
+        x12_xdnd_status(drag->server->x11, drag, drag->accepted && drag->action);
+    else
+        wl_data_source_send_target(drag->source->resource, drag->accepted ? mime : NULL);
 }
 
 static void drag_receive(struct wl_client *client, struct wl_resource *resource,
@@ -135,8 +151,8 @@ static void drag_receive(struct wl_client *client, struct wl_resource *resource,
 {
     (void)client;
     struct x12_drag *drag = wl_resource_get_user_data(resource);
-    if (drag && offered(&drag->source->base, mime))
-        drag->source->base.send(&drag->source->base, mime, fd);
+    if (drag && offered(drag->data, mime))
+        drag->data->send(drag->data, mime, fd);
     else close(fd);
 }
 
@@ -167,13 +183,17 @@ static void drag_actions(struct wl_client *client, struct wl_resource *resource,
         return;
     }
     if (drag->dropped && drag->action != ASK) return;
-    uint32_t common = drag->source->actions & actions;
+    uint32_t common = (drag->imported ? COPY : drag->source->actions) & actions;
     uint32_t chosen = (preferred & common) ? preferred : common & -common;
     if (drag->action == chosen) return;
     drag->action = chosen;
     if (wl_resource_get_version(resource) >= 3) wl_data_offer_send_action(resource, chosen);
-    struct wl_resource *src = drag->source->resource;
-    if (wl_resource_get_version(src) >= 3) wl_data_source_send_action(src, chosen);
+    if (drag->imported) {
+        if (drag->accepted) x12_xdnd_status(drag->server->x11, drag, chosen != 0);
+    } else {
+        struct wl_resource *src = drag->source->resource;
+        if (wl_resource_get_version(src) >= 3) wl_data_source_send_action(src, chosen);
+    }
 }
 
 static void target_unmapped(struct wl_listener *listener, void *data)
@@ -197,12 +217,13 @@ static void drag_enter(struct x12_drag *drag, struct wlr_surface *surface, doubl
         .finish = drag_finish, .set_actions = drag_actions,
     };
     struct wl_client *client = wl_resource_get_client(surface->resource);
-    if (!drag->source && client != wl_resource_get_client(drag->origin->resource)) return;
+    if (!drag->data && client != wl_resource_get_client(drag->origin->resource)) return;
     struct device *device;
     wl_list_for_each(device, &drag->server->clipboard.devices, link) {
         if (wl_resource_get_client(device->resource) != client) continue;
         int version = wl_resource_get_version(device->resource);
-        if (drag->source) {
+        if (device->target_drag) continue;
+        if (drag->data) {
             drag->offer = wl_resource_create(client, &wl_data_offer_interface, version, 0);
             if (!drag->offer) {
                 wl_client_post_no_memory(client);
@@ -211,13 +232,14 @@ static void drag_enter(struct x12_drag *drag, struct wlr_surface *surface, doubl
             wl_resource_set_implementation(drag->offer, &impl, drag, drag_offer_destroyed);
             wl_data_device_send_data_offer(device->resource, drag->offer);
             char **mime;
-            wl_array_for_each(mime, &drag->source->base.mime_types)
+            wl_array_for_each(mime, &drag->data->mime_types)
                 wl_data_offer_send_offer(drag->offer, *mime);
             if (version >= 3)
-                wl_data_offer_send_source_actions(drag->offer, drag->source->actions);
+                wl_data_offer_send_source_actions(drag->offer, drag->imported ? COPY : drag->source->actions);
             else
                 drag_actions(client, drag->offer, COPY, COPY);
         }
+        device->target_drag = drag;
         drag->target = device;
         drag->surface = surface;
         drag->target_unmap.notify = target_unmapped;
@@ -234,6 +256,25 @@ void x12_drag_motion(struct x12_server *server, struct wlr_surface *surface,
 {
     struct x12_drag *drag = server->drag;
     position_icon(drag);
+    if (drag->source && (drag->source->actions & COPY) && server->x11)
+        x12_xdnd_motion(server->x11, drag, drag->origin, surface ? NULL : drag->data, time);
+    x12_drag_position(drag, surface, sx, sy, time);
+}
+
+struct x12_drag *x12_drag_import(struct x12_server *server, struct x12_selection_source *data)
+{
+    struct x12_drag *drag = calloc(1, sizeof(*drag));
+    if (drag) {
+        drag->server = server;
+        drag->data = data;
+        drag->imported = true;
+    } else dispose(data);
+    return drag;
+}
+
+void x12_drag_position(struct x12_drag *drag, struct wlr_surface *surface,
+                       double sx, double sy, uint32_t time)
+{
     if (surface != drag->surface) {
         drag_leave(drag, true);
         if (surface && surface->mapped) drag_enter(drag, surface, sx, sy);
@@ -247,19 +288,40 @@ void x12_drag_end(struct x12_server *server, bool drop)
 {
     struct x12_drag *drag = server->drag;
     if (!drag) return;
-    if (!drop || !drag->target || (drag->source && (!drag->offer || !drag->action ||
-            (!drag->accepted && wl_resource_get_version(drag->offer) >= 3)))) {
+    if (drop) x12_drag_drop(drag);
+    else drag_cancel(drag);
+}
+
+void x12_drag_status(struct x12_drag *drag, bool accepted)
+{
+    struct wl_resource *src = drag->source->resource;
+    drag->action = accepted ? COPY : 0;
+    if (wl_resource_get_version(src) >= 3) wl_data_source_send_action(src, drag->action);
+}
+
+void x12_drag_complete(struct x12_drag *drag, bool success)
+{
+    if (success && drag->dropped) drag_finished(drag);
+    else drag_cancel(drag);
+}
+
+void x12_drag_drop(struct x12_drag *drag)
+{
+    if (drag->target && (!drag->data || (drag->offer && drag->action &&
+            (drag->accepted || wl_resource_get_version(drag->offer) < 3)))) {
+        wl_data_device_send_drop(drag->target->resource);
+        wl_list_remove(&drag->target_unmap.link);
+        drag->target->target_drag = NULL;
+        drag->target = NULL;
+    } else if (drag->imported || !x12_xdnd_drop(drag->server->x11, drag)) {
         drag_cancel(drag);
         return;
     }
-    wl_data_device_send_drop(drag->target->resource);
-    detach_drag(drag);
-    wl_list_remove(&drag->target_unmap.link);
-    drag->target = NULL;
+    if (!drag->imported) detach_drag(drag);
     drag->surface = drag->origin = NULL;
     drag->dropped = true;
-    if (!drag->source) free(drag);
-    else if (wl_resource_get_version(drag->source->resource) >= 3)
+    if (!drag->data) free(drag);
+    else if (drag->source && wl_resource_get_version(drag->source->resource) >= 3)
         wl_data_source_send_dnd_drop_performed(drag->source->resource);
 }
 
@@ -293,6 +355,7 @@ static void start_drag(struct wl_client *client, struct wl_resource *resource,
     drag->origin_unmap.notify = origin_unmapped;
     wl_signal_add(&surface->events.unmap, &drag->origin_unmap);
     if (source) {
+        drag->data = &source->base;
         source->drag = drag;
         if (!source->actions_set) source->actions = COPY;
     }

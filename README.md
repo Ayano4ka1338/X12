@@ -278,8 +278,10 @@ bindings to test both protocols on an isolated display.
 X12 negotiates XInput 2.0 with a master pointer and keyboard and two
 source devices. Window subscriptions distinguish physical input from
 master device events. It supports raw motion, key and button subscriptions,
-window events, pointer queries, warps and active grabs. Device hierarchy
-changes, touch devices and XI2 passive grabs remain unsupported.
+window events, pointer queries, warps and active grabs. Asynchronous XI2
+passive key and button grabs share the core grab tables and report
+conflicts per modifier. Device hierarchy changes, touch devices and
+synchronous XI2 passive grabs remain unsupported.
 
 Captured mouse motion defaults to one output count per input count.
 In nested Sway, X12 uses the hidden cursor and relative pointer subscription
@@ -369,8 +371,10 @@ when both displays exist, because they lack a Wayland input serial. An explicit
 Native Wayland clients can drag data between surfaces with the mouse.
 X12 negotiates the MIME type and action, draws the drag icon outside the
 input hit test and keeps the selected offer available for reads after
-the drop. Escape cancels an active drag. This path does not bridge Xdnd
-or implement touch drags.
+the drop. Escape cancels an active drag. In an X11 window manager such as
+i3, the Xdnd bridge supports copying data in both directions between X11
+windows and managed Wayland toplevels. It uses XdndSelection independently
+of PRIMARY and CLIPBOARD. Cross-protocol moves and touch drags are unsupported.
 
 Run `/usr/bin/python3 tools/clipboard-smoke.py` from the project root to
 test UTF-8 and large PNG transfers in both directions. The isolated test

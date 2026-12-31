@@ -27,15 +27,33 @@ struct conversion {
     size_t size, offset;
 };
 
+enum { CLIP_REGULAR, CLIP_PRIMARY, CLIP_DRAG, CLIP_CHANNELS };
+
+struct xdnd {
+    struct x12_drag *drag;
+    struct x12_selection_source *exported;
+    struct x11_window *source, *target;
+    struct wl_event_source *timer;
+    uint32_t version, time;
+    bool incoming, accepted, dropped;
+};
+
 struct clip_state {
-    struct clipboard channels[2];
+    struct clipboard channels[CLIP_CHANNELS];
+    struct xdnd xdnd;
     struct conversion slots[CLIP_SLOTS];
     unsigned next;
 };
 
+static struct x12_selection_source *clip_current(struct clipboard *c)
+{
+    /* XdndSelection borrows the drag's source only while over an X11 target. */
+    return c->selection ? c->selection->source : c->server->clips->xdnd.exported;
+}
+
 static struct wl_array *clip_types(struct clipboard *c)
 {
-    struct x12_selection_source *source = c->selection->source;
+    struct x12_selection_source *source = clip_current(c);
     return source ? &source->mime_types : NULL;
 }
 
@@ -149,18 +167,18 @@ static void clip_add_type(struct wl_array *types, const char *name)
     else free(copy);
 }
 
-static void clip_publish(struct clipboard *c, struct x11_property *targets)
+static struct x12_selection_source *clip_source(struct clipboard *c, const uint8_t *atoms, size_t size)
 {
-    struct x_source *x = targets ? calloc(1, sizeof(*x)) : NULL;
+    struct x_source *x = calloc(1, sizeof(*x));
     if (x) {
         x->clip = c;
         x->base.send = clip_send;
         x->base.destroy = clip_source_destroy;
         struct wl_array *types = &x->base.mime_types;
         wl_array_init(types);
-        for (size_t i = 0; i + 4 <= targets->size; i += 4) {
+        for (size_t i = 0; i + 4 <= size; i += 4) {
             uint32_t id;
-            memcpy(&id, targets->value + i, 4);
+            memcpy(&id, atoms + i, 4);
             size_t len;
             const char *name = x11_atom_name(&c->server->atoms, id, &len);
             if (!name || strlen(name) != len) continue;
@@ -172,10 +190,16 @@ static void clip_publish(struct clipboard *c, struct x11_property *targets)
             clip_add_type(types, "text/plain");
         }
     }
+    return x ? &x->base : NULL;
+}
+
+static void clip_publish(struct clipboard *c, struct x11_property *targets)
+{
+    struct x12_selection_source *source = targets ? clip_source(c, targets->value, targets->size) : NULL;
     struct x12_server *server = c->server->compositor;
     uint32_t serial = wl_display_next_serial(server->display);
     c->publishing = true;
-    x12_selection_set(c->selection, x ? &x->base : NULL, serial);
+    x12_selection_set(c->selection, source, serial);
     c->publishing = false;
 }
 
@@ -327,6 +351,11 @@ static bool clip_convert(struct x11_client *client, uint32_t selection, uint32_t
 {
     struct x12_x11 *s = client->server;
     struct clipboard *c = &s->clips->channels[selection == XA_PRIMARY];
+    if (selection == s->selections[CLIP_DRAG].atom) {
+        struct xdnd *d = &s->clips->xdnd;
+        if (!d->target || d->incoming || d->target->owner != client) return false;
+        c = &s->clips->channels[CLIP_DRAG];
+    }
     if (selection != c->entry->atom || c->entry->owner) return false;
     struct wl_array *types = clip_types(c);
     if (!types) return false;
@@ -375,7 +404,7 @@ static bool clip_convert(struct x11_client *client, uint32_t selection, uint32_t
         clip_finish(t);
         return false;
     }
-    struct x12_selection_source *source = c->selection->source;
+    struct x12_selection_source *source = clip_current(c);
     source->send(source, mime, fds[1]);
     return true;
 }
@@ -391,6 +420,12 @@ static void clip_cancel_x(struct clipboard *c)
 static void clip_owner_changed(struct x12_x11 *s, struct x11_selection *entry)
 {
     if (!s->clips) return;
+    if (entry == &s->selections[CLIP_DRAG]) {
+        struct xdnd *d = &s->clips->xdnd;
+        if (d->drag) x12_drag_complete(d->drag, false);
+        clip_cancel_x(&s->clips->channels[CLIP_DRAG]);
+        return;
+    }
     struct clipboard *c = &s->clips->channels[entry->atom == XA_PRIMARY];
     if (c->entry != entry) return;
     clip_cancel_x(c);
@@ -424,16 +459,18 @@ static bool clip_init(struct x12_x11 *s)
 {
     s->clips = calloc(1, sizeof(*s->clips));
     if (!s->clips) return false;
-    for (unsigned i = 0; i < 2; i++) {
+    for (unsigned i = 0; i < CLIP_CHANNELS; i++) {
         struct clipboard *c = &s->clips->channels[i];
-        c->selection = i ? &s->compositor->primary : &s->compositor->clipboard;
         c->server = s;
         c->entry = &s->selections[i];
-        c->entry->atom = i ? XA_PRIMARY : server_atom(s, "CLIPBOARD");
+        c->entry->atom = i == CLIP_PRIMARY ? XA_PRIMARY :
+            server_atom(s, i == CLIP_DRAG ? "XdndSelection" : "CLIPBOARD");
         c->targets = server_atom(s, "TARGETS");
         c->timestamp = server_atom(s, "TIMESTAMP");
         c->utf8 = server_atom(s, "UTF8_STRING");
         c->incr = server_atom(s, "INCR");
+        if (i == CLIP_DRAG) continue;
+        c->selection = i == CLIP_PRIMARY ? &s->compositor->primary : &s->compositor->clipboard;
         c->changed.notify = clip_seat_changed;
         wl_signal_add(&c->selection->changed, &c->changed);
     }
@@ -443,6 +480,10 @@ static bool clip_init(struct x12_x11 *s)
 static void clip_disconnect(struct x12_x11 *s, struct x11_client *client, uint32_t window)
 {
     if (!s->clips) return;
+    struct xdnd *d = &s->clips->xdnd;
+    if (d->drag && ((!client && !window) || d->source->id == window || d->target->id == window ||
+                    d->source->owner == client || d->target->owner == client))
+        x12_drag_complete(d->drag, false);
     for (unsigned i = 0; i < CLIP_SLOTS; i++) {
         struct conversion *t = &s->clips->slots[i];
         if (t->clip && ((!client && !window) || (client && t->client == client) ||
@@ -454,7 +495,7 @@ static void clip_destroy(struct x12_x11 *s)
 {
     if (!s->clips) return;
     clip_disconnect(s, NULL, 0);
-    for (unsigned i = 0; i < 2; i++) {
+    for (unsigned i = 0; i < CLIP_DRAG; i++) {
         struct clipboard *c = &s->clips->channels[i];
         wl_list_remove(&c->changed.link);
         if (c->entry->owner && clip_types(c)) clip_publish(c, NULL);
