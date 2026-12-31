@@ -176,14 +176,17 @@ static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, in
         } else if (node->type == WLR_SCENE_NODE_RECT) {
             struct wlr_scene_rect *rect = wl_container_of(node, rect, node);
             if (!rect->width || !rect->height || !rect->color[3]) continue;
-            if (rect->color[3] != 1) return false;
             struct x12_layer_image *layer = append(frame, x, y);
             if (!layer) return false;
             layer->width = rect->width;
             layer->height = rect->height;
-            layer->color = 0xff000000u;
-            for (int i = 0; i < 3; i++)
-                layer->color |= (uint32_t)(rect->color[i] * 255 + 0.5f) << (16 - 8 * i);
+            /* Scene colors are premultiplied. Keep the high byte of each
+             * 16-bit channel to match the fallback renderer's quantization. */
+            layer->alpha = rect->color[3] < 1;
+            for (int i = 0; i < 4; i++) {
+                uint32_t channel = (uint32_t)(rect->color[i] * 65535) >> 8;
+                layer->color |= channel << (i == 3 ? 24 : 16 - 8 * i);
+            }
         } else {
             struct wlr_scene_buffer *b = wl_container_of(node, b, node);
             if (!b->buffer && !b->texture) continue;

@@ -72,7 +72,11 @@ static void paint(uint32_t *pixels, size_t stride, const struct x12_layer_image 
             if (!layer) {
                 memset(dst, 0, (size_t)length * 4);
             } else if (!layer->pixels) {
-                for (int x = 0; x < length; x++) dst[x] = layer->color;
+                if (layer->alpha) {
+                    for (int x = 0; x < length; x++) dst[x] = over(layer->color, dst[x]);
+                } else {
+                    for (int x = 0; x < length; x++) dst[x] = layer->color;
+                }
             } else if (layer->buffer_width) {
                 sample_row(layer, dst, b->x1 - layer->x, y - layer->y, length);
             } else {
