@@ -4,8 +4,6 @@
 #include "../x11/server.h"
 #include "fbdev.h"
 #include <stdio.h>
-#include <drm_fourcc.h>
-#include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
 #include "screencopy.h"
@@ -25,6 +23,7 @@ struct x12_output {
     struct wlr_scene_output *scene;
     struct x12_monitor monitor;
     struct x12_sprite sprite;
+    struct x12_copies copies;
     struct x12_presentation timing;
     struct wlr_output_mode *virtual_modes;
     struct wlr_box workarea;
@@ -36,6 +35,12 @@ struct x12_sprite *x12_output_sprite(struct wlr_output *output)
 {
     struct x12_output *view = output->data;
     return view ? &view->sprite : NULL;
+}
+
+struct x12_copies *x12_output_copies(struct wlr_output *output)
+{
+    struct x12_output *view = output->data;
+    return &view->copies;
 }
 
 /* A popup belongs to the output containing its anchor, not the bounding
@@ -163,19 +168,17 @@ bool x12_capture_clean_frame(struct wlr_output *output, struct wlr_output_state 
     return ok && state->buffer;
 }
 
-/* A fallback texture is in scanout order. Read only the requested portion
+/* A fallback buffer is in scanout order. Read only the requested portion
  * and put it back in the logical orientation used by X11 root images. */
-static bool read_capture(struct wlr_texture *texture, struct wlr_output *out,
+static bool read_capture(struct wlr_buffer *buffer, struct wlr_output *out,
                          uint32_t *pixels, struct wlr_box area, struct wlr_box part,
                          struct wlr_box bounds)
 {
     struct wlr_box src = {part.x - bounds.x, part.y - bounds.y, part.width, part.height};
     int dx = part.x - area.x, dy = part.y - area.y;
     if (out->transform == WL_OUTPUT_TRANSFORM_NORMAL && out->scale == 1)
-        return wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
-            .data = pixels, .format = DRM_FORMAT_XRGB8888, .stride = area.width * 4,
-            .dst_x = dx, .dst_y = dy, .src_box = src,
-        });
+        return x12_read_frame(out->renderer, buffer, &src,
+                              pixels + (size_t)dy * area.width + dx, (size_t)area.width * 4);
 
     struct x12_axes axes = x12_buffer_axes(out->transform);
     int width = axes.swap ? out->height : out->width;
@@ -190,9 +193,7 @@ static bool read_capture(struct wlr_texture *texture, struct wlr_output *out,
     sample = x12_buffer_box(axes, out->width, out->height, sample);
     uint32_t *raw = malloc((size_t)sample.width * sample.height * 4);
     if (!raw) return false;
-    bool ok = wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
-        .data = raw, .format = DRM_FORMAT_XRGB8888, .stride = sample.width * 4, .src_box = sample,
-    });
+    bool ok = x12_read_frame(out->renderer, buffer, &sample, raw, (size_t)sample.width * 4);
     for (int y = 0; ok && y < part.height; y++) {
         uint32_t *row = pixels + (size_t)(dy + y) * area.width + dx;
         int sy = (int)((src.y + y + .5) * out->scale) - top;
@@ -226,11 +227,9 @@ uint32_t *x12_output_capture(struct x12_server *server, struct wlr_box area)
         if (x12_scene_capture(view->scene, pixels, &area, &part)) continue;
         struct wlr_output_state state;
         wlr_output_state_init(&state);
-        struct wlr_texture *texture = x12_capture_clean_frame(entry->output, &state) ?
-            wlr_texture_from_buffer(server->renderer, state.buffer) : NULL;
+        bool ok = x12_capture_clean_frame(entry->output, &state) &&
+            read_capture(state.buffer, entry->output, pixels, area, part, bounds);
         wlr_output_state_finish(&state);
-        bool ok = texture && read_capture(texture, entry->output, pixels, area, part, bounds);
-        if (texture) wlr_texture_destroy(texture);
         if (!ok) {
             free(pixels);
             return NULL;
@@ -307,6 +306,7 @@ static void destroy(struct wl_listener *listener, void *data)
     struct x12_output *output = wl_container_of(listener, output, destroy);
     x12_presentation_finish(&output->timing);
     x12_layout_detach(&output->monitor);
+    wl_list_remove(&output->copies.clean);
     x12_sprite_finish(&output->sprite);
     finish_virtual_modes(output, wlr_output);
     wlr_output->data = NULL;
@@ -363,6 +363,7 @@ static void new_output(struct wl_listener *listener, void *data)
     }
     output->data = view;
     view->scene = wlr_scene_output_create(server->scene, output);
+    wl_list_init(&view->copies.clean);
     view->sprite.scene = view->scene;
     view->sprite.server = server;
     if (!view->scene || (!x12_is_virtual(output) && !x12_sprite_renderer(&view->sprite, false))) {

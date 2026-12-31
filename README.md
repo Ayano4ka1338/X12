@@ -153,8 +153,10 @@ X12 maintains its own X11 window hierarchy and stacking order. Tree queries,
 visibility, coordinate translation and nested X11 exports use that hierarchy.
 X12 resolves relative and absolute window positions in the mixed X11 and
 Wayland stack. The shared render tree applies the resulting order and tracks
-damage. X12 walks enabled subtrees in paint order to deliver frame callbacks
-and presentation feedback on each buffer's primary output.
+damage. X11 rectangle fills and clears accumulate clipped damage bounds
+until the next frame. X12 walks enabled subtrees in paint order to deliver
+presentation feedback on each buffer's primary output. Committed Wayland
+frame callbacks for surfaces and the cursor share one timestamp per output frame.
 X12 draws X11 backgrounds, borders and screen blanking as solid colors
 during native composition. Each fill uses one pixel for the shared render
 tree. Unpainted backgrounds retain their input bounds without a pixel buffer.
@@ -298,8 +300,10 @@ that detect screencopy support by desktop name. Use trusted clients only.
 Local clients can read the screen through X11 or Wayland screencopy.
 X12 serves `zwlr_screencopy_manager_v1` versions 1–3, including region capture
 and damage tracking per client and output. Native virtual frames are copied
-from the composed page. When a client excludes the cursor, X12 recomposes
-only the covered pixels. GPU copies use the renderer's DMA-BUF interface.
+from the composed page. For captures without the cursor, X12 saves the
+requested background under the pointer before drawing it. All readers of
+that frame share the saved pixels. X11 and Wayland captures can read packed
+CPU buffers directly. GPU copies use the renderer's DMA-BUF interface.
 
 Desktop sessions use a private D-Bus for display-dependent services.
 If the user already has a document portal mounted at `$XDG_RUNTIME_DIR/doc`,

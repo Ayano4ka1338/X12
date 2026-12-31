@@ -3568,18 +3568,7 @@ static void set_window_exported(struct x11_window *window, bool exported)
 static bool publish_region(struct x11_window *window, struct x12_pixels *pixels,
                            struct wlr_box rect)
 {
-    struct wlr_box *damage = &window->damage;
-    if (x12_box_empty(damage)) {
-        *damage = rect;
-    } else {
-        int right = damage->x + damage->width, bottom = damage->y + damage->height;
-        if (rect.x < damage->x) damage->x = rect.x;
-        if (rect.y < damage->y) damage->y = rect.y;
-        if (rect.x + rect.width > right) right = rect.x + rect.width;
-        if (rect.y + rect.height > bottom) bottom = rect.y + rect.height;
-        damage->width = right - damage->x;
-        damage->height = bottom - damage->y;
-    }
+    x12_box_extend(&window->damage, &rect);
     export_damage(window);
     if (pixels == window->pixels)
         return true;
@@ -3969,13 +3958,21 @@ static uint32_t *target_begin(struct x11_raster_target target, struct x12_pixels
     return target.pixmap ? writable_pixmap(target.pixmap, preserve) : *pixels ? (*pixels)->data : NULL;
 }
 
-static void target_finish(struct x11_client *client, uint8_t opcode,
-                          struct x11_raster_target target, struct x12_pixels *pixels)
+static void target_finish_region(struct x11_client *client, uint8_t opcode,
+                                 struct x11_window *window, struct x12_pixels *pixels,
+                                 struct wlr_box damage)
 {
-    if (pixels && !publish_pixels(target.window, pixels)) {
+    if (pixels && !publish_region(window, pixels, damage)) {
         x12_pixels_unref(pixels);
         request_error(client, opcode, BadAlloc, 0);
     }
+}
+
+static void target_finish(struct x11_client *client, uint8_t opcode,
+                          struct x11_raster_target target, struct x12_pixels *pixels)
+{
+    target_finish_region(client, opcode, target.window, pixels,
+                         (struct wlr_box){0, 0, target.width, target.height});
 }
 
 static void fill_rectangles(struct x11_client *client, size_t size)
@@ -3997,6 +3994,7 @@ static void fill_rectangles(struct x11_client *client, size_t size)
     uint32_t depth_mask = drawable_mask(target.depth);
     bool solid_copy = gc->fill_style == FillSolid && gc->function == GXcopy &&
                       (gc->plane_mask & depth_mask) == depth_mask && !gc->clip_enabled;
+    struct wlr_box damage = {0};
     bool overwrite = false;
     size_t remaining = X11_MAX_DRAW_PIXELS;
     for (size_t offset = 12; offset < size; offset += 8) {
@@ -4015,9 +4013,12 @@ static void fill_rectangles(struct x11_client *client, size_t size)
             return;
         }
         remaining -= area;
+        x12_box_extend(&damage, &rect);
         if (solid_copy && rect.width == bounds.width && rect.height == bounds.height)
             overwrite = true;
     }
+
+    if (x12_box_empty(&damage)) return;
 
     /* A full solid fill supersedes all previous contents. */
     struct x12_pixels *pixels;
@@ -4073,7 +4074,7 @@ static void fill_rectangles(struct x11_client *client, size_t size)
         }
     }
 
-    target_finish(client, X_PolyFillRectangle, target, pixels);
+    target_finish_region(client, X_PolyFillRectangle, target.window, pixels, damage);
 }
 
 static void outline_rectangles(struct x11_client *client, size_t size)
@@ -4436,14 +4437,10 @@ static void copy_area(struct x11_client *client, uint8_t opcode)
                                            y, boxes[i].x1, boxes[i].x2);
             }
         }
-        if (pixels && has_copy && !clear_missing) {
-            if (!publish_region(dst.window, pixels, rect)) {
-                x12_pixels_unref(pixels);
-                request_error(client, opcode, BadAlloc, 0);
-            }
-        } else {
+        if (has_copy && !clear_missing)
+            target_finish_region(client, opcode, dst.window, pixels, rect);
+        else
             target_finish(client, opcode, dst, pixels);
-        }
     }
 exposures:
     if (gc->graphics_exposures) {
@@ -4504,7 +4501,7 @@ static void clear_area(struct x11_client *client)
         for (int row = rect.y; row < rect.y + rect.height; ++row)
             fill_window_background(window, pixels->data + (size_t)row * window->width,
                                    row, rect.x, rect.x + rect.width);
-        target_finish(client, X_ClearArea, raster_target(client->server, id), pixels);
+        target_finish_region(client, X_ClearArea, window, pixels, rect);
     }
     if (in[1] && window->mapped && rect.width && rect.height) {
         pixman_region32_t damage;

@@ -138,6 +138,7 @@ struct frame {
     struct x12_presentation *timing;
     struct wlr_scene_output *scene;
     struct timespec now;
+    uint32_t msec;
 };
 
 static void submit(struct frame *frame, struct wlr_surface *surface)
@@ -149,6 +150,18 @@ static void submit(struct frame *frame, struct wlr_surface *surface)
         f->sequence = frame->scene->output->commit_seq;
     wl_list_insert_list(frame->timing->submitted.prev, &t->current);
     wl_list_init(&t->current);
+}
+
+/* Only committed callbacks belong to this frame. Pending and synchronized
+ * child commits keep their own lists until the compositor applies them. */
+static void finish_surface(struct frame *frame, struct wlr_surface *surface)
+{
+    if (frame->timing) submit(frame, surface);
+    struct wl_resource *callback, *next;
+    wl_resource_for_each_safe(callback, next, &surface->current.frame_callback_list) {
+        wl_callback_send_done(callback, frame->msec);
+        wl_resource_destroy(callback);
+    }
 }
 
 /* The primary output already accounts for visibility and output overlap.
@@ -166,11 +179,10 @@ static void finish_tree(struct frame *frame, struct wlr_scene_tree *tree)
         if (node->type != WLR_SCENE_NODE_BUFFER) continue;
         struct wlr_scene_buffer *buffer = wl_container_of(node, buffer, node);
         if (buffer->primary_output != frame->scene) continue;
-        if (frame->timing) {
-            struct wlr_scene_surface *view = wlr_scene_surface_try_from_buffer(buffer);
-            if (view) submit(frame, view->surface);
-        }
-        wl_signal_emit_mutable(&buffer->events.frame_done, &frame->now);
+        struct wlr_scene_surface *view = wlr_scene_surface_try_from_buffer(buffer);
+        if (view) finish_surface(frame, view->surface);
+        else if (!wl_list_empty(&buffer->events.frame_done.listener_list))
+            wl_signal_emit_mutable(&buffer->events.frame_done, &frame->now);
     }
 }
 
@@ -181,11 +193,9 @@ void x12_presentation_frame(struct x12_presentation *timing, struct wlr_scene_ou
      * Only a real submission can consume presentation requests. */
     struct frame frame = {.timing = submitted ? timing : NULL, .scene = scene};
     clock_gettime(CLOCK_MONOTONIC, &frame.now);
+    frame.msec = (uint64_t)frame.now.tv_sec * 1000 + frame.now.tv_nsec / 1000000;
     finish_tree(&frame, &scene->scene->tree);
-    if (cursor) {
-        if (submitted) submit(&frame, cursor);
-        wlr_surface_send_frame_done(cursor, &frame.now);
-    }
+    if (cursor) finish_surface(&frame, cursor);
 }
 
 void x12_presentation_complete(struct x12_presentation *timing, uint32_t sequence,

@@ -147,6 +147,13 @@ bool x12_compose(uint32_t *pixels, size_t stride, int width, int height,
         if (ok && pixman_region32_not_empty(&layer->visible)) {
             if (layer->map) ok = layer->map(layer);
             if (ok) {
+                const struct x12_layer_snapshot *b = layer->snapshot;
+                if (b) {
+                    for (int y = 0; y < b->height; y++)
+                        memcpy(b->pixels + (size_t)y * b->width,
+                               pixels + (size_t)(b->y + y) * (stride / 4) + b->x,
+                               (size_t)b->width * 4);
+                }
                 paint(pixels, stride, layer, &layer->visible);
                 if (layer->unmap) layer->unmap(layer);
             }

@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "screencopy.h"
 #include "../core/geometry.h"
 #include "../core/pixels.h"
 #include "compose.h"
@@ -151,6 +152,7 @@ static void unmap_client(struct x12_layer_image *layer)
 struct frame {
     /* Logical X11 reads have no output scale. */
     const struct wlr_output *output;
+    struct x12_layer_snapshot patch;
     struct x12_layer_image *layers;
     size_t count, capacity;
 };
@@ -302,7 +304,7 @@ bool x12_scene_capture(struct wlr_scene_output *scene, uint32_t *pixels,
 
 /* Compose the output orientation with the layer's existing viewport.
  * Reverse each buffer axis around the last pixel centre, not the edge. */
-static void orient_frame(struct frame *frame, struct wlr_output *out, int left, int top)
+static void orient_frame(struct frame *frame, struct wlr_output *out)
 {
     struct x12_axes axes = x12_buffer_axes(out->transform);
     for (size_t i = 0; i < frame->count; i++) {
@@ -344,34 +346,32 @@ static void orient_frame(struct frame *frame, struct wlr_output *out, int left, 
                 l->yy = -l->yy;
             }
         }
-        l->x = box.x - left;
-        l->y = box.y - top;
+        l->x = box.x;
+        l->y = box.y;
         l->width = box.width;
         l->height = box.height;
     }
 }
 
-/* Screencopy patches use buffer coordinates, unlike logical X11 reads. */
-bool x12_scene_capture_buffer(struct wlr_scene_output *scene, uint32_t *pixels,
-                              const struct wlr_box *patch)
+/* A reused page can already contain the previous cursor. Repaint its
+ * current footprint before saving the background, without reporting
+ * extra damage to the display or to copy_with_damage clients. */
+static bool prepare_patch(struct frame *frame, struct wlr_output *out, pixman_region32_t *repaint)
 {
-    if (scene->output->scale == 1 && scene->output->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
-        struct wlr_box area = {patch->x + scene->x, patch->y + scene->y,
-                               patch->width, patch->height};
-        return x12_scene_capture(scene, pixels, &area, &area);
-    }
-    struct frame frame = {.output = scene->output};
-    bool ok = collect(&frame, &scene->scene->tree, -scene->x, -scene->y);
-    if (ok) {
-        orient_frame(&frame, scene->output, patch->x, patch->y);
-        pixman_region32_t region;
-        pixman_region32_init_rect(&region, 0, 0, patch->width, patch->height);
-        ok = x12_compose(pixels, (size_t)patch->width * 4, patch->width, patch->height,
-                         &region, frame.layers, frame.count);
-        pixman_region32_fini(&region);
-    }
-    free(frame.layers);
-    return ok;
+    struct x12_copies *copies = x12_output_copies(out);
+    if (wl_list_empty(&copies->clean) || !x12_output_sprite(out)->visible) return true;
+    struct x12_layer_image *cursor = &frame->layers[frame->count - 1];
+    struct wlr_box box = {cursor->x, cursor->y, cursor->width, cursor->height};
+    struct wlr_box bounds = {0, 0, out->width, out->height};
+    if (!x12_box_intersection(&box, &box, &bounds) ||
+        !x12_screencopy_clip(copies, &box)) return true;
+    frame->patch = (struct x12_layer_snapshot){
+        .x = box.x, .y = box.y, .width = box.width, .height = box.height,
+        .pixels = malloc((size_t)box.width * box.height * 4),
+    };
+    if (!frame->patch.pixels) return true; /* Fail the capture only. */
+    cursor->snapshot = &frame->patch;
+    return pixman_region32_union_rect(repaint, repaint, box.x, box.y, box.width, box.height);
 }
 
 void x12_scene_damage_all(struct wlr_scene_output *scene)
@@ -418,7 +418,7 @@ static bool render_frame(struct frame *frame, struct wlr_scene_output *scene,
     struct wlr_output *out = scene->output;
     if (!set_frame_damage(scene, state)) return false;
     if (out->transform != WL_OUTPUT_TRANSFORM_NORMAL)
-        orient_frame(frame, out, 0, 0);
+        orient_frame(frame, out);
     pixman_region32_t damage;
     pixman_region32_init(&damage);
     struct x12_pixels *page = x12_virtual_acquire(out, &state->damage, &damage);
@@ -427,8 +427,9 @@ static bool render_frame(struct frame *frame, struct wlr_scene_output *scene,
         return false;
     }
     pixman_region32_clear(&scene->damage_ring.current);
-    bool ok = x12_compose(page->data, (size_t)out->width * 4, out->width, out->height,
-                          &damage, frame->layers, frame->count);
+    bool ok = prepare_patch(frame, out, &damage) &&
+        x12_compose(page->data, (size_t)out->width * 4, out->width, out->height,
+                    &damage, frame->layers, frame->count);
     pixman_region32_fini(&damage);
     if (ok) wlr_output_state_set_buffer(state, &page->buffer);
     return ok;
@@ -457,7 +458,13 @@ bool x12_scene_commit(struct wlr_scene_output *scene)
         }
     }
     free(frame.layers);
-    if (ok) ok = wlr_output_commit_state(out, &state);
+    if (ok) {
+        struct x12_copies *copies = x12_output_copies(out);
+        copies->patch = &frame.patch;
+        ok = wlr_output_commit_state(out, &state);
+        copies->patch = NULL;
+    }
+    free(frame.patch.pixels);
     if (!ok) {
         x12_virtual_invalidate(out);
         if (state.committed & WLR_OUTPUT_STATE_DAMAGE)

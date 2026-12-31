@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "screencopy.h"
+#include "compose.h"
 #include "screencopy-server.h"
-#include "scene.h"
 #include "../core/geometry.h"
 #include "../core/pixels.h"
 #include "../server/server.h"
@@ -36,6 +36,7 @@ struct frame {
     struct wlr_buffer *target;
     struct wlr_box box;
     struct wl_listener commit, destroy, redraw;
+    struct wl_list clean_link;
     int width, height;
     float scale;
     enum wl_output_transform transform;
@@ -107,6 +108,7 @@ static void finish(struct frame *f)
 {
     wl_list_remove(&f->commit.link);
     wl_list_remove(&f->redraw.link);
+    wl_list_remove(&f->clean_link);
     wl_list_remove(&f->destroy.link);
     struct wlr_output *out = f->history->output;
     if (f->locked && out) {
@@ -138,34 +140,76 @@ static void output_destroy(struct wl_listener *listener, void *data)
     fail(f);
 }
 
-static bool copy_texture(struct frame *f, struct wlr_buffer *source)
+/* Read packed CPU frames directly. DMA-BUF synchronization and opaque
+ * layouts remain the renderer's responsibility. The destination is XRGB. */
+bool x12_read_frame(struct wlr_renderer *renderer, struct wlr_buffer *source,
+                    const struct wlr_box *box, void *dst, size_t stride)
 {
-    struct wlr_renderer *renderer = f->reader->server->renderer;
+    if (x12_box_empty(box) || box->x < 0 || box->y < 0 ||
+        box->x > source->width - box->width || box->y > source->height - box->height ||
+        stride / 4 < (size_t)box->width || source->accessing_data_ptr) return false;
+
+    void *data;
+    uint32_t code;
+    size_t pitch;
+    struct wlr_dmabuf_attributes dma;
+    if (!wlr_buffer_get_dmabuf(source, &dma) &&
+        wlr_buffer_begin_data_ptr_access(source, WLR_BUFFER_DATA_PTR_ACCESS_READ,
+                                         &data, &code, &pitch)) {
+        struct x12_format format = x12_format(code);
+        bool ok = format.bytes && pitch / format.bytes >= (size_t)source->width;
+        for (int y = 0; ok && y < box->height; y++) {
+            const uint8_t *src = (const uint8_t *)data + (box->y + y) * pitch +
+                (size_t)box->x * format.bytes;
+            uint8_t *row = (uint8_t *)dst + y * stride;
+            if (code == DRM_FORMAT_XRGB8888 || code == DRM_FORMAT_ARGB8888) {
+                memcpy(row, src, (size_t)box->width * 4);
+            } else {
+                for (int x = 0; x < box->width; x++, src += format.bytes) {
+                    uint32_t pixel = x12_read_pixel(src, format);
+                    memcpy(row + (size_t)x * 4, &pixel, 4);
+                }
+            }
+        }
+        wlr_buffer_end_data_ptr_access(source);
+        if (ok) return true;
+    }
+
     struct wlr_texture *texture = wlr_texture_from_buffer(renderer, source);
     if (!texture) return false;
-    bool ok = false;
-    if (f->dma) {
-        struct wlr_render_pass *pass = wlr_renderer_begin_buffer_pass(renderer, f->target, NULL);
-        if (pass) {
-            wlr_render_pass_add_texture(pass, &(struct wlr_render_texture_options){
-                .texture = texture, .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
-                .src_box = {f->box.x, f->box.y, f->box.width, f->box.height},
-                .dst_box = {0, 0, f->box.width, f->box.height},
-            });
-            ok = wlr_render_pass_submit(pass);
-        }
-    } else {
+    bool ok = wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
+        .data = dst, .format = DRM_FORMAT_XRGB8888, .stride = stride, .src_box = *box,
+    });
+    wlr_texture_destroy(texture);
+    return ok;
+}
+
+static bool copy_frame(struct frame *f, struct wlr_buffer *source)
+{
+    struct wlr_renderer *renderer = f->reader->server->renderer;
+    if (!f->dma) {
         void *ptr;
         uint32_t format;
         size_t stride;
-        if (wlr_buffer_begin_data_ptr_access(f->target, WLR_BUFFER_DATA_PTR_ACCESS_WRITE,
-                                             &ptr, &format, &stride)) {
-            ok = wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
-                .data = ptr, .format = format, .stride = stride, .src_box = f->box,
-            });
-            wlr_buffer_end_data_ptr_access(f->target);
-        }
+        if (!wlr_buffer_begin_data_ptr_access(f->target, WLR_BUFFER_DATA_PTR_ACCESS_WRITE,
+                                              &ptr, &format, &stride)) return false;
+        bool ok = format == DRM_FORMAT_XRGB8888 &&
+            x12_read_frame(renderer, source, &f->box, ptr, stride);
+        wlr_buffer_end_data_ptr_access(f->target);
+        return ok;
     }
+
+    struct wlr_texture *texture = wlr_texture_from_buffer(renderer, source);
+    if (!texture) return false;
+    struct wlr_render_pass *pass = wlr_renderer_begin_buffer_pass(renderer, f->target, NULL);
+    if (pass) {
+        wlr_render_pass_add_texture(pass, &(struct wlr_render_texture_options){
+            .texture = texture, .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+            .src_box = {f->box.x, f->box.y, f->box.width, f->box.height},
+            .dst_box = {0, 0, f->box.width, f->box.height},
+        });
+    }
+    bool ok = pass && wlr_render_pass_submit(pass);
     wlr_texture_destroy(texture);
     return ok;
 }
@@ -200,52 +244,56 @@ static bool dirty(struct frame *f)
     return pixman_region32_contains_rectangle(&f->history->damage, &bounds) != PIXMAN_REGION_OUT;
 }
 
-/* The software page already contains the pointer. Recompose just the pixels
- * hidden by it without mutating a page owned by the display. */
-static bool native_copy(struct frame *f, const struct x12_pixels *page, struct x12_sprite *sprite)
+/* Bound the snapshot by the portions of the cursor requested by readers.
+ * Each capture box is already clipped to the output in buffer coordinates. */
+bool x12_screencopy_clip(struct x12_copies *copies, struct wlr_box *cursor)
 {
-    struct wlr_box b = f->box;
-    size_t pitch = page->buffer.width;
-    const uint32_t *src = page->data + b.y * pitch + b.x;
-    struct wlr_box patch = {0};
-    uint32_t *clean = NULL;
-    if (!f->overlay && sprite->visible) {
-        struct wlr_box cursor = {sprite->x, sprite->y, sprite->image->buffer.width,
-                                 sprite->image->buffer.height};
-        cursor = x12_buffer_box(x12_buffer_axes(f->transform), f->width, f->height, cursor);
-        if (x12_box_intersection(&patch, &cursor, &b)) {
-            clean = malloc((size_t)patch.width * patch.height * 4);
-            if (!clean) return false;
-            if (!x12_scene_capture_buffer(sprite->scene, clean, &patch)) {
-                free(clean);
-                return false;
-            }
-        }
+    struct wlr_box requested = {0};
+    struct frame *f;
+    wl_list_for_each(f, &copies->clean, clean_link) {
+        struct wlr_box part;
+        if (x12_box_intersection(&part, cursor, &f->box))
+            x12_box_extend(&requested, &part);
+    }
+    *cursor = requested;
+    return !x12_box_empty(cursor);
+}
+
+/* All readers of this commit share the same cursor-free pixels. Copy only
+ * the intersection for partial captures, leaving the display page intact. */
+static bool native_copy(struct frame *f, const struct x12_pixels *page,
+                        const struct x12_layer_snapshot *patch)
+{
+    struct wlr_box b = f->box, part = {0};
+    if (!f->overlay && patch) {
+        struct wlr_box saved = {patch->x, patch->y, patch->width, patch->height};
+        if (x12_box_intersection(&part, &saved, &b) && !patch->pixels) return false;
     }
 
     void *ptr;
     uint32_t format;
     size_t stride;
-    bool ok = wlr_buffer_begin_data_ptr_access(f->target, WLR_BUFFER_DATA_PTR_ACCESS_WRITE,
-                                                &ptr, &format, &stride);
-    if (ok) {
-        for (int y = 0; y < b.height; y++) {
-            uint32_t *row = (uint32_t *)((char *)ptr + y * stride);
-            const uint32_t *line = src + y * pitch;
-            int py = b.y + y - patch.y;
-            if (!clean || py < 0 || py >= patch.height) {
-                memcpy(row, line, (size_t)b.width * 4);
-                continue;
-            }
-            int left = patch.x - b.x, right = left + patch.width;
-            memcpy(row, line, (size_t)left * 4);
-            memcpy(row + left, clean + (size_t)py * patch.width, (size_t)patch.width * 4);
-            memcpy(row + right, line + right, (size_t)(b.width - right) * 4);
+    if (!wlr_buffer_begin_data_ptr_access(f->target, WLR_BUFFER_DATA_PTR_ACCESS_WRITE,
+                                          &ptr, &format, &stride)) return false;
+    size_t pitch = page->buffer.width;
+    const uint32_t *src = page->data + b.y * pitch + b.x;
+    for (int y = 0; y < b.height; y++) {
+        uint8_t *row = (uint8_t *)ptr + y * stride;
+        const uint32_t *line = src + y * pitch;
+        int py = b.y + y - part.y;
+        if (py < 0 || py >= part.height) {
+            memcpy(row, line, (size_t)b.width * 4);
+            continue;
         }
-        wlr_buffer_end_data_ptr_access(f->target);
+        int left = part.x - b.x, right = left + part.width;
+        const uint32_t *clean = patch->pixels +
+            (size_t)(b.y + y - patch->y) * patch->width + (part.x - patch->x);
+        memcpy(row, line, (size_t)left * 4);
+        memcpy(row + left * 4, clean, (size_t)part.width * 4);
+        memcpy(row + right * 4, line + right, (size_t)(b.width - right) * 4);
     }
-    free(clean);
-    return ok;
+    wlr_buffer_end_data_ptr_access(f->target);
+    return true;
 }
 
 /* Build a cursor-free fallback after the renderer has finished its commit. */
@@ -255,7 +303,7 @@ static void redraw(struct wl_listener *listener, void *data)
     struct frame *f = wl_container_of(listener, f, redraw);
     struct wlr_output_state state;
     wlr_output_state_init(&state);
-    bool ok = x12_capture_clean_frame(f->history->output, &state) && copy_texture(f, state.buffer);
+    bool ok = x12_capture_clean_frame(f->history->output, &state) && copy_frame(f, state.buffer);
     wlr_output_state_finish(&state);
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -284,13 +332,14 @@ static void committed(struct wl_listener *listener, void *data)
     const struct x12_pixels *page = x12_pixels_from_buffer(source);
     bool ok;
     if (page && !f->dma && !sprite->backend)
-        ok = native_copy(f, page, sprite);
-    else if (!f->overlay && sprite->visible && out->hardware_cursor != sprite->backend) {
+        ok = native_copy(f, page, x12_output_copies(out)->patch);
+    else if (!f->overlay && sprite->visible &&
+             (!sprite->backend || out->hardware_cursor != sprite->backend)) {
         f->redraw.notify = redraw;
         wl_signal_add(&out->events.frame, &f->redraw);
         wlr_output_schedule_frame(out);
         return;
-    } else ok = copy_texture(f, source);
+    } else ok = copy_frame(f, source);
     if (ok) complete(f, event->when);
     else fail(f);
 }
@@ -326,6 +375,7 @@ static void request_copy(struct wl_resource *res, struct wl_resource *buffer, bo
     f->locked = true;
     wlr_output_lock_attach_render(out, true);
     if (f->overlay) wlr_output_lock_software_cursors(out, true);
+    else if (!f->dma) wl_list_insert(&x12_output_copies(out)->clean, &f->clean_link);
     if (!damage || dirty(f)) wlr_output_schedule_frame(out);
 }
 
@@ -398,6 +448,7 @@ static void capture(struct wl_client *client, struct wl_resource *manager, uint3
     f->commit.notify = committed;
     f->destroy.notify = output_destroy;
     wl_list_init(&f->redraw.link);
+    wl_list_init(&f->clean_link);
     wl_signal_add(&out->events.commit, &f->commit);
     wl_signal_add(&out->events.destroy, &f->destroy);
     if (region && !clip_region(f, region)) {

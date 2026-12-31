@@ -7,6 +7,12 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* Optional snapshot of the pixels beneath a layer, before blending. */
+struct x12_layer_snapshot {
+    int x, y, width, height;
+    uint32_t *pixels;
+};
+
 /* Pixel coordinates, strides and offsets in bytes. Layers are ordered back to front.
  * Without pixels or a mapping callback the layer is a solid fill. ARGB channels are premultiplied. */
 struct x12_layer_image {
@@ -24,6 +30,7 @@ struct x12_layer_image {
     int x, y, width, height;
     uint32_t color;
     struct x12_format format;
+    struct x12_layer_snapshot *snapshot;
     pixman_region32_t visible;
 };
 

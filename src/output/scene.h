@@ -20,8 +20,6 @@ struct wlr_scene_node *x12_scene_hit(struct wlr_scene_node *node, double x, doub
 struct wlr_box;
 
 void x12_scene_damage_all(struct wlr_scene_output *scene);
-bool x12_scene_capture_buffer(struct wlr_scene_output *scene, uint32_t *pixels,
-                              const struct wlr_box *patch);
 bool x12_scene_commit(struct wlr_scene_output *scene);
 bool x12_scene_capture(struct wlr_scene_output *scene, uint32_t *pixels,
                        const struct wlr_box *area, const struct wlr_box *part);

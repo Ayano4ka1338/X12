@@ -64,6 +64,23 @@ static inline bool x12_box_empty(const struct wlr_box *b)
     return !b || b->width <= 0 || b->height <= 0;
 }
 
+/* Both rectangles are clipped to the same buffer. */
+static inline void x12_box_extend(struct wlr_box *bounds, const struct wlr_box *part)
+{
+    if (x12_box_empty(part)) return;
+    if (x12_box_empty(bounds)) {
+        *bounds = *part;
+        return;
+    }
+    int right = bounds->x + bounds->width, bottom = bounds->y + bounds->height;
+    if (part->x < bounds->x) bounds->x = part->x;
+    if (part->y < bounds->y) bounds->y = part->y;
+    if (part->x + part->width > right) right = part->x + part->width;
+    if (part->y + part->height > bottom) bottom = part->y + part->height;
+    bounds->width = right - bounds->x;
+    bounds->height = bottom - bounds->y;
+}
+
 static inline bool x12_box_equal(const struct wlr_box *a, const struct wlr_box *b)
 {
     return a->x == b->x && a->y == b->y && a->width == b->width && a->height == b->height;
