@@ -26,7 +26,7 @@ struct x12_parent {
     int width, height;
     struct x12_presentation *timing;
     uint32_t sequence;
-    bool wayland, waiting, request_timing, host_timing;
+    bool wayland, local_keymap, waiting, request_timing, host_timing;
 };
 
 struct x12_pixels *x12_parent_page(int width, int height, int *fd, uint32_t **data);
@@ -46,6 +46,7 @@ void x12_parent_button(struct x12_parent *parent, uint32_t time, uint32_t button
 void x12_parent_scroll(struct x12_parent *parent, uint32_t time, unsigned axis,
                        double delta, int discrete, unsigned source);
 void x12_parent_key(struct x12_parent *parent, uint32_t time, uint32_t key, bool pressed);
+void x12_parent_repeat(struct x12_parent *parent, int32_t rate, int32_t delay);
 void x12_parent_modifiers(struct x12_parent *parent, uint32_t depressed, uint32_t latched,
                           uint32_t locked, uint32_t group);
 void x12_parent_keymap(struct x12_parent *parent, struct xkb_keymap *keymap);

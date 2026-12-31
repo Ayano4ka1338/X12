@@ -10,7 +10,6 @@
 #include <time.h>
 #include <wlr/backend/session.h>
 #include "../output/parent.h"
-#include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/types/wlr_pointer.h>
 #include "../wayland/pointer.h"
 #include <wlr/types/wlr_scene.h>
@@ -26,8 +25,7 @@ struct x12_keyboard {
     struct x12_server *server;
     struct wlr_keyboard *device;
     struct wl_list link;
-    struct wl_listener key, modifiers, destroy, physical;
-    struct wlr_keyboard local;
+    struct wl_listener key, modifiers, destroy;
     bool vt_keys[KEY_CNT];
     bool wayland_keys[KEY_CNT];
     bool terminal_key, drag_escape;
@@ -502,7 +500,8 @@ static int repeat_x11_key(void *data)
 {
     struct x12_keyboard *keyboard = data;
     struct x12_server *server = keyboard->server;
-    if (server->focused != keyboard->repeat_window || server->keyboard_grab ||
+    int32_t rate = keyboard->device->repeat_info.rate;
+    if (rate <= 0 || server->focused != keyboard->repeat_window || server->keyboard_grab ||
             server->seat->keyboard_state.keyboard != keyboard->device ||
             (server->session && !server->session->active))
         return 0;
@@ -512,7 +511,7 @@ static int repeat_x11_key(void *data)
     deliver_input_event(server->focused, X12_KEYBOARD_KEY, time, keyboard->repeat_key, false, true);
     deliver_input_event(server->focused, X12_KEYBOARD_KEY, time, keyboard->repeat_key, true, true);
     x12_x11_flush_input(server->x11);
-    wl_event_source_timer_update(keyboard->repeat_timer, 40);
+    wl_event_source_timer_update(keyboard->repeat_timer, rate >= 1000 ? 1 : (1000 + rate / 2) / rate);
     return 0;
 }
 
@@ -578,12 +577,13 @@ static void dispatch_key(struct x12_keyboard *keyboard, struct wlr_keyboard_key_
         bool grabbed = keyboard->server->keyboard_grab != NULL;
         deliver_input(window, X12_KEYBOARD_KEY, event->time_msec, event->keycode,
                       event->state == WL_KEYBOARD_KEY_STATE_PRESSED);
-        if (pressed && keyboard->repeat_timer && !grabbed &&
+        if (pressed && keyboard->repeat_timer && keyboard->device->repeat_info.rate > 0 && !grabbed &&
                 !keyboard->server->keyboard_grab && window == keyboard->server->focused &&
                 xkb_keymap_key_repeats(keyboard->device->keymap, code + 8)) {
             keyboard->repeat_window = window;
             keyboard->repeat_key = code;
-            wl_event_source_timer_update(keyboard->repeat_timer, 600);
+            int32_t delay = keyboard->device->repeat_info.delay;
+            wl_event_source_timer_update(keyboard->repeat_timer, delay > 0 ? delay : 1);
         }
         // A grab may start after the Wayland client saw a modifier press.
         if (!pressed && code < KEY_CNT && keyboard->wayland_keys[code]) {
@@ -620,7 +620,7 @@ static void modifiers(struct wl_listener *listener, void *data)
     (void)data;
     struct x12_keyboard *keyboard = wl_container_of(listener, keyboard, modifiers);
     struct wlr_keyboard_modifiers *state = &keyboard->device->modifiers;
-    if (keyboard->device != &keyboard->local && keyboard->server->parent &&
+    if (keyboard->server->parent && !keyboard->server->parent->local_keymap &&
         !keyboard->server->parent->wayland) {
         // Xephyr can leave a lock key down when mirroring a host lock.
         // Preserve the lock without sending it as a held shortcut modifier.
@@ -670,49 +670,13 @@ static void keyboard_destroy(struct wl_listener *listener, void *data)
     update_seat_capabilities(server);
     if (keyboard->repeat_timer)
         wl_event_source_remove(keyboard->repeat_timer);
-    if (keyboard->device == &keyboard->local) {
-        wl_list_remove(&keyboard->physical.link);
-        wlr_keyboard_finish(&keyboard->local);
-    }
     free(keyboard);
-}
-
-/* A nested backend also sends the host's modifier mask before each key.
- * Once the guest has its own keymap, feed physical key transitions to a
- * local keyboard so the host cannot overwrite the guest's locked group. */
-static void physical_key(struct wl_listener *listener, void *data)
-{
-    struct x12_keyboard *kb = wl_container_of(listener, kb, physical);
-    struct wlr_keyboard_key_event event = *(struct wlr_keyboard_key_event *)data;
-    event.update_state = true;
-    wlr_keyboard_notify_key(kb->device, &event);
 }
 
 static bool configure_keyboard(struct x12_keyboard *kb, struct xkb_keymap *map)
 {
-    struct wlr_keyboard *host = kb->device;
-    if (host == &kb->local || !kb->server->parent)
-        return wlr_keyboard_set_keymap(host, map);
-
-    static const struct wlr_keyboard_impl impl = {.name = "X12 keyboard"};
-    wlr_keyboard_init(&kb->local, &impl, host->base.name);
-    if (!wlr_keyboard_set_keymap(&kb->local, map)) {
-        wlr_keyboard_finish(&kb->local);
-        return false;
-    }
-    wlr_keyboard_set_repeat_info(&kb->local, host->repeat_info.rate, host->repeat_info.delay);
-    for (size_t i = 0; i < host->num_keycodes; i++) {
-        struct wlr_keyboard_key_event event = {.keycode = host->keycodes[i],
-            .state = WL_KEYBOARD_KEY_STATE_PRESSED, .update_state = true};
-        wlr_keyboard_notify_key(&kb->local, &event);
-    }
-    wl_list_remove(&kb->key.link);
-    wl_list_remove(&kb->modifiers.link);
-    kb->device = &kb->local;
-    kb->physical.notify = physical_key;
-    wl_signal_add(&host->events.key, &kb->physical);
-    wl_signal_add(&kb->local.events.key, &kb->key);
-    wl_signal_add(&kb->local.events.modifiers, &kb->modifiers);
+    if (!wlr_keyboard_set_keymap(kb->device, map)) return false;
+    if (kb->server->parent) kb->server->parent->local_keymap = true;
     return true;
 }
 
@@ -774,7 +738,7 @@ static void new_input(struct wl_listener *listener, void *data)
     wl_signal_add(&wlr_keyboard->events.key, &keyboard->key);
     wl_signal_add(&wlr_keyboard->events.modifiers, &keyboard->modifiers);
     wl_signal_add(&device->events.destroy, &keyboard->destroy);
-    wlr_keyboard_set_repeat_info(wlr_keyboard, 25, 600);
+    if (!server->parent) wlr_keyboard_set_repeat_info(wlr_keyboard, 25, 600);
     if (configured && !configure_keyboard(keyboard, configured))
         wlr_log(WLR_ERROR, "Could not apply the XKB keymap to %s", device->name);
     wlr_seat_set_keyboard(server->seat, keyboard->device);
@@ -817,9 +781,7 @@ bool x12_input_set_keymap(struct x12_server *server, struct xkb_keymap *map)
     struct x12_keyboard *kb;
     struct wlr_keyboard *active = server->seat->keyboard_state.keyboard;
     wl_list_for_each(kb, &server->keyboards, link) {
-        bool selected = kb->device == active;
         if (!configure_keyboard(kb, map)) return false;
-        if (selected) active = kb->device;
     }
     if (active) {
         wlr_seat_set_keyboard(server->seat, active);

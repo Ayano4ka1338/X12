@@ -391,7 +391,8 @@ static void modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
 
 static void repeat(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay)
 {
-    (void)data; (void)kb; (void)rate; (void)delay;
+    (void)kb;
+    x12_parent_repeat(data, rate, delay);
 }
 
 static void capabilities(void *data, struct wl_seat *seat, uint32_t caps)

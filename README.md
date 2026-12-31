@@ -279,6 +279,11 @@ the map covers the first two layouts and two levels per key. X12 accepts
 component-based XKB keymaps from `setxkbmap` via GetKbdByName. Layout
 switching follows the supplied XKB options. New keyboards inherit the map,
 and X11 and Wayland clients on the X12 seat receive the updated layout.
+In nested sessions X12 tracks key transitions on a single keyboard. It
+uses the Wayland host's modifier state until a guest selects its own
+keymap. The guest then computes modifiers and layout changes locally.
+Host repeat settings apply to both X11 and Wayland clients, including
+when the Wayland host disables repeat.
 Run `tools/layout-smoke` with Xvfb, xdotool, i3, setxkbmap and GTK 3 Python
 bindings to test both protocols on an isolated display.
 

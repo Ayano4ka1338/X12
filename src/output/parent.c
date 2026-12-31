@@ -148,30 +148,65 @@ void x12_parent_scroll(struct x12_parent *parent, uint32_t time, unsigned axis,
     x12_pointer_frame(parent->server);
 }
 
+static void publish_modifiers(struct wlr_keyboard *kb)
+{
+    struct xkb_state *state = kb->xkb_state;
+    struct wlr_keyboard_modifiers next = {
+        .depressed = xkb_state_serialize_mods(state, XKB_STATE_MODS_DEPRESSED),
+        .latched = xkb_state_serialize_mods(state, XKB_STATE_MODS_LATCHED),
+        .locked = xkb_state_serialize_mods(state, XKB_STATE_MODS_LOCKED),
+        .group = xkb_state_serialize_layout(state, XKB_STATE_LAYOUT_EFFECTIVE),
+    };
+    struct wlr_keyboard_modifiers *old = &kb->modifiers;
+    if (next.depressed == old->depressed && next.latched == old->latched &&
+        next.locked == old->locked && next.group == old->group) return;
+    *old = next;
+    wl_signal_emit_mutable(&kb->events.modifiers, kb);
+}
+
 void x12_parent_key(struct x12_parent *parent, uint32_t time, uint32_t key, bool pressed)
 {
     struct wlr_keyboard *kb = &nested(parent)->keyboard;
-    if (key >= KEY_CNT || !kb->keymap) return;
-    bool down = false;
-    for (size_t i = 0; i < kb->num_keycodes; ++i)
-        if (kb->keycodes[i] == key) down = true;
-    if (pressed == down) return;
+    if (key >= KEY_CNT || !kb->xkb_state) return;
+    size_t i = 0;
+    while (i < kb->num_keycodes && kb->keycodes[i] != key) ++i;
+    if (pressed) {
+        if (i != kb->num_keycodes || i == WLR_KEYBOARD_KEYS_CAP) return;
+        kb->keycodes[kb->num_keycodes++] = key;
+    } else {
+        if (i == kb->num_keycodes) return;
+        kb->keycodes[i] = kb->keycodes[--kb->num_keycodes];
+    }
+
+    /* Deliver the key with the previous modifier mask. Wayland hosts send
+     * their own mask after the key. A guest keymap owns its XKB state. */
+    bool local = !parent->wayland || parent->local_keymap;
     struct wlr_keyboard_key_event event = {
-        .time_msec = time, .keycode = key, .state = pressed, .update_state = true,
+        .time_msec = time, .keycode = key, .state = pressed, .update_state = local,
     };
-    wlr_keyboard_notify_key(kb, &event);
+    wl_signal_emit_mutable(&kb->events.key, &event);
+    if (local && xkb_state_update_key(kb->xkb_state, key + 8, pressed ? XKB_KEY_DOWN : XKB_KEY_UP))
+        publish_modifiers(kb);
 }
 
 void x12_parent_keymap(struct x12_parent *parent, struct xkb_keymap *map)
 {
-    if (map) wlr_keyboard_set_keymap(&nested(parent)->keyboard, map);
+    if (map && !parent->local_keymap) wlr_keyboard_set_keymap(&nested(parent)->keyboard, map);
+}
+
+void x12_parent_repeat(struct x12_parent *parent, int32_t rate, int32_t delay)
+{
+    if (rate >= 0 && delay >= 0)
+        wlr_keyboard_set_repeat_info(&nested(parent)->keyboard, rate, delay);
 }
 
 void x12_parent_modifiers(struct x12_parent *parent, uint32_t depressed, uint32_t latched,
                           uint32_t locked, uint32_t group)
 {
     struct wlr_keyboard *kb = &nested(parent)->keyboard;
-    if (kb->keymap) wlr_keyboard_notify_modifiers(kb, depressed, latched, locked, group);
+    if (parent->local_keymap || !kb->xkb_state) return;
+    xkb_state_update_mask(kb->xkb_state, depressed, latched, locked, 0, 0, group);
+    publish_modifiers(kb);
 }
 
 void x12_parent_release(struct x12_parent *parent, bool keyboard)
@@ -184,6 +219,8 @@ void x12_parent_release(struct x12_parent *parent, bool keyboard)
         struct wlr_keyboard *kb = &n->keyboard;
         while (kb->num_keycodes)
             x12_parent_key(parent, time, kb->keycodes[kb->num_keycodes - 1], false);
+        if (parent->wayland)
+            x12_parent_modifiers(parent, 0, 0, kb->modifiers.locked, kb->modifiers.group);
     } else {
         for (unsigned i = 0; i < KEY_CNT; i++)
             if (n->buttons[i]) x12_parent_button(parent, time, i, false);
@@ -199,6 +236,7 @@ bool x12_parent_start(struct x12_server *server, bool wayland)
     n->parent = (struct x12_parent){.server = server, .wayland = wayland,
                                     .width = 1024, .height = 768};
     wlr_keyboard_init(&n->keyboard, &keyboard, keyboard.name);
+    x12_parent_repeat(server->parent, 25, 600);
     struct wl_event_loop *loop = wl_display_get_event_loop(server->display);
     if (!(wayland ? x12_parent_open_wayland(server->parent, loop) :
                     x12_parent_open_x11(server->parent, loop))) return false;
