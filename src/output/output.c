@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "../core/geometry.h"
 #include "../server/server.h"
 #include "../x11/server.h"
 #include "fbdev.h"
@@ -6,18 +7,16 @@
 #include <drm_fourcc.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_buffer.h>
+#include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_screencopy_v1.h>
-#include <wlr/types/wlr_xdg_output_v1.h>
 #include "virtual.h"
 #include "scene.h"
 #include <stdlib.h>
 #include <time.h>
 #include <wlr/interfaces/wlr_output.h>
 #include <wlr/backend/session.h>
-#include <wlr/backend/wayland.h>
-#include <wlr/backend/x11.h>
+#include "../output/parent.h"
 #include <wlr/types/wlr_output.h>
-#include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_output_management_v1.h>
 #include <wlr/types/wlr_presentation_time.h>
 #include <wlr/util/log.h>
@@ -25,30 +24,37 @@
 struct x12_output {
     struct x12_server *server;
     struct wlr_scene_output *scene;
+    struct x12_monitor monitor;
+    struct x12_sprite sprite;
     struct wlr_output_mode *virtual_modes;
     struct wlr_box workarea;
     bool workarea_valid;
     struct wl_listener frame, request_state, destroy, session_active;
 };
 
+struct x12_sprite *x12_output_sprite(struct wlr_output *output)
+{
+    struct x12_output *view = output->data;
+    return view ? &view->sprite : NULL;
+}
+
 /* A popup belongs to the output containing its anchor, not the bounding
  * rectangle of a multi-monitor layout (which may contain gaps). */
 struct wlr_box x12_popup_bounds(struct x12_server *server, double x, double y)
 {
     struct wlr_box bounds = {0};
-    struct wlr_output_layout *layout = server->layout;
-    if (wl_list_empty(&layout->outputs)) return bounds;
-    wlr_output_layout_closest_point(layout, NULL, x, y, &x, &y);
-    struct wlr_output *output = wlr_output_layout_output_at(layout, x, y);
-    if (output) wlr_output_layout_get_box(layout, output, &bounds);
+    struct wlr_output *output = x12_layout_project(&server->layout, &x, &y);
+    if (output) x12_layout_box(&server->layout, output, &bounds);
     return bounds;
 }
 
 void x12_fit_popup(struct wlr_box *box, const struct wlr_box *bounds)
 {
-    if (wlr_box_empty(bounds)) return;
-    int right = bounds->x + bounds->width - box->width;
-    int bottom = bounds->y + bounds->height - box->height;
+    if (x12_box_empty(bounds)) return;
+    int64_t right = (int64_t)bounds->x + bounds->width - box->width;
+    int64_t bottom = (int64_t)bounds->y + bounds->height - box->height;
+    if (right < bounds->x) right = bounds->x;
+    if (bottom < bounds->y) bottom = bounds->y;
     if (box->x > right) box->x = right;
     if (box->y > bottom) box->y = bottom;
     if (box->x < bounds->x) box->x = bounds->x;
@@ -62,7 +68,7 @@ void x12_output_get_workarea(struct x12_server *server, struct wlr_output *outpu
     if (view && view->workarea_valid)
         *box = view->workarea;
     else
-        wlr_output_layout_get_box(server->layout, output, box);
+        x12_layout_box(&server->layout, output, box);
 }
 
 void x12_output_set_workarea(struct wlr_output *output, const struct wlr_box *box)
@@ -88,7 +94,7 @@ bool x12_screen_saver_set(struct x12_server *server, bool active)
         return true;
     }
     struct wlr_box box;
-    wlr_output_layout_get_box(server->layout, NULL, &box);
+    x12_layout_box(&server->layout, NULL, &box);
     const float black[4] = {0, 0, 0, 1};
     server->screen_saver = wlr_scene_rect_create(&server->scene->tree,
         box.width, box.height, black);
@@ -129,6 +135,8 @@ static void frame(struct wl_listener *listener, void *data)
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         wlr_scene_output_send_frame_done(output->scene, &now);
+        if (output->sprite.visible && output->server->cursor_surface)
+            wlr_surface_send_frame_done(output->server->cursor_surface, &now);
     }
 }
 
@@ -164,14 +172,14 @@ uint32_t *x12_output_capture(struct x12_server *server, struct wlr_box area)
     uint32_t *pixels = calloc((size_t)area.width * area.height, sizeof(*pixels));
     if (!pixels)
         return NULL;
-    struct wlr_output_layout_output *entry;
-    wl_list_for_each(entry, &server->layout->outputs, link) {
+    struct x12_monitor *entry;
+    wl_list_for_each(entry, &server->layout.outputs, link) {
         struct x12_output *view = entry->output->data;
         if (!view || !entry->output->enabled)
             continue;
         struct wlr_box bounds = {entry->x, entry->y, entry->output->width, entry->output->height};
         struct wlr_box part;
-        if (!wlr_box_intersection(&part, &area, &bounds))
+        if (!x12_box_intersection(&part, &area, &bounds))
             continue;
         if (x12_scene_capture(view->scene, pixels, &area, &part)) continue;
         struct wlr_output_state state;
@@ -214,7 +222,7 @@ static void output_modes(struct x12_server *server, struct wlr_output *output,
             if (index < X12_MODE_LIMIT && mode->preferred)
                 modes->preferred = index;
         }
-    } else if (!server->direct && x12_is_virtual(output)) {
+    } else if (!server->direct && !server->parent && x12_is_virtual(output)) {
         static const unsigned sizes[][2] = {{1024,768}, {1280,720}, {1600,900},
                                             {1920,1080}, {2560,1440}, {3840,2160}};
         static const unsigned rates[] = {60, 75, 120, 144, 165, 200, 240, 300};
@@ -232,7 +240,7 @@ static void output_modes(struct x12_server *server, struct wlr_output *output,
  * selectable modes as RandR, including the real display modes on Vulkan. */
 static bool init_virtual_modes(struct x12_output *view, struct wlr_output *out)
 {
-    if (!x12_is_virtual(out) || !wl_list_empty(&out->modes)) return true;
+    if (view->server->parent || !x12_is_virtual(out) || !wl_list_empty(&out->modes)) return true;
     struct x12_modes modes;
     output_modes(view->server, out, &modes);
     if (!modes.count) return true;
@@ -260,6 +268,8 @@ static void destroy(struct wl_listener *listener, void *data)
 {
     struct wlr_output *wlr_output = data;
     struct x12_output *output = wl_container_of(listener, output, destroy);
+    x12_layout_detach(&output->monitor);
+    x12_sprite_finish(&output->sprite);
     finish_virtual_modes(output, wlr_output);
     wlr_output->data = NULL;
     wl_list_remove(&output->session_active.link);
@@ -275,12 +285,6 @@ static void new_output(struct wl_listener *listener, void *data)
 {
     struct x12_server *server = wl_container_of(listener, server, new_output);
     struct wlr_output *output = data;
-    if (wlr_output_is_wl(output)) {
-        wlr_wl_output_set_title(output, "X12");
-        wlr_wl_output_set_app_id(output, "x12");
-    } else if (wlr_output_is_x11(output)) {
-        wlr_x11_output_set_title(output, "X12");
-    }
     if (!wlr_output_init_render(output, server->allocator, server->renderer))
         goto fail;
 
@@ -317,19 +321,17 @@ static void new_output(struct wl_listener *listener, void *data)
     }
     output->data = view;
     view->scene = wlr_scene_output_create(server->scene, output);
-    struct wlr_output_layout_output *layout =
-        wlr_output_layout_add_auto(server->layout, output);
-    if (!view->scene || !layout) {
+    view->sprite.scene = view->scene;
+    view->sprite.server = server;
+    if (!view->scene || (!x12_is_virtual(output) && !x12_sprite_renderer(&view->sprite, false))) {
         if (view->scene)
             wlr_scene_output_destroy(view->scene);
-        if (layout)
-            wlr_output_layout_remove(server->layout, output);
         output->data = NULL;
         finish_virtual_modes(view, output);
         free(view);
         goto fail;
     }
-    wlr_scene_output_layout_add_output(server->scene_layout, layout, view->scene);
+    x12_layout_attach(&server->layout, &view->monitor, view->scene, server->display);
     view->frame.notify = frame;
     view->request_state.notify = request_state;
     view->destroy.notify = destroy;
@@ -356,8 +358,8 @@ static void publish_outputs(struct wl_listener *listener, void *data)
     struct x12_server *server = wl_container_of(listener, server, layout_changed);
     struct wlr_output_configuration_v1 *config = wlr_output_configuration_v1_create();
     if (!config) return;
-    struct wlr_output_layout_output *entry;
-    wl_list_for_each(entry, &server->layout->outputs, link) {
+    struct x12_monitor *entry;
+    wl_list_for_each(entry, &server->layout.outputs, link) {
         struct wlr_output_configuration_head_v1 *head =
             wlr_output_configuration_head_v1_create(config, entry->output);
         if (!head) {
@@ -388,14 +390,17 @@ static bool configure_outputs(struct x12_server *server,
                               struct wlr_output_configuration_v1 *config, bool apply)
 {
     if ((server->session && !server->session->active) || wl_list_empty(&config->heads) ||
-        wl_list_length(&config->heads) != wl_list_length(&server->layout->outputs))
+        wl_list_length(&config->heads) != wl_list_length(&server->layout.outputs))
         return false;
 
     struct wlr_output_configuration_head_v1 *head;
     wl_list_for_each(head, &config->heads, link) {
         struct wlr_output_head_v1_state *s = &head->state;
         struct wlr_output *out = s->output;
-        if (!s->enabled || !wlr_output_layout_get(server->layout, out) ||
+        /* Leave room for scaled dimensions and differences between origins. */
+        if (s->x < INT32_MIN / 4 || s->x > INT32_MAX / 4 ||
+            s->y < INT32_MIN / 4 || s->y > INT32_MAX / 4) return false;
+        if (!s->enabled || !x12_layout_get(&server->layout, out) ||
             !(s->scale >= 0.25f && s->scale <= 8.0f)) return false;
         /* Physical framebuffer timings must follow the same scanout and
          * rollback path as RandR. The selected mode belongs to this head. */
@@ -425,13 +430,20 @@ static bool configure_outputs(struct x12_server *server,
     struct wlr_backend_output_state *states = wlr_output_configuration_v1_build_state(config, &count);
     if (!states) return false;
     bool ok = wlr_backend_test(server->backend, states, count);
-    if (ok && apply) ok = wlr_backend_commit(server->backend, states, count);
+    if (ok && apply) {
+        server->layout.configuring = true;
+        ok = wlr_backend_commit(server->backend, states, count);
+        server->layout.configuring = false;
+    }
     for (size_t i = 0; i < count; i++) wlr_output_state_finish(&states[i].base);
     free(states);
     if (ok && apply) {
         wl_list_for_each(head, &config->heads, link) {
             struct wlr_output_head_v1_state *s = &head->state;
-            wlr_output_layout_add(server->layout, s->output, s->x, s->y);
+            struct x12_monitor *m = x12_layout_get(&server->layout, s->output);
+            m->automatic = false;
+            m->x = s->x;
+            m->y = s->y;
             x12_output_repaint(s->output);
         }
     }
@@ -446,7 +458,7 @@ static void output_configuration(struct x12_server *server,
     else
         wlr_output_configuration_v1_send_failed(config);
     wlr_output_configuration_v1_destroy(config);
-    if (apply) publish_outputs(&server->layout_changed, NULL);
+    if (apply) x12_layout_update(&server->layout);
 }
 
 static void test_outputs(struct wl_listener *listener, void *data)
@@ -465,21 +477,16 @@ bool x12_output_init(struct x12_server *server)
 {
     if (!wlr_screencopy_manager_v1_create(server->display))
         return false;
-    server->layout = wlr_output_layout_create(server->display);
     server->scene = wlr_scene_create();
-    if (!server->layout || !server->scene ||
-        !wlr_xdg_output_manager_v1_create(server->display, server->layout))
-        return false;
-    server->scene_layout =
-        wlr_scene_attach_output_layout(server->scene, server->layout);
-    if (!server->scene_layout || !wlr_presentation_create(server->display, server->backend))
+    if (!server->scene || !x12_layout_init(&server->layout, server->display) ||
+        !wlr_presentation_create(server->display, server->backend))
         return false;
     server->output_manager = wlr_output_manager_v1_create(server->display);
     if (!server->output_manager) return false;
     server->layout_changed.notify = publish_outputs;
     server->test_outputs.notify = test_outputs;
     server->apply_outputs.notify = apply_outputs;
-    wl_signal_add(&server->layout->events.change, &server->layout_changed);
+    wl_signal_add(&server->layout.change, &server->layout_changed);
     wl_signal_add(&server->output_manager->events.test, &server->test_outputs);
     wl_signal_add(&server->output_manager->events.apply, &server->apply_outputs);
     server->new_output.notify = new_output;
@@ -489,10 +496,10 @@ bool x12_output_init(struct x12_server *server)
 
 static struct wlr_output *single_output(struct x12_server *server)
 {
-    if (wl_list_length(&server->layout->outputs) != 1)
+    if (wl_list_length(&server->layout.outputs) != 1)
         return NULL;
-    struct wlr_output_layout_output *entry =
-        wl_container_of(server->layout->outputs.next, entry, link);
+    struct x12_monitor *entry =
+        wl_container_of(server->layout.outputs.next, entry, link);
     return entry->output;
 }
 
@@ -506,6 +513,8 @@ bool x12_output_set_mode(struct x12_server *server, struct x12_mode mode)
     struct wlr_output *output = single_output(server);
     if (!output || (server->session && !server->session->active))
         return false;
+    if (server->parent) return mode.width == (uint32_t)output->width && mode.height == (uint32_t)output->height &&
+                               mode.refresh == (uint32_t)output->refresh;
     if (server->direct)
         return x12_fbdev_set_mode(server->direct, mode);
 

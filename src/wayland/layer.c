@@ -2,11 +2,9 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
-#include <wlr/types/wlr_cursor.h>
 #include "wlr-layer-shell-unstable-v1-protocol.h"
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_output.h>
-#include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_xdg_shell.h>
 
 struct layer_state {
@@ -97,10 +95,10 @@ static void reserve_edge(struct wlr_box *area, const struct layer_state *state)
 
 static void arrange_output(struct x12_server *server, struct wlr_output *output)
 {
-    if (!output || !wlr_output_layout_get(server->layout, output))
+    if (!output || !x12_layout_get(&server->layout, output))
         return;
     struct wlr_box full;
-    wlr_output_layout_get_box(server->layout, output, &full);
+    x12_layout_box(&server->layout, output, &full);
     struct wlr_box usable = full;
     for (int exclusive = 1; exclusive >= 0; --exclusive) {
         for (int level = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
@@ -500,10 +498,10 @@ static void get_layer_surface(struct wl_client *client, struct wl_resource *shel
     wl_resource_set_implementation(resource, &layer_surface_impl, NULL, NULL);
     wlr_surface_set_role_object(surface, resource);
     struct wlr_output *output = output_resource ? wlr_output_from_resource(output_resource) :
-        wlr_output_layout_output_at(server->layout, server->cursor->x, server->cursor->y);
+        x12_layout_at(&server->layout, server->cursor.x, server->cursor.y);
     if (!output && !output_resource)
-        output = wlr_output_layout_get_center_output(server->layout);
-    if (!output || !wlr_output_layout_get(server->layout, output)) {
+        output = x12_layout_center(&server->layout);
+    if (!output || !x12_layout_get(&server->layout, output)) {
         zwlr_layer_surface_v1_send_closed(resource);
         return;
     }
@@ -553,8 +551,8 @@ static void layout_change(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_server *server = wl_container_of(listener, server, layer_layout_change);
-    struct wlr_output_layout_output *output;
-    wl_list_for_each(output, &server->layout->outputs, link)
+    struct x12_monitor *output;
+    wl_list_for_each(output, &server->layout.outputs, link)
         arrange_output(server, output->output);
 }
 
@@ -577,6 +575,6 @@ bool x12_layer_init(struct x12_server *server)
                           server, bind_layer_shell))
         return false;
     server->layer_layout_change.notify = layout_change;
-    wl_signal_add(&server->layout->events.change, &server->layer_layout_change);
+    wl_signal_add(&server->layout.change, &server->layer_layout_change);
     return true;
 }

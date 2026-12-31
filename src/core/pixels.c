@@ -2,11 +2,14 @@
 
 #include <drm_fourcc.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <wlr/interfaces/wlr_buffer.h>
 
 static void destroy(struct wlr_buffer *buffer)
 {
     struct x12_pixels *pixels = wl_container_of(buffer, pixels, buffer);
+    if (pixels->data != (uint32_t *)(pixels + 1))
+        munmap(pixels->data, (size_t)buffer->width * buffer->height * 4);
     free(pixels);
 }
 
@@ -58,19 +61,37 @@ bool x12_pixels_writable(const struct x12_pixels *pixels)
            !pixels->buffer.accessing_data_ptr;
 }
 
-struct x12_pixels *x12_pixels_create(int width, int height)
+static struct x12_pixels *allocate(int width, int height, int fd)
 {
     if (width <= 0 || height <= 0 ||
         (size_t)width > (SIZE_MAX - sizeof(struct x12_pixels)) /
                         sizeof(uint32_t) / (size_t)height)
         return NULL;
     size_t size = (size_t)width * height * sizeof(uint32_t);
-    struct x12_pixels *pixels = calloc(1, sizeof(*pixels) + size);
+    struct x12_pixels *pixels = calloc(1, sizeof(*pixels) + (fd < 0 ? size : 0));
     if (!pixels)
         return NULL;
 
+    pixels->data = (uint32_t *)(pixels + 1);
+    if (fd >= 0) {
+        pixels->data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (pixels->data == MAP_FAILED) {
+            free(pixels);
+            return NULL;
+        }
+    }
     pixels->owners = 1;
     pixels->format = DRM_FORMAT_XRGB8888;
     wlr_buffer_init(&pixels->buffer, &impl, width, height);
     return pixels;
+}
+
+struct x12_pixels *x12_pixels_create(int width, int height)
+{
+    return allocate(width, height, -1);
+}
+
+struct x12_pixels *x12_pixels_map(int width, int height, int fd)
+{
+    return allocate(width, height, fd);
 }

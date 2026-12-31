@@ -8,7 +8,7 @@ struct x12_pixels {
     struct wlr_buffer buffer;
     unsigned owners;
     uint32_t format;
-    uint32_t data[];
+    uint32_t *data;
 };
 
 const struct x12_pixels *x12_pixels_from_buffer(struct wlr_buffer *buffer);
@@ -20,5 +20,7 @@ bool x12_pixels_writable(const struct x12_pixels *pixels);
 
 /* Fill data before handing the buffer to the scene. The scene keeps a reference. */
 struct x12_pixels *x12_pixels_create(int width, int height);
+/* Map a shared display page. The last buffer reader releases the mapping. */
+struct x12_pixels *x12_pixels_map(int width, int height, int fd);
 
 #endif

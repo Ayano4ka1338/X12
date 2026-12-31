@@ -8,16 +8,39 @@ wlroots = dependency('wlroots-0.18', version: '>=0.18.2')
 xkbcommon = dependency('xkbcommon')
 pixman = dependency('pixman-1')
 xproto = dependency('xproto')
+xcb = dependency('xcb')
+xcb_shm = dependency('xcb-shm')
 drm = dependency('libdrm')
 zlib = dependency('zlib')
 threads = dependency('threads')
 vulkan = dependency('vulkan', required: false)
 scanner = find_program('wayland-scanner', native: true)
 
+relative_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/relative-pointer/relative-pointer-unstable-v1.xml'
+relative_header = custom_target('relative-pointer-header',
+  input: relative_xml, output: 'relative-pointer-server.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+relative_code = custom_target('relative-pointer-code',
+  input: relative_xml, output: 'relative-pointer-server.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+constraints_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml'
+constraints_code = custom_target('pointer-constraints-code',
+  input: constraints_xml,
+  output: 'pointer-constraints-server.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+
 constraints_header = custom_target('pointer-constraints-header',
-  input: wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',
+  input: constraints_xml,
   output: 'pointer-constraints-unstable-v1-protocol.h',
   command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+
+xdg_output_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/xdg-output/xdg-output-unstable-v1.xml'
+xdg_output_header = custom_target('xdg-output-server-header',
+  input: xdg_output_xml, output: 'xdg-output-server.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+xdg_output_code = custom_target('xdg-output-server-code',
+  input: xdg_output_xml, output: 'xdg-output-server.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 
 xdg_shell = custom_target('xdg-shell-header',
   input: wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/xdg-shell/xdg-shell.xml',
@@ -68,15 +91,25 @@ executable('x12',
   'src/server/terminal.c',
   'src/core/window.c',
   'src/core/pixels.c',
+  'src/core/geometry.c',
   'src/input/input.c',
+  'src/input/cursor.c',
+  'src/input/theme.c',
   'src/output/output.c',
+  'src/output/layout.c',
+  xdg_output_header, xdg_output_code,
   'src/output/virtual.c',
+  'src/output/parent.c',
+  'src/output/parent_x11.c',
+  'src/output/parent_wayland.c',
   'src/output/compose.c',
   'src/output/scene.c',
   'src/output/detect.c',
   'src/output/fbdev.c',
   'src/output/nvidia.c',
   'src/wayland/xdg.c',
+  'src/wayland/pointer.c',
+  relative_header, relative_code, constraints_code,
   'src/wayland/layer.c',
   layer_shell, layer_shell_code,
   'src/wayland/export.c',
@@ -91,7 +124,7 @@ executable('x12',
   xdg_shell,
   constraints_header,
   c_args: [vulkan.found() ? '-DX12_VULKAN=1' : '-DX12_VULKAN=0', '-DWLR_USE_UNSTABLE', '-DX12_VERSION="@0@"'.format(meson.project_version())],
-  dependencies: [wayland_server, wayland_client, wlroots, xkbcommon, pixman, xproto, drm, zlib, threads, vulkan],
+  dependencies: [wayland_server, wayland_client, wlroots, xkbcommon, pixman, xproto, xcb, xcb_shm, drm, zlib, threads, vulkan],
   install: true)
 
 install_data('startx12', 'tools/x12-portal', install_dir: get_option('bindir'), install_mode: 'rwxr-xr-x')

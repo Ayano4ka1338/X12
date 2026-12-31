@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "../core/geometry.h"
+#include "../output/scene.h"
 #include "server.h"
 #include "atoms.h"
 #include "colors.h"
@@ -12,6 +14,7 @@
 #include "../wayland/export.h"
 
 #include <X11/X.h>
+#include <X11/Xatom.h>
 #include <X11/Xproto.h>
 #include <X11/extensions/randr.h>
 #include <X11/extensions/render.h>
@@ -43,8 +46,6 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
-#include <wlr/types/wlr_cursor.h>
-#include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/util/box.h>
 #include <wlr/util/edges.h>
@@ -554,9 +555,9 @@ static void restore_save_set(struct x11_client *client)
         }
         if (surviving != window->parent) {
             int x, y, parent_x = 0, parent_y = 0;
-            wlr_scene_node_coords(&window->view.tree->node, &x, &y);
+            x12_scene_origin(&window->view.tree->node, &x, &y);
             if (surviving)
-                wlr_scene_node_coords(&surviving->view.tree->node, &parent_x, &parent_y);
+                x12_scene_origin(&surviving->view.tree->node, &parent_x, &parent_y);
             reparent_window(window, surviving, x - parent_x, y - parent_y);
             if (!window->mapped) {
                 window->mapped = true;
@@ -633,8 +634,8 @@ static bool begin_outline(struct x11_client *client)
     }
     o->pixels = pixels;
     o->pending = true;
-    struct wlr_output_layout_output *entry;
-    wl_list_for_each(entry, &server->compositor->layout->outputs, link)
+    struct x12_monitor *entry;
+    wl_list_for_each(entry, &server->compositor->layout.outputs, link)
         wlr_output_schedule_frame(entry->output);
     return true;
 fail:
@@ -1080,7 +1081,7 @@ static void xi_device_event(struct x11_window *window, struct x11_client *client
         return;
     int ox = 0, oy = 0;
     if (window->id != X11_ROOT)
-        wlr_scene_node_coords(&window->view.tree->node, &ox, &oy);
+        x12_scene_origin(&window->view.tree->node, &ox, &oy);
     out[1] = X11_XINPUT;
     put32(client, out + 4, (bytes - 32) / 4);
     put16(client, out + 8, type);
@@ -1142,7 +1143,7 @@ static void window_activate(struct x12_window *view, bool active)
         wl_list_for_each(client, &server->clients, link) {
             xi_event(target, client, active ? XI_FocusIn : XI_FocusOut,
                      target == window ? NotifyNonlinear : NotifyNonlinearVirtual,
-                     monotonic_ms(), None, view->server->cursor->x, view->server->cursor->y, 0, 0, false);
+                     monotonic_ms(), None, view->server->cursor.x, view->server->cursor.y, 0, 0, false);
             if (!(target->events[client->slot] & FocusChangeMask))
                 continue;
             uint8_t *out = queue_event(client, active ? FocusIn : FocusOut);
@@ -1271,8 +1272,8 @@ static bool confinement_box(struct x12_x11 *server, uint32_t id, struct wlr_box 
     for (; window; window = window->parent) {
         struct wlr_box bounds = {.width = window->width, .height = window->height};
         struct wlr_box clip;
-        if (!window->mapped || !wlr_scene_node_coords(&window->view.tree->node,
-                &bounds.x, &bounds.y) || !wlr_box_intersection(&clip, box, &bounds))
+        if (!window->mapped || !x12_scene_origin(&window->view.tree->node,
+                &bounds.x, &bounds.y) || !x12_box_intersection(&clip, box, &bounds))
             return false;
         *box = clip;
     }
@@ -1292,14 +1293,14 @@ void x12_x11_constrain_pointer(struct x12_server *server)
         server->pointer_grab = NULL;
         return;
     }
-    struct wlr_cursor *cursor = server->cursor;
+    struct x12_cursor *cursor = &server->cursor;
     double x = cursor->x, y = cursor->y;
     if (x < box.x) x = box.x;
     if (y < box.y) y = box.y;
     if (x >= box.x + box.width) x = box.x + box.width - 1;
     if (y >= box.y + box.height) y = box.y + box.height - 1;
     if (x != cursor->x || y != cursor->y)
-        wlr_cursor_warp_closest(cursor, NULL, x, y);
+        x12_cursor_warp(server, x, y);
 }
 
 void x12_x11_reset_grabs(struct x12_x11 *server)
@@ -1375,21 +1376,11 @@ const char *x12_x11_frame_cursor(struct x12_window *view)
         struct x11_window *frame = embedded_frame(window);
         int left, top;
         if (view->server->pointer_grab || !frame || !frame->client_frame ||
-            !wlr_scene_node_coords(&frame->view.tree->node, &left, &top))
+            !x12_scene_origin(&frame->view.tree->node, &left, &top))
             return NULL;
-        edges = frame_edges(frame, view->server->cursor->x - left, view->server->cursor->y - top);
+        edges = frame_edges(frame, view->server->cursor.x - left, view->server->cursor.y - top);
     }
-    switch (edges) {
-    case WLR_EDGE_TOP | WLR_EDGE_LEFT:
-    case WLR_EDGE_BOTTOM | WLR_EDGE_RIGHT: return "nwse-resize";
-    case WLR_EDGE_TOP | WLR_EDGE_RIGHT:
-    case WLR_EDGE_BOTTOM | WLR_EDGE_LEFT: return "nesw-resize";
-    case WLR_EDGE_LEFT:
-    case WLR_EDGE_RIGHT: return "ew-resize";
-    case WLR_EDGE_TOP:
-    case WLR_EDGE_BOTTOM: return "ns-resize";
-    default: return NULL;
-    }
+    return x12_resize_cursor(edges);
 }
 
 static void resize_frame(struct x11_window *window, struct x11_window *frame, int dx, int dy)
@@ -1438,7 +1429,7 @@ static bool embedded_frame_drag(struct x11_window *window, uint8_t type,
         if (!frame || !frame->client_frame)
             return false;
         int left, top;
-        if (!wlr_scene_node_coords(&frame->view.tree->node, &left, &top))
+        if (!x12_scene_origin(&frame->view.tree->node, &left, &top))
             return false;
         int dx = x - left, dy = y - top;
         window->drag_edges = frame_edges(frame, dx, dy);
@@ -1486,8 +1477,8 @@ static void dispatch_window_input(struct x12_window *view, const struct x12_inpu
 {
     struct x11_window *window = wl_container_of(view, window, view);
     bool snapshot = saved || event->forwarded;
-    double pointer_x = snapshot ? event->root_x : view->server->cursor->x;
-    double pointer_y = snapshot ? event->root_y : view->server->cursor->y;
+    double pointer_x = snapshot ? event->root_x : view->server->cursor.x;
+    double pointer_y = snapshot ? event->root_y : view->server->cursor.y;
     unsigned buttons = snapshot ? event->buttons : view->server->pointer_grab_buttons;
     uint16_t state = core_modifiers(window->owner->server, event->modifiers);
     for (unsigned code = BTN_LEFT; code <= BTN_MIDDLE; ++code) {
@@ -1612,7 +1603,7 @@ static void dispatch_window_input(struct x12_window *view, const struct x12_inpu
     if (!event->forwarded && grab.client && grab.owner_events) {
         double sx, sy;
         struct wlr_scene_node *node =
-            wlr_scene_node_at(&view->server->scene->tree.node, pointer_x, pointer_y, &sx, &sy);
+            x12_scene_hit(&view->server->scene->tree.node, pointer_x, pointer_y, &sx, &sy);
         for (struct wlr_scene_tree *tree = node ? node->parent : NULL;
              tree; tree = tree->node.parent) {
             struct x12_window *hit = tree->node.data;
@@ -1633,8 +1624,8 @@ static void dispatch_window_input(struct x12_window *view, const struct x12_inpu
         window->owner->server->keyboard_grab_owner : NULL;
     if (!event->forwarded && event->kind == X12_KEYBOARD_KEY && !keyboard_owner) {
         double sx, sy;
-        struct wlr_scene_node *hit = wlr_scene_node_at(&view->server->scene->tree.node,
-            view->server->cursor->x, view->server->cursor->y, &sx, &sy);
+        struct wlr_scene_node *hit = x12_scene_hit(&view->server->scene->tree.node,
+            view->server->cursor.x, view->server->cursor.y, &sx, &sy);
         struct x11_window *target = window;
         for (struct wlr_scene_tree *tree = hit ? hit->parent : NULL; tree; tree = tree->node.parent) {
             struct x12_window *candidate = tree->node.data;
@@ -1660,7 +1651,7 @@ static void dispatch_window_input(struct x12_window *view, const struct x12_inpu
      * identify the window under the pointer (e.g. a root menu or submenu). */
     if (grab.client && !event->forwarded) {
         double sx, sy;
-        struct wlr_scene_node *node = wlr_scene_node_at(&view->server->scene->tree.node,
+        struct wlr_scene_node *node = x12_scene_hit(&view->server->scene->tree.node,
             pointer_x, pointer_y, &sx, &sy);
         for (struct wlr_scene_tree *tree = node ? node->parent : NULL;
              tree; tree = tree->node.parent) {
@@ -1716,7 +1707,7 @@ static void dispatch_window_input(struct x12_window *view, const struct x12_inpu
             continue;
         double x = pointer_x, y = pointer_y;
         int window_x, window_y;
-        wlr_scene_node_coords(&view->tree->node, &window_x, &window_y);
+        x12_scene_origin(&view->tree->node, &window_x, &window_y);
         out[1] = detail;
         put32(client, out + 4, event->time);
         put32(client, out + 8, X11_ROOT);
@@ -1854,8 +1845,8 @@ static void window_input(struct x12_window *view, const struct x12_input_event *
         pending->window = window->id;
         pending->event = *event;
         if (!event->forwarded) {
-            pending->event.root_x = view->server->cursor->x;
-            pending->event.root_y = view->server->cursor->y;
+            pending->event.root_x = view->server->cursor.x;
+            pending->event.root_y = view->server->cursor.y;
             pending->event.buttons = view->server->pointer_grab_buttons;
         }
         return;
@@ -1932,7 +1923,7 @@ static void drain_pointer_events(struct x12_x11 *server, struct wl_list *events)
             target = find_window(server, pending->window);
         if (!target && !pending->event.forwarded) {
             double sx, sy;
-            struct wlr_scene_node *node = wlr_scene_node_at(&server->compositor->scene->tree.node,
+            struct wlr_scene_node *node = x12_scene_hit(&server->compositor->scene->tree.node,
                 pending->event.root_x, pending->event.root_y, &sx, &sy);
             for (struct wlr_scene_tree *tree = node ? node->parent : NULL;
                  tree; tree = tree->node.parent) {
@@ -2178,22 +2169,22 @@ static void clip_window_scene(struct x11_window *window, bool descendants)
         x += child->x + child->border_width;
         y += child->y + child->border_width;
         struct wlr_box bounds = {-x, -y, parent->width, parent->height};
-        wlr_box_intersection(&clip, &clip, &bounds);
+        x12_box_intersection(&clip, &clip, &bounds);
         child = parent;
     }
     if (window->border) {
-        wlr_scene_node_set_enabled(&window->border->node, !wlr_box_empty(&clip));
-        if (!wlr_box_empty(&clip)) {
+        wlr_scene_node_set_enabled(&window->border->node, !x12_box_empty(&clip));
+        if (!x12_box_empty(&clip)) {
             wlr_scene_node_set_position(&window->border->node, clip.x, clip.y);
             wlr_scene_rect_set_size(window->border, clip.width, clip.height);
         }
     }
 
     struct wlr_box inner = {0, 0, window->width, window->height};
-    wlr_box_intersection(&clip, &clip, &inner);
+    x12_box_intersection(&clip, &clip, &inner);
     if (window->background) {
-        wlr_scene_node_set_enabled(&window->background->node, !wlr_box_empty(&clip));
-        if (!wlr_box_empty(&clip)) {
+        wlr_scene_node_set_enabled(&window->background->node, !x12_box_empty(&clip));
+        if (!x12_box_empty(&clip)) {
             wlr_scene_node_set_position(&window->background->node, clip.x, clip.y);
             wlr_scene_rect_set_size(window->background, clip.width, clip.height);
         }
@@ -2202,10 +2193,10 @@ static void clip_window_scene(struct x11_window *window, bool descendants)
         if (window->content->buffer) {
             struct wlr_box buffer = {0, 0, window->content->buffer->width,
                                            window->content->buffer->height};
-            wlr_box_intersection(&clip, &clip, &buffer);
+            x12_box_intersection(&clip, &clip, &buffer);
         }
-        wlr_scene_node_set_enabled(&window->content->node, !wlr_box_empty(&clip));
-        if (!wlr_box_empty(&clip)) {
+        wlr_scene_node_set_enabled(&window->content->node, !x12_box_empty(&clip));
+        if (!x12_box_empty(&clip)) {
             struct wlr_fbox source = {clip.x, clip.y, clip.width, clip.height};
             wlr_scene_node_set_position(&window->content->node, clip.x, clip.y);
             wlr_scene_buffer_set_source_box(window->content, &source);
@@ -2726,6 +2717,18 @@ static void create_window(struct x11_client *client, size_t size)
 
 static struct x11_property *export_property(struct x11_window *window, const char *name);
 
+/* WM_CLASS contains two bounded strings. Match the application class,
+ * leaving game classes such as steam_app_730 alone. */
+static bool steam_client(struct x11_window *window)
+{
+    struct x11_property *prop = x11_property_find(&window->properties, XA_WM_CLASS);
+    if (!prop || prop->format != 8 || !prop->size) return false;
+    const char *instance = (const char *)prop->value;
+    size_t offset = strnlen(instance, prop->size) + 1;
+    return offset < prop->size && strnlen(instance + offset, prop->size - offset) == 5 &&
+           strncasecmp(instance + offset, "steam", 5) == 0;
+}
+
 /* i3 honors Motif border hints but ignores client positioning while tiled.
  * Only promote explicitly positioned, self-decorated normal windows, once
  * per managed lifetime. Leave subsequent layout decisions to the user. */
@@ -2769,7 +2772,8 @@ static void position_client_frame(struct x11_window *window)
         return;
     memcpy(addr.sun_path, path->value, path->size);
     char command[80];
-    snprintf(command, sizeof(command), "[id=%u] floating enable, border none", window->id);
+    snprintf(command, sizeof(command), "[id=%u] floating enable, border %s", window->id,
+             steam_client(window) ? "normal" : "none");
     int fd = x12_i3_command(&addr, wm->pid, command);
     window->positioned = fd >= 0;
     if (fd >= 0) close(fd);
@@ -3421,7 +3425,7 @@ void x12_x11_flush_pixels(struct x12_x11 *server)
         pixman_region32_t damage;
         pixman_region32_init_rect(&damage, box.x, box.y, box.width, box.height);
         wlr_scene_buffer_set_buffer_with_damage(window->content, &window->pixels->buffer,
-            window->content->buffer && !wlr_box_empty(&box) ? &damage : NULL);
+            window->content->buffer && !x12_box_empty(&box) ? &damage : NULL);
         pixman_region32_fini(&damage);
         window->damage = (struct wlr_box){0};
         clip_window_scene(window, false);
@@ -3434,8 +3438,8 @@ static void schedule_pixels(struct x11_window *window)
         return;
     struct x12_x11 *server = window->owner->server;
     if (wl_list_empty(&server->pending_pixels)) {
-        struct wlr_output_layout_output *entry;
-        wl_list_for_each(entry, &server->compositor->layout->outputs, link)
+        struct x12_monitor *entry;
+        wl_list_for_each(entry, &server->compositor->layout.outputs, link)
             wlr_output_schedule_frame(entry->output);
     }
     wl_list_insert(&server->pending_pixels, &window->pending_link);
@@ -3479,7 +3483,7 @@ static bool publish_region(struct x11_window *window, struct x12_pixels *pixels,
                            struct wlr_box rect)
 {
     struct wlr_box *damage = &window->damage;
-    if (wlr_box_empty(damage)) {
+    if (x12_box_empty(damage)) {
         *damage = rect;
     } else {
         int right = damage->x + damage->width, bottom = damage->y + damage->height;
@@ -3551,7 +3555,7 @@ static bool resize_window_pixels(struct x11_window *window, uint16_t width, uint
     }
     const struct wlr_box old_area = {x, y, old_width, old_height};
     const struct wlr_box new_area = {.width = width, .height = height};
-    if (!wlr_box_intersection(preserved, &old_area, &new_area))
+    if (!x12_box_intersection(preserved, &old_area, &new_area))
         *preserved = (struct wlr_box){0};
 
     struct x12_pixels *pixels = x12_pixels_create(width, height);
@@ -3627,7 +3631,7 @@ static struct wlr_box clipped_rectangle(struct x11_window *window, int x, int y,
     struct wlr_box bounds = {.width = window->width, .height = window->height};
     struct wlr_box requested = {.x = x, .y = y, .width = width, .height = height};
     struct wlr_box clipped;
-    if (!wlr_box_intersection(&clipped, &bounds, &requested))
+    if (!x12_box_intersection(&clipped, &bounds, &requested))
         return (struct wlr_box){0};
     return clipped;
 }
@@ -3758,7 +3762,7 @@ static void put_image(struct x11_client *client, size_t size, struct x11_segment
     struct wlr_box bounds = {.width = dest_width, .height = pixmap ? pixmap->height : window->height};
     struct wlr_box requested = {.x = x, .y = y, .width = width, .height = height};
     struct wlr_box rect;
-    if (!wlr_box_intersection(&rect, &bounds, &requested))
+    if (!x12_box_intersection(&rect, &bounds, &requested))
         goto complete;
 
     /* A rectangular GC clip applies to the whole upload. Intersect once,
@@ -3770,7 +3774,7 @@ static void put_image(struct x11_client *client, size_t size, struct x11_segment
         struct wlr_box clip = gc->clip_rects[0];
         clip.x += gc->clip_x;
         clip.y += gc->clip_y;
-        if (!wlr_box_intersection(&rect, &rect, &clip)) goto complete;
+        if (!x12_box_intersection(&rect, &rect, &clip)) goto complete;
         simple = true;
     }
     bool copy_rgb = depth == 24 && !bitmap && gc->function == GXcopy && (simple || rectangles) &&
@@ -3793,7 +3797,7 @@ static void put_image(struct x11_client *client, size_t size, struct x11_segment
                 struct wlr_box clip = gc->clip_rects[i];
                 clip.x += gc->clip_x;
                 clip.y += gc->clip_y;
-                if (!wlr_box_intersection(&part, &rect, &clip)) continue;
+                if (!x12_box_intersection(&part, &rect, &clip)) continue;
             }
             for (int row = part.y; row < part.y + part.height; ++row) {
                 const uint8_t *restrict src = data + stride * (row - y) + (size_t)(part.x - x) * 4;
@@ -3917,7 +3921,7 @@ static void fill_rectangles(struct x11_client *client, size_t size)
             .height = get16(client, in + offset + 6),
         };
         struct wlr_box rect;
-        if (!wlr_box_intersection(&rect, &bounds, &requested))
+        if (!x12_box_intersection(&rect, &bounds, &requested))
             continue;
         size_t area = (size_t)rect.width * rect.height;
         if (area > remaining) {
@@ -3944,7 +3948,7 @@ static void fill_rectangles(struct x11_client *client, size_t size)
             .height = get16(client, in + offset + 6),
         };
         struct wlr_box rect;
-        if (!wlr_box_intersection(&rect, &bounds, &requested))
+        if (!x12_box_intersection(&rect, &bounds, &requested))
             continue;
         if (solid_copy) {
             uint32_t color = gc->foreground & depth_mask;
@@ -4035,7 +4039,7 @@ static void outline_rectangles(struct x11_client *client, size_t size)
         int width = get16(client, in + offset + 4) + line;
         int height = get16(client, in + offset + 6) + line;
         struct wlr_box outer = {x, y, width, height}, clipped;
-        if (!wlr_box_intersection(&clipped, &outer, &bounds))
+        if (!x12_box_intersection(&clipped, &outer, &bounds))
             continue;
         for (int row = clipped.y; row < clipped.y + clipped.height; ++row) {
             for (int col = clipped.x; col < clipped.x + clipped.width; ++col) {
@@ -4259,8 +4263,8 @@ static void copy_area(struct x11_client *client, uint8_t opcode)
     const pixman_box32_t *boxes = pixman_region32_rectangles(&missing, &missing_count);
 
     struct wlr_box rect;
-    bool has_copy = wlr_box_intersection(&rect, &requested, &dst_bounds) &&
-                    wlr_box_intersection(&rect, &rect, &src_bounds);
+    bool has_copy = x12_box_intersection(&rect, &requested, &dst_bounds) &&
+                    x12_box_intersection(&rect, &rect, &src_bounds);
     bool clear_missing = missing_count && dst.window && !dst.window->background_none;
     if (has_copy || clear_missing) {
         uint32_t *capture = NULL;
@@ -4620,7 +4624,7 @@ static void fill_arcs(struct x11_client *client, size_t size)
             .y = (int16_t)get16(client, in + offset + 2),
             .width = get16(client, in + offset + 4), .height = get16(client, in + offset + 6)};
         struct wlr_box rect;
-        if (angle && wlr_box_intersection(&rect, &ellipse, &bounds)) {
+        if (angle && x12_box_intersection(&rect, &ellipse, &bounds)) {
             size_t area = (size_t)rect.width * rect.height;
             if (area > remaining) {
                 request_error(client, X_PolyFillArc, BadAlloc, 0);
@@ -4642,7 +4646,7 @@ static void fill_arcs(struct x11_client *client, size_t size)
             .y = (int16_t)get16(client, in + offset + 2),
             .width = get16(client, in + offset + 4), .height = get16(client, in + offset + 6)};
         struct wlr_box rect;
-        if (!get16(client, in + offset + 10) || !wlr_box_intersection(&rect, &ellipse, &bounds))
+        if (!get16(client, in + offset + 10) || !x12_box_intersection(&rect, &ellipse, &bounds))
             continue;
         for (int y = rect.y; y < rect.y + rect.height; ++y) {
             double ey = 2.0 * (y - ellipse.y + 0.5) / ellipse.height - 1;
@@ -4925,7 +4929,7 @@ static void image_text(struct x11_client *client, uint8_t opcode, size_t size)
     const struct wlr_box text = {x, top, count * (int)font->width,
         (int)(font->ascent + font->descent)};
     struct wlr_box rect;
-    if (!wlr_box_intersection(&rect, &bounds, &text))
+    if (!x12_box_intersection(&rect, &bounds, &text))
         return;
 
     struct x12_pixels *pixels;
@@ -5349,13 +5353,13 @@ static void warp_pointer(struct x11_client *client)
     struct x12_server *server = client->server->compositor;
     if (server->constraint)
         return;
-    struct wlr_cursor *cursor = server->cursor;
+    struct x12_cursor *cursor = &server->cursor;
     if (src_id != None) {
         if (src && !window_viewable(src))
             return;
         int sx = 0, sy = 0;
         if (src)
-            wlr_scene_node_coords(&src->view.tree->node, &sx, &sy);
+            x12_scene_origin(&src->view.tree->node, &sx, &sy);
         int width = src ? src->width : client->server->width;
         int height = src ? src->height : client->server->height;
         double left = xi ? (int32_t)get32(client, in + 12) / 65536.0 : (int16_t)get16(client, in + 12);
@@ -5369,14 +5373,14 @@ static void warp_pointer(struct x11_client *client)
 
     int dx = 0, dy = 0;
     if (dst)
-        wlr_scene_node_coords(&dst->view.tree->node, &dx, &dy);
+        x12_scene_origin(&dst->view.tree->node, &dx, &dy);
     double x = (dst_id == None ? cursor->x : dx) +
         (xi ? (int32_t)get32(client, in + 24) / 65536.0 : (int16_t)get16(client, in + 20));
     double y = (dst_id == None ? cursor->y : dy) +
         (xi ? (int32_t)get32(client, in + 28) / 65536.0 : (int16_t)get16(client, in + 22));
     if (cursor->x == x && cursor->y == y)
         return;
-    wlr_cursor_warp_closest(cursor, NULL, x, y);
+    x12_cursor_warp(server, x, y);
 
     struct timespec now = {0};
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -5398,9 +5402,9 @@ static void translate_coordinates(struct x11_client *client)
 
     int src_x = 0, src_y = 0, dst_x = 0, dst_y = 0;
     if (src)
-        wlr_scene_node_coords(&src->view.tree->node, &src_x, &src_y);
+        x12_scene_origin(&src->view.tree->node, &src_x, &src_y);
     if (dst)
-        wlr_scene_node_coords(&dst->view.tree->node, &dst_x, &dst_y);
+        x12_scene_origin(&dst->view.tree->node, &dst_x, &dst_y);
     int x = src_x + (int16_t)get16(client, in + 12) - dst_x;
     int y = src_y + (int16_t)get16(client, in + 14) - dst_y;
 
@@ -5436,7 +5440,7 @@ static void query_pointer(struct x11_client *client, uint32_t id)
         return;
     }
     struct x12_server *compositor = client->server->compositor;
-    double x = compositor->cursor->x, y = compositor->cursor->y;
+    double x = compositor->cursor.x, y = compositor->cursor.y;
     struct x11_window *hover = find_window(client->server, client->server->export_hover);
     struct x11_window *toplevel = window;
     while (toplevel && toplevel->parent)
@@ -5458,7 +5462,7 @@ static void query_pointer(struct x11_client *client, uint32_t id)
     struct wlr_scene_tree *hit_tree = over_export ? hover->view.tree : NULL;
     if (!over_export && (!toplevel || !toplevel->exported)) {
         struct wlr_scene_node *node =
-            wlr_scene_node_at(&compositor->scene->tree.node, x, y, &sx, &sy);
+            x12_scene_hit(&compositor->scene->tree.node, x, y, &sx, &sy);
         hit_tree = node ? node->parent : NULL;
     }
     uint32_t child = None;
@@ -5476,7 +5480,7 @@ static void query_pointer(struct x11_client *client, uint32_t id)
 
     int origin_x = 0, origin_y = 0;
     if (window)
-        wlr_scene_node_coords(&window->view.tree->node, &origin_x, &origin_y);
+        x12_scene_origin(&window->view.tree->node, &origin_x, &origin_y);
     uint16_t state = 0;
     struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(compositor->seat);
     if (keyboard)
@@ -5647,9 +5651,9 @@ static void send_event_request(struct x11_client *sender)
         struct x11_window *window = wl_container_of(focused, window, view);
         id = window->id;
     } else if (id == PointerWindow) {
-        struct wlr_cursor *cursor = server->compositor->cursor;
+        struct x12_cursor *cursor = &server->compositor->cursor;
         double sx, sy;
-        struct wlr_scene_node *node = wlr_scene_node_at(
+        struct wlr_scene_node *node = x12_scene_hit(
             &server->compositor->scene->tree.node, cursor->x, cursor->y, &sx, &sy);
         id = X11_ROOT;
         for (struct wlr_scene_tree *tree = node ? node->parent : NULL;
@@ -6051,7 +6055,7 @@ static void layout_changed(struct wl_listener *listener, void *data)
     (void)data;
     struct x12_x11 *server = wl_container_of(listener, server, layout_change);
     struct wlr_box box;
-    wlr_output_layout_get_box(server->compositor->layout, NULL, &box);
+    x12_layout_box(&server->compositor->layout, NULL, &box);
     struct x12_modes modes;
     x12_output_modes(server->compositor, &modes);
     uint32_t refresh = modes.count ? modes.items[modes.current].refresh : 60000;
@@ -8924,7 +8928,7 @@ struct x12_x11 *x12_x11_create(struct x12_server *compositor)
     wl_list_init(&server->root_properties);
     wl_list_init(&server->pixmaps);
     server->layout_change.notify = layout_changed;
-    wl_signal_add(&compositor->layout->events.change, &server->layout_change);
+    wl_signal_add(&compositor->layout.change, &server->layout_change);
     layout_changed(&server->layout_change, NULL);
     server->bridge_owner = calloc(1, sizeof(*server->bridge_owner));
     if (!server->bridge_owner)
@@ -9330,7 +9334,7 @@ static void export_draw_window(struct x11_window *window, uint32_t *data, int st
 {
     if (!window->mapped || window->input_only) return;
     struct wlr_box area = {x, y, window->width, window->height}, visible;
-    if (!wlr_box_intersection(&visible, clip, &area)) return;
+    if (!x12_box_intersection(&visible, clip, &area)) return;
     for (int row = visible.y; row < visible.y + visible.height; ++row) {
         uint32_t *dest = data + (size_t)row * stride;
         if (window->pixels) {
@@ -9463,14 +9467,14 @@ void x12_x11_export_input(struct x12_x11 *server, uint32_t id, enum x12_input_ki
     struct x11_window *target = kind == X12_KEYBOARD_KEY ? find_window(server, server->export_focus) : export_hit(root, x, y);
     if (!target) target = root;
     int rx = 0, ry = 0;
-    wlr_scene_node_coords(&root->view.tree->node, &rx, &ry);
+    x12_scene_origin(&root->view.tree->node, &rx, &ry);
     struct x12_input_event event = {.kind = kind, .time = time ? time : monotonic_ms(), .code = code, .pressed = pressed,
         .modifiers = mods, .forwarded = true, .root_x = rx + x, .root_y = ry + y, .buttons = buttons};
     if (kind == X12_POINTER_MOTION || kind == X12_POINTER_ENTER || kind == X12_POINTER_LEAVE) {
         if (kind != X12_POINTER_LEAVE) {
             // Retain the surface origin in compositor coordinates after wl_pointer.leave.
-            root->export_pointer_offset_x = event.root_x - server->compositor->cursor->x;
-            root->export_pointer_offset_y = event.root_y - server->compositor->cursor->y;
+            root->export_pointer_offset_x = event.root_x - server->compositor->cursor.x;
+            root->export_pointer_offset_y = event.root_y - server->compositor->cursor.y;
             root->export_pointer_offset_valid = true;
         }
         server->export_pointer_x = event.root_x;

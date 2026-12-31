@@ -13,7 +13,7 @@ On Debian 13, install the dependencies and build with Meson.
 ```sh
 sudo apt install build-essential meson ninja-build pkg-config libwayland-dev \
   wayland-protocols libwlroots-0.18-dev libxkbcommon-dev libpixman-1-dev \
-  libdrm-dev zlib1g-dev xfonts-base x11proto-dev libvulkan-dev
+  libxcb1-dev libxcb-shm0-dev libdrm-dev zlib1g-dev xfonts-base x11proto-dev libvulkan-dev
 meson setup build
 meson compile -C build
 ```
@@ -108,9 +108,24 @@ premultiplied ARGB layers directly, skipping covered and unchanged pixels.
 These paths do not require a parent X server. The virtual clock measures
 software frame delivery, not physical scanout.
 
-X12 still uses wlroots for the scene tree, output protocol integration and
-damage tracking. Unsupported formats, scaling and transformations use the
-wlroots renderer. Nested and DRM/KMS sessions retain their existing backends.
+Nested sessions use X12's own Wayland and X11 clients. Wayland uses shared
+buffers, frame callbacks and buffer release events. X11 uses XCB with Present
+and shared pixmaps when available. Without shared pixmaps, X12 uploads the
+pixels to the parent server. Without Present, X12 uses CopyArea and cannot
+guarantee synchronization with scanout. In both sessions the parent controls
+presentation timing. The reported virtual refresh rate is nominal.
+
+X12 manages monitor placement, publishes logical geometry through
+`xdg-output` versions 1–3 and positions menus relative to their parent.
+Pointer movement and popup placement use the same monitor boundaries.
+X12 tracks changes per buffer and composites the software cursor on native
+virtual frames. Moving the cursor repaints its previous and current bounds.
+
+X12 still requires wlroots for the scene tree and its damage events, core
+Wayland objects, XDG shell, seat and output integration, display configuration
+and DRM/KMS. Scaling, transformations and unsupported pixel formats use the
+wlroots renderer. Physical outputs and the fallback renderer use the
+wlroots output cursor API.
 
 When switching with Ctrl+Alt+Fn, X12 releases the NVIDIA display before
 requesting the VT switch and restores the selected mode on return.
@@ -195,10 +210,18 @@ also supports moving the window when the renderer grabs the pointer.
 Both operations use window manager geometry requests. The XFCE outline
 move mode uses root XOR rectangles.
 
+X12 reads Xcursor themes directly, including inherited themes and animated
+cursors. It honors `XCURSOR_THEME`, `XCURSOR_PATH` and `XCURSOR_SIZE` (24 by
+default). When a theme is incomplete, X12 draws built-in pointer shapes.
+Applications can still supply their own Wayland cursor surfaces.
+
 Native X11 pointer grabs can confine the cursor to the visible bounds of
 a window. Empty bitmap cursor masks hide the pointer during capture.
-Wayland clients can use the relative pointer and pointer constraints
-protocols for mouse look and confinement.
+X12 implements the Wayland relative pointer and pointer constraints
+protocols. A locked pointer delivers relative motion without moving the
+cursor. Confinement follows the motion path through the surface input
+region so that large deltas cannot skip over gaps. Region updates and
+cursor position hints take effect on surface commit.
 
 The XKEYBOARD interface exposes the active keyboard map, modifiers,
 state notifications and per-client detectable repeat. As with core X11,

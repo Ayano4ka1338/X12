@@ -21,15 +21,12 @@
 #include <wlr/backend.h>
 #include "../output/virtual.h"
 #include <wlr/backend/session.h>
-#include <wlr/backend/wayland.h>
-#include <wlr/backend/x11.h>
+#include "../output/parent.h"
 #include <wlr/render/allocator.h>
 #include <wlr/render/pixman.h>
 #include <wlr/types/wlr_compositor.h>
-#include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_viewporter.h>
-#include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/util/log.h>
 
 static FILE *startup_log;
@@ -298,17 +295,6 @@ static void backend_destroy(struct wl_listener *listener, void *data)
     wl_display_terminate(server->display);
 }
 
-static struct wlr_backend *create_backend(struct wl_event_loop *loop, bool headless)
-{
-    if (headless)
-        return x12_virtual_create(loop);
-    if (getenv("WAYLAND_DISPLAY"))
-        return wlr_wl_backend_create(loop, NULL);
-    if (getenv("DISPLAY"))
-        return wlr_x11_backend_create(loop, NULL);
-    return NULL;
-}
-
 static bool check_active_vt(void)
 {
     const char *terminal = ttyname(STDIN_FILENO);
@@ -572,7 +558,7 @@ int main(int argc, char **argv)
             goto cleanup;
     } else {
         server.backend = tty ? wlr_backend_autocreate(loop, &server.session) :
-                               create_backend(loop, headless);
+                               x12_virtual_create(loop);
     }
     if (!server.backend) {
         fputs(tty ? "x12: could not initialize the TTY backend; see the seat, DRM and libinput messages above\n" :
@@ -619,13 +605,8 @@ int main(int argc, char **argv)
         snprintf(private_name, sizeof(private_name), "x12-vt-%ld", (long)getpid());
         private_socket = private_name;
     }
-    const char *socket = private_socket && *private_socket ?
-        (wl_display_add_socket(server.display, private_socket) == 0 ? private_socket : NULL) :
-        wl_display_add_socket_auto(server.display);
-    if (!socket) {
-        fputs("x12: could not create a Wayland socket in XDG_RUNTIME_DIR\n", stderr);
-        goto cleanup;
-    }
+    /* Connect to the host before binding a guest socket. Otherwise a stale
+     * WAYLAND_DISPLAY could resolve to our own not-yet-running server. */
     if (!wlr_backend_start(server.backend)) {
         fputs("x12: could not start the display and input backend\n", stderr);
         goto cleanup;
@@ -635,15 +616,22 @@ int main(int argc, char **argv)
             goto cleanup;
     } else if (headless)
         x12_virtual_add(server.backend, 1024, 768);
-    else if (wlr_backend_is_wl(server.backend))
-        wlr_wl_output_create(server.backend);
-    else if (wlr_backend_is_x11(server.backend))
-        wlr_x11_output_create(server.backend);
+    else if (!tty && !x12_parent_start(&server, getenv("WAYLAND_DISPLAY") || getenv("WAYLAND_SOCKET"))) {
+        fputs("x12: could not open parent window (use --tty or --headless)\n", stderr);
+        goto cleanup;
+    }
     if (!server.output_count) {
         fputs("x12: no usable output\n", stderr);
         goto cleanup;
     }
 
+    const char *socket = private_socket && *private_socket ?
+        (wl_display_add_socket(server.display, private_socket) == 0 ? private_socket : NULL) :
+        wl_display_add_socket_auto(server.display);
+    if (!socket) {
+        fputs("x12: could not create a Wayland socket in XDG_RUNTIME_DIR\n", stderr);
+        goto cleanup;
+    }
     if (enable_x11) {
         x11 = x12_x11_create(&server);
         server.x11 = x11;
@@ -672,6 +660,7 @@ cleanup:
         wl_event_source_remove(child);
     if (startup.pid > 0)
         kill(-startup.pid, SIGTERM);
+    x12_parent_stop(&server);
     x12_x11_destroy(x11);
     wl_display_destroy_clients(server.display);
     if (server.backend)
@@ -679,10 +668,7 @@ cleanup:
     x12_fbdev_destroy(fbdev);
     if (server.session)
         wlr_session_destroy(server.session);
-    if (server.cursor)
-        wlr_cursor_destroy(server.cursor);
-    if (server.cursor_manager)
-        wlr_xcursor_manager_destroy(server.cursor_manager);
+    x12_cursor_finish(&server);
     if (server.scene)
         wlr_scene_node_destroy(&server.scene->tree.node);
     if (server.allocator)

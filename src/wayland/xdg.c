@@ -1,3 +1,5 @@
+#include "../core/geometry.h"
+#include "../output/scene.h"
 #include "../core/window.h"
 #include "../x11/server.h"
 #include "xdg-shell-protocol.h"
@@ -6,11 +8,8 @@
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_server_decoration.h>
-#include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/util/edges.h>
-#include <wlr/xcursor.h>
-#include <wlr/types/wlr_output_layout.h>
 #include <wlr/util/box.h>
 
 struct x12_toplevel {
@@ -61,26 +60,92 @@ static void xdg_scene_destroy(struct wl_listener *listener, void *data)
     free(scene);
 }
 
+/* Each axis is independent. XDG specifies flip, then slide, then resize.
+ * Final placement also follows X12's screen-edge policy for X11 menus. */
+static int64_t anchored(int64_t start, int span, int anchor, int gravity, int size)
+{
+    int point = anchor < 0 ? 0 : anchor > 0 ? span : span / 2;
+    int shift = gravity < 0 ? size : gravity > 0 ? 0 : size / 2;
+    return start + point - shift;
+}
+
+static int64_t popup_axis(int64_t start, int span, int anchor, int gravity,
+                      int min, int extent, int size, unsigned flags)
+{
+    int64_t end = (int64_t)min + extent;
+    int64_t pos = anchored(start, span, anchor, gravity, size);
+    if ((pos < min || pos + size > end) && (flags & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X)) {
+        int64_t flip = anchored(start, span, -anchor, -gravity, size);
+        if (flip >= min && flip + size <= end) pos = flip;
+    }
+    if (flags & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X) {
+        if (pos + size > end) pos = end - size;
+        if (pos < min) pos = min;
+    }
+    return pos;
+}
+
+static int clipped_size(int64_t pos, int size, int min, int extent)
+{
+    int64_t end = (int64_t)min + extent;
+    int64_t first = pos > min ? pos : min;
+    int64_t last = pos + size < end ? pos + size : end;
+    return last > first ? last - first : 0;
+}
+
+static struct wlr_box position_popup(const struct wlr_xdg_positioner_rules *rules,
+                                     const struct wlr_box *bounds)
+{
+    /* Anchor and gravity share the same nine directions in xdg-shell. */
+    static const struct { int x, y; } dir[] = {
+        [XDG_POSITIONER_ANCHOR_NONE] = {0, 0},
+        [XDG_POSITIONER_ANCHOR_LEFT] = {-1, 0}, [XDG_POSITIONER_ANCHOR_RIGHT] = {1, 0},
+        [XDG_POSITIONER_ANCHOR_TOP] = {0, -1}, [XDG_POSITIONER_ANCHOR_BOTTOM] = {0, 1},
+        [XDG_POSITIONER_ANCHOR_TOP_LEFT] = {-1, -1}, [XDG_POSITIONER_ANCHOR_TOP_RIGHT] = {1, -1},
+        [XDG_POSITIONER_ANCHOR_BOTTOM_LEFT] = {-1, 1}, [XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT] = {1, 1},
+    };
+    unsigned a = rules->anchor, g = rules->gravity;
+    if (a >= sizeof(dir) / sizeof(*dir)) a = 0;
+    if (g >= sizeof(dir) / sizeof(*dir)) g = 0;
+    const struct wlr_box *r = &rules->anchor_rect;
+    struct wlr_box box = {.width = rules->size.width, .height = rules->size.height};
+    int64_t x = popup_axis((int64_t)r->x + rules->offset.x, r->width, dir[a].x, dir[g].x,
+                       bounds->x, bounds->width, box.width, rules->constraint_adjustment);
+    int64_t y = popup_axis((int64_t)r->y + rules->offset.y, r->height, dir[a].y, dir[g].y,
+                       bounds->y, bounds->height, box.height, rules->constraint_adjustment >> 1);
+    /* Resize is a single operation. Reject it if either dimension would
+     * vanish, then move the original menu back onto the output. */
+    int width = box.width, height = box.height;
+    if (rules->constraint_adjustment & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X)
+        width = clipped_size(x, width, bounds->x, bounds->width);
+    if (rules->constraint_adjustment & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y)
+        height = clipped_size(y, height, bounds->y, bounds->height);
+    if (width > 0 && height > 0) {
+        box.width = width;
+        box.height = height;
+    }
+    box.x = x < INT32_MIN ? INT32_MIN : x > INT32_MAX ? INT32_MAX : x;
+    box.y = y < INT32_MIN ? INT32_MIN : y > INT32_MAX ? INT32_MAX : y;
+    x12_fit_popup(&box, bounds);
+    return box;
+}
+
 static void place_popup(struct x12_xdg_scene *scene)
 {
     struct wlr_xdg_popup *popup = scene->surface->popup;
     const struct wlr_xdg_positioner_rules *rules = &popup->scheduled.rules;
     const struct wlr_box *anchor = &rules->anchor_rect;
     int px, py;
-    wlr_scene_node_coords(&scene->tree->node.parent->node, &px, &py);
+    x12_scene_origin(&scene->tree->node.parent->node, &px, &py);
     struct wlr_box bounds = x12_popup_bounds(scene->server,
         (double)px + anchor->x + anchor->width / 2.0,
         (double)py + anchor->y + anchor->height / 2.0);
-    if (wlr_box_empty(&bounds)) return;
+    if (x12_box_empty(&bounds)) return;
     /* Positioner geometry is local to the immediate parent, including
      * for a submenu or a popup attached to a panel. */
     bounds.x -= px;
     bounds.y -= py;
-    struct wlr_box box;
-    wlr_xdg_positioner_rules_get_geometry(rules, &box);
-    wlr_xdg_positioner_rules_unconstrain_box(rules, &bounds, &box);
-    x12_fit_popup(&box, &bounds);
-    popup->scheduled.geometry = box;
+    popup->scheduled.geometry = position_popup(rules, &bounds);
 }
 
 static void popup_reposition(struct wl_listener *listener, void *data)
@@ -97,7 +162,7 @@ static void popup_layout(struct wl_listener *listener, void *data)
     if (!scene->surface->surface->mapped) return;
     struct wlr_box old = scene->surface->popup->scheduled.geometry;
     place_popup(scene);
-    if (!wlr_box_equal(&old, &scene->surface->popup->scheduled.geometry))
+    if (!x12_box_equal(&old, &scene->surface->popup->scheduled.geometry))
         wlr_xdg_surface_schedule_configure(scene->surface);
 }
 
@@ -135,7 +200,7 @@ static bool attach_xdg_scene(struct x12_server *server, struct wlr_scene_tree *p
         scene->reposition.notify = popup_reposition;
         wl_signal_add(&surface->popup->events.reposition, &scene->reposition);
         scene->layout.notify = popup_layout;
-        wl_signal_add(&server->layout->events.change, &scene->layout);
+        wl_signal_add(&server->layout.change, &scene->layout);
         scene->commit.notify = popup_commit;
         wl_signal_add(&surface->surface->events.commit, &scene->commit);
     }
@@ -184,18 +249,17 @@ static bool begin_interactive(struct x12_window *window, uint32_t edges)
     wlr_xdg_surface_get_geometry(view->xdg->base, &geometry);
     struct wlr_scene_node *node = &window->tree->node;
     int x = 0, y = 0;
-    wlr_scene_node_coords(node, &x, &y);
+    x12_scene_origin(node, &x, &y);
     view->grab_geometry = (struct wlr_box){x, y, geometry.width, geometry.height};
-    view->grab_x = window->server->cursor->x;
-    view->grab_y = window->server->cursor->y;
+    view->grab_x = window->server->cursor.x;
+    view->grab_y = window->server->cursor.y;
     view->resize_edges = edges;
     view->requested_width = geometry.width;
     view->requested_height = geometry.height;
     if (edges && !window->x11_proxy)
         view->resize_serial = wlr_xdg_toplevel_set_resizing(view->xdg, true);
-    window->server->cursor_name = NULL;
-    wlr_cursor_set_xcursor(window->server->cursor, window->server->cursor_manager,
-                           edges ? wlr_xcursor_get_resize_name(edges) : "move");
+    x12_cursor_set_name(window->server,
+                        edges ? x12_resize_cursor(edges) : "move");
     return true;
 }
 
@@ -213,8 +277,8 @@ static int clamp_size(int size, int minimum, int maximum)
 static void update_interactive(struct x12_window *window)
 {
     struct x12_toplevel *view = wl_container_of(window, view, window);
-    int dx = (int)(window->server->cursor->x - view->grab_x);
-    int dy = (int)(window->server->cursor->y - view->grab_y);
+    int dx = (int)(window->server->cursor.x - view->grab_x);
+    int dy = (int)(window->server->cursor.y - view->grab_y);
     struct wlr_box geometry = view->grab_geometry;
     if (!view->resize_edges) {
         if (window->x11_proxy)
@@ -267,8 +331,7 @@ static void end_interactive(struct x12_window *window)
     } else {
         view->resize_edges = 0;
     }
-    window->server->cursor_name = NULL;
-    wlr_cursor_set_xcursor(window->server->cursor, window->server->cursor_manager, "default");
+    x12_cursor_set_name(window->server, "default");
 }
 
 static void start_client_interactive(struct x12_toplevel *view,
@@ -397,20 +460,20 @@ static void unmap(struct wl_listener *listener, void *data)
 
 static struct wlr_box output_box(struct x12_toplevel *view)
 {
-    struct wlr_output_layout *layout = view->window.server->layout;
+    struct x12_layout *layout = &view->window.server->layout;
     struct wlr_output *output = view->xdg->requested.fullscreen_output;
-    if (!view->xdg->requested.fullscreen || !output || !wlr_output_layout_get(layout, output)) {
+    if (!view->xdg->requested.fullscreen || !output || !x12_layout_get(layout, output)) {
         struct wlr_scene_node *node = &view->window.tree->node;
-        output = wlr_output_layout_output_at(layout, node->x, node->y);
+        output = x12_layout_at(layout, node->x, node->y);
     }
     if (!output)
-        output = wlr_output_layout_get_center_output(layout);
+        output = x12_layout_center(layout);
     struct wlr_box box = {0};
     if (output && !view->window.nested_output && !view->xdg->requested.fullscreen &&
         view->xdg->requested.maximized)
         x12_output_get_workarea(view->window.server, output, &box);
     else
-        wlr_output_layout_get_box(layout, output, &box);
+        x12_layout_box(layout, output, &box);
     return box;
 }
 
@@ -649,7 +712,7 @@ static void new_toplevel(struct wl_listener *listener, void *data)
     wl_signal_add(&xdg->events.request_resize, &view->request_resize);
     wl_signal_add(&xdg->events.request_maximize, &view->maximize);
     wl_signal_add(&xdg->events.request_fullscreen, &view->fullscreen);
-    wl_signal_add(&server->layout->events.change, &view->layout_change);
+    wl_signal_add(&server->layout.change, &view->layout_change);
     wl_signal_add(&server->workarea_changed, &view->workarea_change);
     wl_signal_add(&surface->events.map, &view->map);
     wl_signal_add(&surface->events.unmap, &view->unmap);

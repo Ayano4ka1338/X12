@@ -4,6 +4,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 struct wlr_scene_output;
+struct wlr_scene_node;
+bool x12_scene_origin(const struct wlr_scene_node *node, int *x, int *y);
+struct wlr_scene_node *x12_scene_hit(struct wlr_scene_node *node, double x, double y,
+                                      double *sx, double *sy);
 struct wlr_box;
 
 bool x12_scene_commit(struct wlr_scene_output *scene);

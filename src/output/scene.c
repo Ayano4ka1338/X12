@@ -4,10 +4,63 @@
 #include "virtual.h"
 #include <drm_fourcc.h>
 #include <stdlib.h>
-#include <wlr/render/pixman.h>
+#include "../input/cursor.h"
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_scene.h>
+
+/* Disabled ancestors exclude a node from input, but callers translating
+ * coordinates still need its origin while it is unmapped. */
+bool x12_scene_origin(const struct wlr_scene_node *node, int *x, int *y)
+{
+    bool enabled = true;
+    *x = *y = 0;
+    for (;;) {
+        *x += node->x;
+        *y += node->y;
+        enabled &= node->enabled;
+        if (!node->parent) return enabled;
+        node = &node->parent->node;
+    }
+}
+
+/* Walk front to back so translucent and input-transparent surfaces can
+ * pass a pointer event through to a sibling below them. */
+struct wlr_scene_node *x12_scene_hit(struct wlr_scene_node *node, double x, double y,
+                                      double *sx, double *sy)
+{
+    if (!node->enabled) return NULL;
+    x -= node->x;
+    y -= node->y;
+    if (node->type == WLR_SCENE_NODE_TREE) {
+        struct wlr_scene_tree *tree = wl_container_of(node, tree, node);
+        struct wlr_scene_node *child;
+        wl_list_for_each_reverse(child, &tree->children, link) {
+            struct wlr_scene_node *hit = x12_scene_hit(child, x, y, sx, sy);
+            if (hit) return hit;
+        }
+        return NULL;
+    }
+    if (x < 0 || y < 0) return NULL;
+    if (node->type == WLR_SCENE_NODE_RECT) {
+        struct wlr_scene_rect *rect = wl_container_of(node, rect, node);
+        if (x >= rect->width || y >= rect->height) return NULL;
+    } else {
+        struct wlr_scene_buffer *b = wl_container_of(node, b, node);
+        if (!b->buffer && !b->texture) return NULL;
+        int w = b->dst_width, h = b->dst_height;
+        if (!w || !h) {
+            bool swap = b->transform & 1;
+            w = swap ? b->buffer_height : b->buffer_width;
+            h = swap ? b->buffer_width : b->buffer_height;
+        }
+        if (x >= w || y >= h) return NULL;
+        if (b->point_accepts_input && !b->point_accepts_input(b, &x, &y)) return NULL;
+    }
+    *sx = x;
+    *sy = y;
+    return node;
+}
 
 /* Borrow source buffers only for the synchronous composition pass. No
  * protocol objects or client-owned memory reach the presentation thread. */
@@ -85,7 +138,7 @@ static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, in
             struct wlr_scene_tree *child = wl_container_of(node, child, node);
             if (!collect(frame, child, x, y)) return false;
         } else if (node->type == WLR_SCENE_NODE_RECT) {
-            struct wlr_scene_rect *rect = wlr_scene_rect_from_node(node);
+            struct wlr_scene_rect *rect = wl_container_of(node, rect, node);
             if (!rect->width || !rect->height || !rect->color[3]) continue;
             if (rect->color[3] != 1) return false;
             struct x12_layer_image *layer = append(frame, x, y);
@@ -96,7 +149,7 @@ static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, in
             for (int i = 0; i < 3; i++)
                 layer->color |= (uint32_t)(rect->color[i] * 255 + 0.5f) << (16 - 8 * i);
         } else {
-            struct wlr_scene_buffer *b = wlr_scene_buffer_from_node(node);
+            struct wlr_scene_buffer *b = wl_container_of(node, b, node);
             if (!b->buffer && !b->texture) continue;
             if (!b->buffer || b->transform != WL_OUTPUT_TRANSFORM_NORMAL || b->opacity != 1)
                 return false;
@@ -129,27 +182,18 @@ static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, in
     return true;
 }
 
-static bool cursors(struct frame *frame, struct wlr_output *out)
+static bool cursor_layer(struct frame *frame, struct wlr_output *out)
 {
-    struct wlr_output_cursor *cursor;
-    wl_list_for_each(cursor, &out->cursors, link) {
-        if (!cursor->enabled || !cursor->visible || !cursor->texture) continue;
-        if (cursor->transform != WL_OUTPUT_TRANSFORM_NORMAL ||
-            !wlr_texture_is_pixman(cursor->texture)) return false;
-        pixman_image_t *image = wlr_pixman_texture_get_image(cursor->texture);
-        if (!image) return false;
-        pixman_format_code_t format = pixman_image_get_format(image);
-        if (format != PIXMAN_a8r8g8b8 && format != PIXMAN_x8r8g8b8) return false;
-        struct x12_layer_image *layer = append(frame, (int)cursor->x - cursor->hotspot_x,
-                                              (int)cursor->y - cursor->hotspot_y);
-        if (!layer) return false;
-        layer->pixels = pixman_image_get_data(image);
-        layer->stride = pixman_image_get_stride(image);
-        layer->width = pixman_image_get_width(image);
-        layer->height = pixman_image_get_height(image);
-        layer->alpha = format == PIXMAN_a8r8g8b8;
-        if (!crop(layer, &cursor->src_box, cursor->width, cursor->height)) return false;
-    }
+    struct x12_sprite *sprite = x12_output_sprite(out);
+    if (!x12_sprite_renderer(sprite, true)) return false;
+    if (!sprite->visible) return true;
+    struct x12_layer_image *layer = append(frame, sprite->x, sprite->y);
+    if (!layer) return false;
+    layer->pixels = sprite->image->data;
+    layer->width = sprite->image->buffer.width;
+    layer->height = sprite->image->buffer.height;
+    layer->stride = (size_t)layer->width * 4;
+    layer->alpha = true;
     return true;
 }
 
@@ -178,12 +222,15 @@ static bool render_frame(struct frame *frame, struct wlr_scene_output *scene,
                          struct wlr_output_state *state)
 {
     struct wlr_output *out = scene->output;
-    struct x12_pixels *page = x12_virtual_acquire(out);
-    if (!page) return false;
     pixman_region32_t damage;
     pixman_region32_init(&damage);
     wlr_output_state_set_damage(state, &scene->damage_ring.current);
-    wlr_damage_ring_rotate_buffer(&scene->damage_ring, &page->buffer, &damage);
+    struct x12_pixels *page = x12_virtual_acquire(out, &state->damage, &damage);
+    if (!page) {
+        pixman_region32_fini(&damage);
+        return false;
+    }
+    pixman_region32_clear(&scene->damage_ring.current);
     bool ok = x12_compose(page->data, (size_t)out->width * 4, out->width, out->height,
                           &damage, frame->layers, frame->count);
     pixman_region32_fini(&damage);
@@ -194,14 +241,18 @@ static bool render_frame(struct frame *frame, struct wlr_scene_output *scene,
 bool x12_scene_commit(struct wlr_scene_output *scene)
 {
     struct wlr_output *out = scene->output;
-    if (!native_output(out)) return wlr_scene_output_commit(scene, NULL);
+    if (!native_output(out)) {
+        if (x12_is_virtual(out)) x12_virtual_invalidate(out);
+        return x12_sprite_renderer(x12_output_sprite(out), false) &&
+            wlr_scene_output_commit(scene, NULL);
+    }
     if (!out->needs_frame && !pixman_region32_not_empty(&scene->damage_ring.current))
         return true;
     struct frame frame = {0};
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     bool ok = collect(&frame, &scene->scene->tree, -scene->x, -scene->y) &&
-        cursors(&frame, out) && render_frame(&frame, scene, &state);
+        cursor_layer(&frame, out) && render_frame(&frame, scene, &state);
     if (ok) {
         struct wlr_scene_output_sample_event sample = {.output = scene};
         for (size_t i = 0; i < frame.count; i++) {
@@ -212,9 +263,12 @@ bool x12_scene_commit(struct wlr_scene_output *scene)
     }
     free(frame.layers);
     if (ok) ok = wlr_output_commit_state(out, &state);
-    /* Only invalidate history if render_frame already rotated it. */
-    if (!ok && (state.committed & WLR_OUTPUT_STATE_DAMAGE))
-        wlr_damage_ring_add_whole(&scene->damage_ring);
+    if (!ok) {
+        x12_virtual_invalidate(out);
+        if (state.committed & WLR_OUTPUT_STATE_DAMAGE)
+            wlr_damage_ring_add_whole(&scene->damage_ring);
+    }
     wlr_output_state_finish(&state);
-    return ok || wlr_scene_output_commit(scene, NULL);
+    return ok || (x12_sprite_renderer(x12_output_sprite(out), false) &&
+                  wlr_scene_output_commit(scene, NULL));
 }

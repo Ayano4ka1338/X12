@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "virtual.h"
+#include "parent.h"
 #include <stdlib.h>
 #include "../core/pixels.h"
 #include <sys/timerfd.h>
@@ -19,21 +20,43 @@ struct memory_backend {
 
 struct memory_output {
     struct wlr_output base;
+    struct x12_parent *parent;
     struct wl_event_source *timer;
     int fd;
     uint64_t deadline;
     uint32_t sequence;
     bool pending;
     struct x12_pixels *pages[2];
+    pixman_region32_t stale[2];
     unsigned next_page;
 };
 
+/* A fallback render can change pixels without writing either X12 page. */
+void x12_virtual_invalidate(struct wlr_output *output)
+{
+    struct memory_output *out = wl_container_of(output, out, base);
+    for (unsigned i = 0; i < 2; ++i) {
+        pixman_region32_clear(&out->stale[i]);
+        pixman_region32_union_rect(&out->stale[i], &out->stale[i], 0, 0,
+                                   output->width, output->height);
+    }
+}
+
 /* A reader may retain a page across a mode change. Drop only the producer
  * reference in that case and let the last reader release the allocation. */
-struct x12_pixels *x12_virtual_acquire(struct wlr_output *output)
+struct x12_pixels *x12_virtual_acquire(struct wlr_output *output,
+        const pixman_region32_t *changed, pixman_region32_t *repaint)
 {
     struct memory_output *out = wl_container_of(output, out, base);
     int w = output->width, h = output->height;
+    if (out->parent && out->parent->acquire) {
+        if (out->parent->waiting) return NULL;
+        struct x12_pixels *shared = out->parent->acquire(out->parent, w, h, changed, repaint);
+        if (shared) {
+            if (out->pages[0] || out->pages[1]) x12_virtual_invalidate(output);
+            return shared;
+        }
+    }
     for (unsigned i = 0; i < 2; i++) {
         unsigned index = out->next_page ^ i;
         struct x12_pixels *page = out->pages[index];
@@ -42,8 +65,15 @@ struct x12_pixels *x12_virtual_acquire(struct wlr_output *output)
             if (!page) return NULL;
             if (out->pages[index]) x12_pixels_unref(out->pages[index]);
             out->pages[index] = page;
+            pixman_region32_clear(&out->stale[index]);
+            pixman_region32_union_rect(&out->stale[index], &out->stale[index], 0, 0, w, h);
         }
         if (!x12_pixels_writable(page)) continue;
+        /* The other page may skip arbitrary frames while a reader holds it. */
+        pixman_region32_t *other = &out->stale[index ^ 1];
+        if (!pixman_region32_union(repaint, &out->stale[index], changed) ||
+            !pixman_region32_union(other, other, changed)) return NULL;
+        pixman_region32_clear(&out->stale[index]);
         out->next_page = index ^ 1;
         return page;
     }
@@ -57,12 +87,9 @@ static uint64_t now_ns(void)
     return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
 }
 
-static int next_frame(int fd, uint32_t mask, void *data)
+void x12_virtual_presented(struct wlr_output *output)
 {
-    (void)mask;
-    struct memory_output *out = data;
-    uint64_t ticks;
-    if (read(fd, &ticks, sizeof(ticks)) != sizeof(ticks)) return 0;
+    struct memory_output *out = wl_container_of(output, out, base);
     if (out->pending) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -73,6 +100,15 @@ static int next_frame(int fd, uint32_t mask, void *data)
         out->pending = false;
         wlr_output_send_present(&out->base, &event);
     }
+}
+
+static int next_frame(int fd, uint32_t mask, void *data)
+{
+    (void)mask;
+    struct memory_output *out = data;
+    uint64_t ticks;
+    if (read(fd, &ticks, sizeof(ticks)) != sizeof(ticks)) return 0;
+    x12_virtual_presented(&out->base);
     wlr_output_send_frame(&out->base);
     return 0;
 }
@@ -98,13 +134,18 @@ static bool submit(struct wlr_output *output, const struct wlr_output_state *s)
     bool modeset = s->committed & WLR_OUTPUT_STATE_MODE;
     int rate = modeset ? s->custom_mode.refresh : output->refresh;
     if (rate <= 0) return false;
-    uint64_t period = 1000000000000ULL / rate;
-    uint64_t now = now_ns();
-    uint64_t next = (modeset || !out->deadline ? now : out->deadline) + period;
-    if (next <= now) next += ((now - next) / period + 1) * period;
-    struct itimerspec timer = {.it_value = {next / 1000000000, next % 1000000000}};
-    if (timerfd_settime(out->fd, TFD_TIMER_ABSTIME, &timer, NULL) < 0) return false;
-    out->deadline = next;
+    if (out->parent) {
+        if ((s->committed & WLR_OUTPUT_STATE_BUFFER) &&
+            !x12_parent_submit(out->parent, s)) return false;
+    } else {
+        uint64_t period = 1000000000000ULL / rate;
+        uint64_t now = now_ns();
+        uint64_t next = (modeset || !out->deadline ? now : out->deadline) + period;
+        if (next <= now) next += ((now - next) / period + 1) * period;
+        struct itimerspec timer = {.it_value = {next / 1000000000, next % 1000000000}};
+        if (timerfd_settime(out->fd, TFD_TIMER_ABSTIME, &timer, NULL) < 0) return false;
+        out->deadline = next;
+    }
     if (s->committed & WLR_OUTPUT_STATE_BUFFER) {
         out->sequence = output->commit_seq + 1;
         out->pending = true;
@@ -117,10 +158,14 @@ static void destroy_output(struct wlr_output *output)
     struct memory_output *out = wl_container_of(output, out, base);
     struct memory_backend *backend = wl_container_of(output->backend, backend, base);
     backend->output = NULL;
-    for (unsigned i = 0; i < 2; i++)
+    for (unsigned i = 0; i < 2; i++) {
         if (out->pages[i]) x12_pixels_unref(out->pages[i]);
-    wl_event_source_remove(out->timer);
-    close(out->fd);
+        pixman_region32_fini(&out->stale[i]);
+    }
+    if (out->timer) {
+        wl_event_source_remove(out->timer);
+        close(out->fd);
+    }
     free(out);
 }
 
@@ -160,30 +205,45 @@ struct wlr_backend *x12_virtual_create(struct wl_event_loop *loop)
     return &backend->base;
 }
 
-struct wlr_output *x12_virtual_add(struct wlr_backend *base, int width, int height)
+static struct wlr_output *add_output(struct wlr_backend *base, int width, int height,
+                                     struct x12_parent *parent)
 {
     struct memory_backend *backend = wl_container_of(base, backend, base);
     if (backend->output || width <= 0 || height <= 0) return NULL;
     struct memory_output *out = calloc(1, sizeof(*out));
     if (!out) return NULL;
-    out->fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-    if (out->fd >= 0)
-        out->timer = wl_event_loop_add_fd(backend->loop, out->fd, WL_EVENT_READABLE, next_frame, out);
-    if (!out->timer) {
-        if (out->fd >= 0) close(out->fd);
-        free(out);
-        return NULL;
+    out->parent = parent;
+    if (!parent) {
+        out->fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (out->fd >= 0)
+            out->timer = wl_event_loop_add_fd(backend->loop, out->fd, WL_EVENT_READABLE, next_frame, out);
+        if (!out->timer) {
+            if (out->fd >= 0) close(out->fd);
+            free(out);
+            return NULL;
+        }
     }
+    for (unsigned i = 0; i < 2; ++i) pixman_region32_init(&out->stale[i]);
     struct wlr_output_state initial;
     wlr_output_state_init(&initial);
     wlr_output_state_set_custom_mode(&initial, width, height, 60000);
     wlr_output_state_set_enabled(&initial, true);
     wlr_output_init(&out->base, base, &output_impl, backend->loop, &initial);
     wlr_output_state_finish(&initial);
-    wlr_output_set_name(&out->base, "HEADLESS-1");
+    wlr_output_set_name(&out->base, !parent ? "HEADLESS-1" : parent->wayland ? "WL-1" : "X11-1");
     wlr_output_set_description(&out->base, "X12 virtual display");
     backend->output = &out->base;
     wl_signal_emit_mutable(&base->events.new_output, backend->output);
     if (backend->output) wlr_output_schedule_frame(backend->output);
     return backend->output;
+}
+
+struct wlr_output *x12_virtual_add(struct wlr_backend *backend, int width, int height)
+{
+    return add_output(backend, width, height, NULL);
+}
+
+struct wlr_output *x12_virtual_nested(struct wlr_backend *backend, struct x12_parent *parent)
+{
+    return add_output(backend, parent->width, parent->height, parent);
 }

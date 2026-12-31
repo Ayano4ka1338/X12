@@ -1,6 +1,8 @@
 #ifndef X12_SERVER_H
 #define X12_SERVER_H
 
+#include "../input/cursor.h"
+#include "../output/layout.h"
 #include <sys/types.h>
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
@@ -15,6 +17,7 @@ struct x12_server {
     struct x12_x11 *x11;
     struct wlr_session *session;
     struct x12_fbdev *direct;
+    struct x12_parent *parent;
     const char *cursor_name;
     struct wlr_renderer *renderer;
     struct wlr_allocator *allocator;
@@ -25,25 +28,20 @@ struct x12_server {
     struct wl_listener layer_layout_change;
     struct x12_window *layer_keyboard;
     struct wlr_scene_rect *screen_saver;
-    struct wlr_output_layout *layout;
+    struct x12_layout layout;
     struct wlr_output_manager_v1 *output_manager;
     struct wl_listener layout_changed, test_outputs, apply_outputs;
-    struct wlr_scene_output_layout *scene_layout;
     struct wlr_seat *seat;
     struct wlr_xdg_decoration_manager_v1 *decorations;
     struct wlr_server_decoration_manager *legacy_decorations;
-    struct wlr_cursor *cursor;
+    struct x12_cursor cursor;
     struct wlr_surface *cursor_surface;
-    struct wl_listener cursor_surface_destroy;
-    struct wlr_relative_pointer_manager_v1 *relative_pointer;
-    struct wlr_pointer_constraints_v1 *constraints;
-    struct wlr_pointer_constraint_v1 *constraint;
-    struct wl_listener new_constraint, pointer_focus, constraint_keyboard_focus;
-    struct wl_listener constraint_destroy, constraint_region;
-    struct wlr_input_device *absolute_device;
+    struct wl_list relatives, constraints;
+    struct x12_constraint *constraint;
+    struct wl_listener pointer_focus, constraint_keyboard_focus;
+    const void *absolute_device;
     double absolute_x, absolute_y;
     double capture_scale;
-    struct wlr_xcursor_manager *cursor_manager;
     struct x12_window *focused, *pointer_grab, *keyboard_grab, *pointer_hover;
     unsigned pointer_grab_buttons;
     struct x12_window *interactive_window;
@@ -58,7 +56,7 @@ struct x12_server {
     const char *terminal_socket;
     bool nested_wayland;
     struct wl_listener backend_destroy, new_output, new_toplevel, new_popup, new_input, new_decoration;
-    struct wl_listener motion, absolute, button, axis, frame, request_cursor;
+    struct wl_listener request_cursor;
     struct wl_listener request_selection, request_primary_selection, session_input_active;
 };
 
