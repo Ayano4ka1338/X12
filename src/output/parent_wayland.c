@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include "parent.h"
 #include "damage.h"
+#include "../wayland/presentation.h"
+#include "presentation-client.h"
+#include <time.h>
 #include "xdg-shell-client-protocol.h"
 #include "xdg-decoration-client-protocol.h"
 #include <wayland-client.h>
@@ -37,12 +40,87 @@ struct whost {
     struct zxdg_decoration_manager_v1 *decorations;
     struct zxdg_toplevel_decoration_v1 *decoration;
     struct wl_callback *callback;
+    struct wp_presentation *presentation;
+    struct wl_list feedback;
+    bool monotonic;
     struct page pages[3], *drawing;
     int width, height;
     uint32_t seat_id, source;
     struct { double delta; int steps; uint32_t time; bool active; } axes[2];
     bool configured, closed;
 };
+
+/* Host presentation and wl_surface.frame are independent. In particular,
+ * permission to draw the next frame may arrive before the previous result. */
+struct host_feedback {
+    struct wl_list link;
+    struct wp_presentation_feedback *proxy;
+    struct x12_presentation *timing;
+    uint32_t sequence;
+};
+
+static void free_feedback(struct host_feedback *f)
+{
+    wl_list_remove(&f->link);
+    wp_presentation_feedback_destroy(f->proxy);
+    free(f);
+}
+
+static void sync_output(void *data, struct wp_presentation_feedback *proxy, struct wl_output *out)
+{
+    /* Nested clients bind X12's output, not the host's wl_output. */
+    (void)data; (void)proxy; (void)out;
+}
+
+static void shown(void *data, struct wp_presentation_feedback *proxy, uint32_t hi, uint32_t lo,
+                  uint32_t ns, uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
+{
+    (void)proxy;
+    struct host_feedback *f = data;
+    struct timespec when = {.tv_sec = ((uint64_t)hi << 32) | lo, .tv_nsec = ns};
+    /* The parent's zero-copy flag applies to X12's window, not its clients. */
+    flags &= WP_PRESENTATION_FEEDBACK_KIND_VSYNC | WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK |
+             WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION;
+    x12_presentation_complete(f->timing, f->sequence, &when, refresh,
+                              ((uint64_t)seq_hi << 32) | seq_lo, flags);
+    free_feedback(f);
+}
+
+static void skipped(void *data, struct wp_presentation_feedback *proxy)
+{
+    (void)proxy;
+    struct host_feedback *f = data;
+    x12_presentation_complete(f->timing, f->sequence, NULL, 0, 0, 0);
+    free_feedback(f);
+}
+
+static void host_clock(void *data, struct wp_presentation *presentation, uint32_t clock_id)
+{
+    (void)presentation;
+    struct whost *w = data;
+    w->monotonic = clock_id == CLOCK_MONOTONIC;
+}
+
+static void request_timing(struct x12_parent *p)
+{
+    static const struct wp_presentation_feedback_listener listener = {
+        .sync_output = sync_output, .presented = shown, .discarded = skipped,
+    };
+    struct whost *w = p->transport;
+    if (!p->request_timing || !w->monotonic) return;
+    struct host_feedback *f = calloc(1, sizeof(*f));
+    if (!f) return;
+    f->proxy = wp_presentation_feedback(w->presentation, w->surface);
+    if (!f->proxy) {
+        free(f);
+        return;
+    }
+    f->sequence = p->sequence;
+    f->timing = p->timing;
+    wl_list_insert(&w->feedback, &f->link);
+    wp_presentation_feedback_add_listener(f->proxy, &listener, f);
+    p->host_timing = true;
+}
 
 static bool flush(struct x12_parent *p)
 {
@@ -77,7 +155,7 @@ static void ready(struct x12_parent *p)
     if (w->callback) return;
     for (unsigned i = 0; i < 3; i++)
         if (!w->pages[i].busy) {
-            x12_parent_frame(p);
+            x12_parent_frame(p, true);
             return;
         }
 }
@@ -185,6 +263,7 @@ static bool show(struct x12_parent *p, const uint32_t *pixels, size_t stride, in
         wl_surface_damage(w->surface, boxes[i].x1, boxes[i].y1,
                           boxes[i].x2 - boxes[i].x1, boxes[i].y2 - boxes[i].y1);
     pixman_region32_clear(&page->stale);
+    request_timing(p);
     wl_surface_commit(w->surface);
     return flush(p);
 }
@@ -372,7 +451,11 @@ static void global(void *data, struct wl_registry *registry, uint32_t id,
         w->compositor = wl_registry_bind(registry, id, &wl_compositor_interface, 1);
     else if (!strcmp(name, "wl_shm") && !w->shm)
         w->shm = wl_registry_bind(registry, id, &wl_shm_interface, 1);
-    else if (!strcmp(name, "xdg_wm_base") && !w->wm) {
+    else if (!strcmp(name, "wp_presentation") && !w->presentation) {
+        static const struct wp_presentation_listener listener = {.clock_id = host_clock};
+        w->presentation = wl_registry_bind(registry, id, &wp_presentation_interface, 1);
+        if (w->presentation) wp_presentation_add_listener(w->presentation, &listener, w);
+    } else if (!strcmp(name, "xdg_wm_base") && !w->wm) {
         w->wm = wl_registry_bind(registry, id, &xdg_wm_base_interface, 1);
         xdg_wm_base_add_listener(w->wm, &wm_events, data);
     } else if (!strcmp(name, "zxdg_decoration_manager_v1") && !w->decorations)
@@ -429,6 +512,9 @@ static void decoration_mode(void *data, struct zxdg_toplevel_decoration_v1 *deco
 static void finish(struct x12_parent *p)
 {
     struct whost *w = p->transport;
+    struct host_feedback *f, *tmp;
+    wl_list_for_each_safe(f, tmp, &w->feedback, link) free_feedback(f);
+    if (w->presentation) wp_presentation_destroy(w->presentation);
     if (w->callback) wl_callback_destroy(w->callback);
     if (w->decoration) zxdg_toplevel_decoration_v1_destroy(w->decoration);
     if (w->decorations) zxdg_decoration_manager_v1_destroy(w->decorations);
@@ -455,6 +541,7 @@ bool x12_parent_open_wayland(struct x12_parent *p, struct wl_event_loop *loop)
     static const struct zxdg_toplevel_decoration_v1_listener decorations = {.configure = decoration_mode};
     struct whost *w = calloc(1, sizeof(*w));
     if (!w) return false;
+    wl_list_init(&w->feedback);
     p->transport = w;
     p->close = finish;
     p->present = show;

@@ -18,6 +18,7 @@ struct x12_server {
     struct wlr_session *session;
     struct x12_fbdev *direct;
     struct x12_parent *parent;
+    unsigned presentation_requests;
     const char *cursor_name;
     struct wlr_renderer *renderer;
     struct wlr_allocator *allocator;

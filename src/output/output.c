@@ -12,13 +12,12 @@
 #include "virtual.h"
 #include "scene.h"
 #include <stdlib.h>
-#include <time.h>
 #include <wlr/interfaces/wlr_output.h>
 #include <wlr/backend/session.h>
 #include "../output/parent.h"
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_management_v1.h>
-#include <wlr/types/wlr_presentation_time.h>
+#include "../wayland/presentation.h"
 #include <wlr/util/log.h>
 
 struct x12_output {
@@ -26,6 +25,7 @@ struct x12_output {
     struct wlr_scene_output *scene;
     struct x12_monitor monitor;
     struct x12_sprite sprite;
+    struct x12_presentation timing;
     struct wlr_output_mode *virtual_modes;
     struct wlr_box workarea;
     bool workarea_valid;
@@ -131,13 +131,11 @@ static void frame(struct wl_listener *listener, void *data)
         x12_x11_flush_pixels(output->server->x11);
     if (output->server->screen_saver)
         wlr_scene_node_raise_to_top(&output->server->screen_saver->node);
-    if (x12_scene_commit(output->scene)) {
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        wlr_scene_output_send_frame_done(output->scene, &now);
-        if (output->sprite.visible && output->server->cursor_surface)
-            wlr_surface_send_frame_done(output->server->cursor_surface, &now);
-    }
+    uint32_t previous = output->scene->output->commit_seq;
+    if (x12_scene_commit(output->scene))
+        x12_presentation_frame(&output->timing, output->scene,
+            output->sprite.visible ? output->server->cursor_surface : NULL,
+            output->server->presentation_requests && previous != output->scene->output->commit_seq);
 }
 
 static void request_state(struct wl_listener *listener, void *data)
@@ -268,6 +266,7 @@ static void destroy(struct wl_listener *listener, void *data)
 {
     struct wlr_output *wlr_output = data;
     struct x12_output *output = wl_container_of(listener, output, destroy);
+    x12_presentation_finish(&output->timing);
     x12_layout_detach(&output->monitor);
     x12_sprite_finish(&output->sprite);
     finish_virtual_modes(output, wlr_output);
@@ -331,6 +330,8 @@ static void new_output(struct wl_listener *listener, void *data)
         free(view);
         goto fail;
     }
+    x12_presentation_attach(&view->timing, output);
+    if (server->parent) server->parent->timing = &view->timing;
     x12_layout_attach(&server->layout, &view->monitor, view->scene, server->display);
     view->frame.notify = frame;
     view->request_state.notify = request_state;
@@ -479,7 +480,7 @@ bool x12_output_init(struct x12_server *server)
         return false;
     server->scene = wlr_scene_create();
     if (!server->scene || !x12_layout_init(&server->layout, server->display) ||
-        !wlr_presentation_create(server->display, server->backend))
+        !x12_presentation_init(server))
         return false;
     server->output_manager = wlr_output_manager_v1_create(server->display);
     if (!server->output_manager) return false;

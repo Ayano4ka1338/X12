@@ -87,15 +87,15 @@ static uint64_t now_ns(void)
     return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
 }
 
-void x12_virtual_presented(struct wlr_output *output)
+void x12_virtual_complete(struct wlr_output *output, bool presented)
 {
     struct memory_output *out = wl_container_of(output, out, base);
     if (out->pending) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         struct wlr_output_event_present event = {
-            .commit_seq = out->sequence, .presented = true, .when = &now,
-            .refresh = 1000000000000ULL / out->base.refresh,
+            .commit_seq = out->sequence, .presented = presented, .when = presented ? &now : NULL,
+            .refresh = out->parent ? 0 : 1000000000000ULL / out->base.refresh,
         };
         out->pending = false;
         wlr_output_send_present(&out->base, &event);
@@ -108,7 +108,7 @@ static int next_frame(int fd, uint32_t mask, void *data)
     struct memory_output *out = data;
     uint64_t ticks;
     if (read(fd, &ticks, sizeof(ticks)) != sizeof(ticks)) return 0;
-    x12_virtual_presented(&out->base);
+    x12_virtual_complete(&out->base, true);
     wlr_output_send_frame(&out->base);
     return 0;
 }
@@ -135,6 +135,7 @@ static bool submit(struct wlr_output *output, const struct wlr_output_state *s)
     int rate = modeset ? s->custom_mode.refresh : output->refresh;
     if (rate <= 0) return false;
     if (out->parent) {
+        out->parent->sequence = output->commit_seq + 1;
         if ((s->committed & WLR_OUTPUT_STATE_BUFFER) &&
             !x12_parent_submit(out->parent, s)) return false;
     } else {
@@ -147,8 +148,9 @@ static bool submit(struct wlr_output *output, const struct wlr_output_state *s)
         out->deadline = next;
     }
     if (s->committed & WLR_OUTPUT_STATE_BUFFER) {
+        x12_virtual_complete(output, false);
         out->sequence = output->commit_seq + 1;
-        out->pending = true;
+        out->pending = !out->parent || !out->parent->host_timing;
     }
     return true;
 }

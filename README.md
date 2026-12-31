@@ -119,6 +119,12 @@ pixels to the parent server. Without Present, X12 uses CopyArea and cannot
 guarantee synchronization with scanout. In both sessions the parent controls
 presentation timing. The reported virtual refresh rate is nominal.
 
+X12 implements `wp_presentation` and tracks feedback by surface commit and
+output frame. Nested Wayland sessions request host feedback on demand when
+the parent uses the monotonic clock. Otherwise nested sessions estimate
+presentation time from frame completion and report an unknown refresh
+interval. Headless sessions use the configured virtual frame period.
+
 X12 manages monitor placement, publishes logical geometry through
 `xdg-output` versions 1–3 and positions menus relative to their parent.
 Pointer movement and popup placement use the same monitor boundaries.

@@ -8,7 +8,7 @@ struct wlr_backend;
 struct wlr_output;
 struct x12_parent;
 struct wlr_output *x12_virtual_nested(struct wlr_backend *backend, struct x12_parent *parent);
-void x12_virtual_presented(struct wlr_output *output);
+void x12_virtual_complete(struct wlr_output *output, bool presented);
 
 struct wlr_backend *x12_virtual_create(struct wl_event_loop *loop);
 struct wlr_output *x12_virtual_add(struct wlr_backend *backend, int width, int height);

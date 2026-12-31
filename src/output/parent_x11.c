@@ -174,7 +174,7 @@ static int dispatch(int fd, uint32_t mask, void *data)
     (void)fd;
     struct x12_parent *p = data;
     struct xhost *x = p->transport;
-    bool completed = false;
+    bool completed = false, skipped = false;
     xcb_generic_event_t *event;
     while ((event = xcb_poll_for_event(x->conn))) {
         int type = event->response_type & 127;
@@ -182,7 +182,10 @@ static int dispatch(int fd, uint32_t mask, void *data)
         case XCB_GE_GENERIC: {
             xPresentCompleteNotify *done = (void *)event;
             if (done->extension == x->present_opcode && done->evtype == PresentCompleteNotify &&
-                done->window == x->window && done->serial == x->serial) completed = true;
+                done->window == x->window && done->serial == x->serial) {
+                completed = true;
+                skipped = done->mode == PresentCompleteModeSkip;
+            }
             break;
         }
         case XCB_NO_EXPOSURE:
@@ -231,6 +234,7 @@ static int dispatch(int fd, uint32_t mask, void *data)
             if (x->present_opcode && error->major_code == x->present_opcode) {
                 x->present_opcode = 0;
                 completed = true;
+                skipped = true;
                 x12_parent_repaint(p);
             }
             break;
@@ -242,7 +246,7 @@ static int dispatch(int fd, uint32_t mask, void *data)
         x12_parent_quit(p);
     else if (completed) {
         /* Deliver queued input before composing the next frame. */
-        x12_parent_frame(p);
+        x12_parent_frame(p, !skipped);
     }
     return 0;
 }

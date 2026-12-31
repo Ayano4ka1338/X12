@@ -24,7 +24,9 @@ struct x12_parent {
                     const pixman_region32_t *);
     void (*close)(struct x12_parent *);
     int width, height;
-    bool wayland, waiting;
+    struct x12_presentation *timing;
+    uint32_t sequence;
+    bool wayland, waiting, request_timing, host_timing;
 };
 
 struct x12_pixels *x12_parent_page(int width, int height, int *fd, uint32_t **data);
@@ -35,7 +37,7 @@ void x12_parent_stop(struct x12_server *server);
 bool x12_parent_open_x11(struct x12_parent *parent, struct wl_event_loop *loop);
 bool x12_parent_open_wayland(struct x12_parent *parent, struct wl_event_loop *loop);
 bool x12_parent_submit(struct x12_parent *parent, const struct wlr_output_state *state);
-void x12_parent_frame(struct x12_parent *parent);
+void x12_parent_frame(struct x12_parent *parent, bool presented);
 void x12_parent_resize(struct x12_parent *parent, int width, int height);
 void x12_parent_repaint(struct x12_parent *parent);
 void x12_parent_quit(struct x12_parent *parent);

@@ -86,13 +86,13 @@ void x12_parent_resize(struct x12_parent *parent, int width, int height)
     apply_size(parent);
 }
 
-void x12_parent_frame(struct x12_parent *parent)
+void x12_parent_frame(struct x12_parent *parent, bool presented)
 {
     if (!parent->waiting) return;
     parent->waiting = false;
     struct wlr_output *out = nested(parent)->output;
     if (!out) return;
-    x12_virtual_presented(out);
+    x12_virtual_complete(out, presented);
     apply_size(parent);
     if (!parent->waiting) wlr_output_send_frame(out);
 }
@@ -110,6 +110,8 @@ bool x12_parent_submit(struct x12_parent *parent, const struct wlr_output_state 
     pixman_region32_init_rect(&changed, 0, 0, buffer->width, buffer->height);
     if (state->committed & WLR_OUTPUT_STATE_DAMAGE)
         pixman_region32_intersect(&changed, &changed, &state->damage);
+    parent->request_timing = parent->timing && parent->server->presentation_requests;
+    parent->host_timing = false;
     bool ok = (format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_ARGB8888) &&
         parent->present(parent, data, stride, buffer->width, buffer->height, &changed);
     pixman_region32_fini(&changed);
