@@ -11,7 +11,7 @@
 #include <linux/input-event-codes.h>
 #include <stdlib.h>
 #include <time.h>
-#include <wlr/interfaces/wlr_keyboard.h>
+#include "../input/keyboard.h"
 #include <wlr/interfaces/wlr_output.h>
 #include "../input/pointer.h"
 #include <wlr/types/wlr_buffer.h>
@@ -150,13 +150,7 @@ void x12_parent_scroll(struct x12_parent *parent, uint32_t time, unsigned axis,
 
 static void publish_modifiers(struct wlr_keyboard *kb)
 {
-    struct xkb_state *state = kb->xkb_state;
-    struct wlr_keyboard_modifiers next = {
-        .depressed = xkb_state_serialize_mods(state, XKB_STATE_MODS_DEPRESSED),
-        .latched = xkb_state_serialize_mods(state, XKB_STATE_MODS_LATCHED),
-        .locked = xkb_state_serialize_mods(state, XKB_STATE_MODS_LOCKED),
-        .group = xkb_state_serialize_layout(state, XKB_STATE_LAYOUT_EFFECTIVE),
-    };
+    struct wlr_keyboard_modifiers next = x12_keyboard_modifiers(kb->xkb_state);
     struct wlr_keyboard_modifiers *old = &kb->modifiers;
     if (next.depressed == old->depressed && next.latched == old->latched &&
         next.locked == old->locked && next.group == old->group) return;
@@ -191,13 +185,14 @@ void x12_parent_key(struct x12_parent *parent, uint32_t time, uint32_t key, bool
 
 void x12_parent_keymap(struct x12_parent *parent, struct xkb_keymap *map)
 {
-    if (map && !parent->local_keymap) wlr_keyboard_set_keymap(&nested(parent)->keyboard, map);
+    struct wlr_keyboard *kb = &nested(parent)->keyboard;
+    if (map && !parent->local_keymap && x12_keyboard_map(&kb, 1, map))
+        wl_signal_emit_mutable(&kb->events.modifiers, kb);
 }
 
 void x12_parent_repeat(struct x12_parent *parent, int32_t rate, int32_t delay)
 {
-    if (rate >= 0 && delay >= 0)
-        wlr_keyboard_set_repeat_info(&nested(parent)->keyboard, rate, delay);
+    x12_keyboard_repeat(&nested(parent)->keyboard, rate, delay);
 }
 
 void x12_parent_modifiers(struct x12_parent *parent, uint32_t depressed, uint32_t latched,
@@ -229,14 +224,12 @@ void x12_parent_release(struct x12_parent *parent, bool keyboard)
 
 bool x12_parent_start(struct x12_server *server, bool wayland)
 {
-    static const struct wlr_keyboard_impl keyboard = {.name = "X12 nested keyboard"};
     struct nested *n = calloc(1, sizeof(*n));
     if (!n) return false;
     server->parent = &n->parent;
     n->parent = (struct x12_parent){.server = server, .wayland = wayland,
                                     .width = 1024, .height = 768};
-    wlr_keyboard_init(&n->keyboard, &keyboard, keyboard.name);
-    x12_parent_repeat(server->parent, 25, 600);
+    if (!x12_virtual_keyboard_init(&n->keyboard, "X12 nested keyboard")) return false;
     struct wl_event_loop *loop = wl_display_get_event_loop(server->display);
     if (!(wayland ? x12_parent_open_wayland(server->parent, loop) :
                     x12_parent_open_x11(server->parent, loop))) return false;
@@ -251,7 +244,7 @@ void x12_parent_stop(struct x12_server *server)
     struct nested *n = nested(server->parent);
     if (n->parent.source) wl_event_source_remove(n->parent.source);
     if (n->parent.close) n->parent.close(server->parent);
-    wlr_keyboard_finish(&n->keyboard);
+    x12_virtual_keyboard_finish(&n->keyboard);
     if (n->output) wlr_output_destroy(n->output);
     free(n);
     server->parent = NULL;

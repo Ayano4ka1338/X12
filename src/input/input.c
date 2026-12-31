@@ -2,6 +2,7 @@
 #include "../output/scene.h"
 #include "../core/window.h"
 #include "pointer.h"
+#include "keyboard.h"
 #include <string.h>
 #include "../output/fbdev.h"
 #include "../x11/server.h"
@@ -673,13 +674,6 @@ static void keyboard_destroy(struct wl_listener *listener, void *data)
     free(keyboard);
 }
 
-static bool configure_keyboard(struct x12_keyboard *kb, struct xkb_keymap *map)
-{
-    if (!wlr_keyboard_set_keymap(kb->device, map)) return false;
-    if (kb->server->parent) kb->server->parent->local_keymap = true;
-    return true;
-}
-
 static void new_input(struct wl_listener *listener, void *data)
 {
     struct x12_server *server = wl_container_of(listener, server, new_input);
@@ -712,12 +706,18 @@ static void new_input(struct wl_listener *listener, void *data)
 
     struct wlr_keyboard *wlr_keyboard = wl_container_of(device, wlr_keyboard, base);
     struct xkb_keymap *configured = x12_x11_keymap(server->x11);
-    if (!wlr_keyboard->keymap) {
+    if (configured) {
+        if (!x12_keyboard_map(&wlr_keyboard, 1, configured)) {
+            wlr_log(WLR_ERROR, "Could not apply the XKB keymap to %s", device->name);
+            return;
+        }
+        if (server->parent) server->parent->local_keymap = true;
+    } else if (!wlr_keyboard->keymap) {
         struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
         if (!context)
             return;
         struct xkb_keymap *keymap = xkb_keymap_new_from_names(context, NULL, 0);
-        bool ready = keymap && wlr_keyboard_set_keymap(wlr_keyboard, keymap);
+        bool ready = keymap && x12_keyboard_map(&wlr_keyboard, 1, keymap);
         xkb_keymap_unref(keymap);
         xkb_context_unref(context);
         if (!ready)
@@ -738,9 +738,7 @@ static void new_input(struct wl_listener *listener, void *data)
     wl_signal_add(&wlr_keyboard->events.key, &keyboard->key);
     wl_signal_add(&wlr_keyboard->events.modifiers, &keyboard->modifiers);
     wl_signal_add(&device->events.destroy, &keyboard->destroy);
-    if (!server->parent) wlr_keyboard_set_repeat_info(wlr_keyboard, 25, 600);
-    if (configured && !configure_keyboard(keyboard, configured))
-        wlr_log(WLR_ERROR, "Could not apply the XKB keymap to %s", device->name);
+    if (!server->parent) x12_keyboard_repeat(wlr_keyboard, 25, 600);
     wlr_seat_set_keyboard(server->seat, keyboard->device);
     update_seat_capabilities(server);
     wlr_log(WLR_INFO, "Input keyboard: %s", device->name);
@@ -780,9 +778,16 @@ bool x12_input_set_keymap(struct x12_server *server, struct xkb_keymap *map)
 {
     struct x12_keyboard *kb;
     struct wlr_keyboard *active = server->seat->keyboard_state.keyboard;
-    wl_list_for_each(kb, &server->keyboards, link) {
-        if (!configure_keyboard(kb, map)) return false;
-    }
+    size_t count = wl_list_length(&server->keyboards);
+    if (!count) return true;
+    struct wlr_keyboard **devices = calloc(count, sizeof(*devices));
+    if (!devices) return false;
+    size_t i = 0;
+    wl_list_for_each(kb, &server->keyboards, link) devices[i++] = kb->device;
+    bool ok = x12_keyboard_map(devices, count, map);
+    free(devices);
+    if (!ok) return false;
+    if (server->parent) server->parent->local_keymap = true;
     if (active) {
         wlr_seat_set_keyboard(server->seat, active);
         wlr_seat_keyboard_notify_modifiers(server->seat, &active->modifiers);

@@ -279,6 +279,10 @@ the map covers the first two layouts and two levels per key. X12 accepts
 component-based XKB keymaps from `setxkbmap` via GetKbdByName. Layout
 switching follows the supplied XKB options. New keyboards inherit the map,
 and X11 and Wayland clients on the X12 seat receive the updated layout.
+X12 prepares the XKB state for every keyboard before publishing a new
+map. If preparation fails, all keyboards keep their previous map. The
+devices share a sealed keymap file and retain independent key and lock
+state. X12 owns the virtual keyboards for headless and nested sessions.
 In nested sessions X12 tracks key transitions on a single keyboard. It
 uses the Wayland host's modifier state until a guest selects its own
 keymap. The guest then computes modifiers and layout changes locally.
