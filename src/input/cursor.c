@@ -1,6 +1,7 @@
 #include "../core/geometry.h"
 #include "cursor.h"
 #include "theme.h"
+#include "../wayland/viewport.h"
 #include "../server/server.h"
 #include "../core/pixels.h"
 #include <drm_fourcc.h>
@@ -56,16 +57,13 @@ static struct x12_pixels *sample_image(const uint32_t *src, int sw, int sh,
     struct x12_pixels *dst = x12_pixels_create(w, h);
     if (!dst) return NULL;
     dst->format = DRM_FORMAT_ARGB8888;
+    struct x12_axes axes = x12_buffer_axes(transform);
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
             double u = (x + .5) / w, v = (y + .5) / h;
-            double a = u, b = v;
-            switch (transform & 3) {
-            case WL_OUTPUT_TRANSFORM_90: a = v; b = 1 - u; break;
-            case WL_OUTPUT_TRANSFORM_180: a = 1 - u; b = 1 - v; break;
-            case WL_OUTPUT_TRANSFORM_270: a = 1 - v; b = u; break;
-            }
-            if (transform & WL_OUTPUT_TRANSFORM_FLIPPED) a = 1 - a;
+            double a = axes.swap ? v : u, b = axes.swap ? u : v;
+            if (axes.reverse_x) a = 1 - a;
+            if (axes.reverse_y) b = 1 - b;
             int sx = box->x + a * box->width, sy = box->y + b * box->height;
             if (sx >= 0 && sx < sw && sy >= 0 && sy < sh)
                 dst->data[(size_t)y * w + x] = src[(size_t)sy * sw + sx];
@@ -92,7 +90,7 @@ static void output_image(struct x12_sprite *sprite)
                       width != texture->width || height != texture->height;
         if (texture && (!out || !buffer || sample)) {
             struct wlr_fbox box;
-            wlr_surface_get_buffer_source_box(surface, &box);
+            x12_viewport_source(state, &box);
             /* Bound allocations for untrusted viewport destinations. */
             if (width > 0 && height > 0 && width * height <= 4096 * 4096 &&
                 (uint64_t)texture->width * texture->height <= 4096 * 4096) {

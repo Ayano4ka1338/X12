@@ -5,6 +5,27 @@
 #include <stdbool.h>
 #include <pixman.h>
 #include <wlr/util/box.h>
+#include <wayland-server-protocol.h>
+
+struct x12_axes {
+    bool swap, reverse_x, reverse_y;
+};
+
+/* Map surface axes back to buffer axes, including mirrored quarter turns. */
+static inline struct x12_axes x12_buffer_axes(enum wl_output_transform transform)
+{
+    unsigned rotation = transform & 3;
+    struct x12_axes axes = {
+        .swap = rotation & 1,
+        .reverse_x = rotation == 2 || rotation == 3,
+        .reverse_y = rotation == 1 || rotation == 2,
+    };
+    if (transform & WL_OUTPUT_TRANSFORM_FLIPPED) {
+        if (axes.swap) axes.reverse_y = !axes.reverse_y;
+        else axes.reverse_x = !axes.reverse_x;
+    }
+    return axes;
+}
 
 static inline bool x12_box_empty(const struct wlr_box *b)
 {

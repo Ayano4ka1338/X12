@@ -16,6 +16,14 @@ threads = dependency('threads')
 vulkan = dependency('vulkan', required: false)
 scanner = find_program('wayland-scanner', native: true)
 
+viewport_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/viewporter/viewporter.xml'
+viewport_header = custom_target('viewporter-header',
+  input: viewport_xml, output: 'viewporter-server.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+viewport_code = custom_target('viewporter-code',
+  input: viewport_xml, output: 'viewporter-server.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+
 relative_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/relative-pointer/relative-pointer-unstable-v1.xml'
 relative_header = custom_target('relative-pointer-header',
   input: relative_xml, output: 'relative-pointer-server.h',
@@ -109,6 +117,8 @@ executable('x12',
   'src/output/nvidia.c',
   'src/wayland/xdg.c',
   'src/wayland/pointer.c',
+  'src/wayland/viewport.c',
+  viewport_header, viewport_code,
   relative_header, relative_code, constraints_code,
   'src/wayland/layer.c',
   layer_shell, layer_shell_code,

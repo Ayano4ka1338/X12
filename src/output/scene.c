@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "../core/geometry.h"
 #include "../core/pixels.h"
 #include "compose.h"
 #include "virtual.h"
@@ -124,7 +125,8 @@ static bool set_view(struct x12_layer_image *layer, const struct wlr_scene_buffe
           src.x + src.width <= width && src.y + src.height <= height) ||
         layer->stride / 4 < (size_t)width) return false;
 
-    bool swap = node->transform & 1;
+    struct x12_axes axes = x12_buffer_axes(node->transform);
+    bool swap = axes.swap;
     layer->width = node->dst_width ? node->dst_width : swap ? height : width;
     layer->height = node->dst_height ? node->dst_height : swap ? width : height;
     if (layer->width <= 0 || layer->height <= 0) return false;
@@ -141,19 +143,12 @@ static bool set_view(struct x12_layer_image *layer, const struct wlr_scene_buffe
     layer->buffer_width = width;
     layer->buffer_height = height;
     layer->nearest = exact || node->filter_mode == WLR_SCALE_FILTER_NEAREST;
-    unsigned rotation = node->transform & 3;
-    bool reverse_x = rotation == 2 || rotation == 3;
-    bool reverse_y = rotation == 1 || rotation == 2;
-    if (node->transform & WL_OUTPUT_TRANSFORM_FLIPPED) {
-        if (swap) reverse_y = !reverse_y;
-        else reverse_x = !reverse_x;
-    }
     double dx = src.width / (swap ? layer->height : layer->width);
     double dy = src.height / (swap ? layer->width : layer->height);
-    if (reverse_x) dx = -dx;
-    if (reverse_y) dy = -dy;
-    layer->sx = src.x + (reverse_x ? src.width : 0) + dx * .5;
-    layer->sy = src.y + (reverse_y ? src.height : 0) + dy * .5;
+    if (axes.reverse_x) dx = -dx;
+    if (axes.reverse_y) dy = -dy;
+    layer->sx = src.x + (axes.reverse_x ? src.width : 0) + dx * .5;
+    layer->sy = src.y + (axes.reverse_y ? src.height : 0) + dy * .5;
     if (swap) {
         layer->yx = dx;
         layer->xy = dy;
