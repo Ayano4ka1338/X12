@@ -15,6 +15,11 @@ struct x12_layer_image {
     bool (*map)(struct x12_layer_image *);
     void (*unmap)(struct x12_layer_image *);
     size_t offset;
+    /* Inverse mapping from destination pixel centres to buffer coordinates.
+     * A zero buffer_width selects the unscaled row-copy path. */
+    int buffer_width, buffer_height;
+    double sx, sy, xx, xy, yx, yy;
+    bool nearest;
     int x, y, width, height;
     uint32_t color;
     bool alpha;

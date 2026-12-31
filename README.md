@@ -103,8 +103,9 @@ unless a newer frame is ready. Display refresh and application frame rates
 can differ.
 
 Headless, NVIDIA and fbdev sessions share X12's virtual output, monotonic
-frame clock and two memory buffers. X12 composites unscaled XRGB and
-premultiplied ARGB layers directly, skipping covered and unchanged pixels.
+frame clock and two memory buffers. X12 composites XRGB and premultiplied ARGB layers directly, skipping
+covered and unchanged pixels. It supports cropped, scaled, rotated and
+mirrored client buffers with nearest or bilinear sampling.
 These paths do not require a parent X server. The virtual clock measures
 software frame delivery, not physical scanout.
 
@@ -123,7 +124,7 @@ virtual frames. Moving the cursor repaints its previous and current bounds.
 
 X12 still requires wlroots for the scene tree and its damage events, core
 Wayland objects, XDG shell, seat and output integration, display configuration
-and DRM/KMS. Scaling, transformations and unsupported pixel formats use the
+and DRM/KMS. Output scaling, output transforms and unsupported pixel formats use the
 wlroots renderer. Physical outputs and the fallback renderer use the
 wlroots output cursor API.
 

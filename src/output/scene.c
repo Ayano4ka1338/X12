@@ -114,18 +114,54 @@ static struct x12_layer_image *append(struct frame *frame, int x, int y)
     return &frame->layers[i];
 }
 
-static bool crop(struct x12_layer_image *layer, const struct wlr_fbox *src, int w, int h)
+static bool set_view(struct x12_layer_image *layer, const struct wlr_scene_buffer *node)
 {
-    if (src->width > 0 && src->height > 0) {
-        if (src->x < 0 || src->y < 0 || src->x + src->width > layer->width ||
-            src->y + src->height > layer->height || src->x != (int)src->x ||
-            src->y != (int)src->y || src->width != (int)src->width ||
-            src->height != (int)src->height) return false;
-        layer->offset = (size_t)src->y * (layer->stride / 4) + (size_t)src->x;
-        layer->width = src->width;
-        layer->height = src->height;
+    struct wlr_fbox src = node->src_box;
+    int width = layer->width, height = layer->height;
+    if (src.width == 0 && src.height == 0)
+        src = (struct wlr_fbox){0, 0, width, height};
+    if (!(src.x >= 0 && src.y >= 0 && src.width > 0 && src.height > 0 &&
+          src.x + src.width <= width && src.y + src.height <= height) ||
+        layer->stride / 4 < (size_t)width) return false;
+
+    bool swap = node->transform & 1;
+    layer->width = node->dst_width ? node->dst_width : swap ? height : width;
+    layer->height = node->dst_height ? node->dst_height : swap ? width : height;
+    if (layer->width <= 0 || layer->height <= 0) return false;
+    bool exact = src.x == (int)src.x && src.y == (int)src.y &&
+        src.width == (swap ? layer->height : layer->width) &&
+        src.height == (swap ? layer->width : layer->height);
+    if (exact && node->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
+        layer->offset = (size_t)src.y * (layer->stride / 4) + (size_t)src.x;
+        return true;
     }
-    return (!w || w == layer->width) && (!h || h == layer->height);
+
+    /* Apply the inverse buffer transform to the viewport. The source box
+     * is already expressed in buffer pixels, including the surface scale. */
+    layer->buffer_width = width;
+    layer->buffer_height = height;
+    layer->nearest = exact || node->filter_mode == WLR_SCALE_FILTER_NEAREST;
+    unsigned rotation = node->transform & 3;
+    bool reverse_x = rotation == 2 || rotation == 3;
+    bool reverse_y = rotation == 1 || rotation == 2;
+    if (node->transform & WL_OUTPUT_TRANSFORM_FLIPPED) {
+        if (swap) reverse_y = !reverse_y;
+        else reverse_x = !reverse_x;
+    }
+    double dx = src.width / (swap ? layer->height : layer->width);
+    double dy = src.height / (swap ? layer->width : layer->height);
+    if (reverse_x) dx = -dx;
+    if (reverse_y) dy = -dy;
+    layer->sx = src.x + (reverse_x ? src.width : 0) + dx * .5;
+    layer->sy = src.y + (reverse_y ? src.height : 0) + dy * .5;
+    if (swap) {
+        layer->yx = dx;
+        layer->xy = dy;
+    } else {
+        layer->xx = dx;
+        layer->yy = dy;
+    }
+    return true;
 }
 
 static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, int py)
@@ -151,7 +187,7 @@ static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, in
         } else {
             struct wlr_scene_buffer *b = wl_container_of(node, b, node);
             if (!b->buffer && !b->texture) continue;
-            if (!b->buffer || b->transform != WL_OUTPUT_TRANSFORM_NORMAL || b->opacity != 1)
+            if (!b->buffer || b->opacity != 1)
                 return false;
             struct wlr_buffer *src = source_buffer(b);
             if (!src || src->accessing_data_ptr) return false;
@@ -176,7 +212,7 @@ static bool collect(struct frame *frame, struct wlr_scene_tree *tree, int px, in
             layer->width = src->width;
             layer->height = src->height;
             layer->alpha = format == DRM_FORMAT_ARGB8888;
-            if (!crop(layer, &b->src_box, b->dst_width, b->dst_height)) return false;
+            if (!set_view(layer, b)) return false;
         }
     }
     return true;

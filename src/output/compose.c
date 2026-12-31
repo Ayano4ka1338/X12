@@ -17,6 +17,48 @@ static inline uint32_t over(uint32_t src, uint32_t dst)
                           (attenuate(dst >> 8, inv) << 8));
 }
 
+/* Interpolate premultiplied components in pairs without mixing channels. */
+static inline uint32_t mix(uint32_t a, uint32_t b, unsigned weight)
+{
+    const uint32_t mask = 0x00ff00ffu;
+    unsigned inv = 256 - weight;
+    uint32_t rb = (a & mask) * inv + (b & mask) * weight + 0x00800080u;
+    uint32_t ag = ((a >> 8) & mask) * inv + ((b >> 8) & mask) * weight + 0x00800080u;
+    return ((rb >> 8) & mask) | (ag & (mask << 8));
+}
+
+static inline uint32_t sample(const struct x12_layer_image *layer, double x, double y)
+{
+    int right = layer->buffer_width - 1, bottom = layer->buffer_height - 1;
+    size_t pitch = layer->stride / 4;
+    if (!layer->nearest) {
+        x -= .5;
+        y -= .5;
+    }
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x > right) x = right;
+    if (y > bottom) y = bottom;
+    int ix = x, iy = y;
+    const uint32_t *p = layer->pixels + (size_t)iy * pitch + ix;
+    if (layer->nearest) return *p;
+    unsigned fx = (x - ix) * 256 + .5, fy = (y - iy) * 256 + .5;
+    uint32_t top = fx ? mix(p[0], p[1], fx) : p[0];
+    if (!fy) return top;
+    p += pitch;
+    return mix(top, fx ? mix(p[0], p[1], fx) : p[0], fy);
+}
+
+static void sample_row(const struct x12_layer_image *layer, uint32_t *dst, int x, int y, int n)
+{
+    double sx = layer->sx + y * layer->yx;
+    double sy = layer->sy + y * layer->yy;
+    for (int i = 0; i < n; i++) {
+        uint32_t color = sample(layer, sx + (x + i) * layer->xx, sy + (x + i) * layer->xy);
+        dst[i] = layer->alpha ? over(color, dst[i]) : color;
+    }
+}
+
 static void paint(uint32_t *pixels, size_t stride, const struct x12_layer_image *layer,
                   const pixman_region32_t *region)
 {
@@ -31,6 +73,8 @@ static void paint(uint32_t *pixels, size_t stride, const struct x12_layer_image 
                 memset(dst, 0, (size_t)length * 4);
             } else if (!layer->pixels) {
                 for (int x = 0; x < length; x++) dst[x] = layer->color;
+            } else if (layer->buffer_width) {
+                sample_row(layer, dst, b->x1 - layer->x, y - layer->y, length);
             } else {
                 const uint32_t *src = layer->pixels + layer->offset +
                     (size_t)(y - layer->y) * (layer->stride / 4) + (b->x1 - layer->x);
@@ -56,8 +100,9 @@ bool x12_compose(uint32_t *pixels, size_t stride, int width, int height,
     while (ok && first && pixman_region32_not_empty(&remaining)) {
         struct x12_layer_image *layer = &layers[--first];
         pixman_region32_init(&layer->visible);
+        int row_width = layer->buffer_width ? layer->buffer_width : layer->width;
         if (layer->width <= 0 || layer->height <= 0 ||
-            ((layer->pixels || layer->map) && (layer->stride % 4 || layer->stride / 4 < (size_t)layer->width))) {
+            ((layer->pixels || layer->map) && (layer->stride % 4 || layer->stride / 4 < (size_t)row_width))) {
             ok = false;
             break;
         }
