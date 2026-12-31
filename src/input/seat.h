@@ -5,6 +5,7 @@
 #include <wlr/types/wlr_keyboard.h>
 
 void x12_seat_keyboard_focus(struct wlr_seat *seat, struct wlr_surface *surface);
+void x12_seat_cancel_pointer_grab(struct wlr_seat *seat);
 void x12_seat_pointer_focus(struct wlr_seat *seat, struct wlr_surface *surface, double x, double y);
 
 static inline struct wlr_seat_client *x12_seat_binding(struct wlr_seat *seat, struct wl_client *client)

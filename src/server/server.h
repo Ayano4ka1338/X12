@@ -57,8 +57,7 @@ struct x12_server {
     bool pointer_frame_pending;
     unsigned next_window;
     unsigned output_count;
-    unsigned pointer_count;
-    struct wl_list keyboards, terminals;
+    struct wl_list pointers, keyboards, terminals;
     struct wl_event_source *terminal_timer;
     const char *terminal_socket;
     bool nested_wayland;

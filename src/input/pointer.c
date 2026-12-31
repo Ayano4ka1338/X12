@@ -5,6 +5,18 @@
 #include <time.h>
 #include <wlr/types/wlr_compositor.h>
 
+void x12_seat_cancel_pointer_grab(struct wlr_seat *seat)
+{
+    if (!x12_pointer_grabbed(seat)) return;
+    struct wlr_seat_pointer_state *pointer = &seat->pointer_state;
+    struct wlr_seat_pointer_grab *grab = pointer->grab;
+    /* Restore normal routing before callbacks can re-enter input handling.
+     * The cancel callback may free the grab. */
+    pointer->grab = pointer->default_grab;
+    wl_signal_emit_mutable(&seat->events.pointer_grab_end, grab);
+    if (grab->interface->cancel) grab->interface->cancel(grab);
+}
+
 static void pointer_surface_destroyed(struct wl_listener *listener, void *data)
 {
     (void)data;

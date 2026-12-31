@@ -292,6 +292,14 @@ receive high-resolution wheel units. Older pointers and X11 windows
 accumulate partial wheel steps independently on each axis. A direction
 change discards an unfinished step.
 
+X12 announces seat capabilities as devices connect and disconnect.
+Plugging in an additional keyboard leaves focus and the active keyboard
+unchanged until input arrives. X12 sends updated keymaps and repeat
+settings to Wayland clients when the active device changes. When several
+mice hold the same button, clients see a single press. Releasing or
+disconnecting the last mouse holding it ends the press. X12 cancels
+pointer grabs on session deactivation or loss of the pointer capability.
+
 The XKEYBOARD interface exposes the active keyboard map, modifiers,
 state notifications and per-client detectable repeat. As with core X11,
 the map covers the first two layouts and two levels per key. X12 accepts

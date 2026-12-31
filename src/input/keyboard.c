@@ -57,6 +57,62 @@ void x12_keyboard_repeat(struct wlr_keyboard *kb, int32_t rate, int32_t delay)
     wl_signal_emit_mutable(&kb->events.repeat_info, kb);
 }
 
+/* New bindings read the current keyboard from the seat. Existing ones
+ * need only the properties that changed since their previous device. */
+static void publish_keyboard(struct wlr_seat_keyboard_state *state, bool map, bool repeat)
+{
+    struct wlr_keyboard *kb = state->keyboard;
+    struct wlr_seat_client *client;
+    wl_list_for_each(client, &state->seat->clients, link) {
+        struct wl_resource *res;
+        wl_resource_for_each(res, &client->keyboards) {
+            if (!wl_resource_get_user_data(res)) continue;
+            if (map)
+                wl_keyboard_send_keymap(res, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,
+                                        kb->keymap_fd, kb->keymap_size);
+            if (repeat && wl_resource_get_version(res) >= WL_KEYBOARD_REPEAT_INFO_SINCE_VERSION)
+                wl_keyboard_send_repeat_info(res, kb->repeat_info.rate, kb->repeat_info.delay);
+        }
+    }
+}
+
+static void keymap_changed(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    struct wlr_seat_keyboard_state *state = wl_container_of(listener, state, keyboard_keymap);
+    publish_keyboard(state, true, false);
+}
+
+static void repeat_changed(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    struct wlr_seat_keyboard_state *state = wl_container_of(listener, state, keyboard_repeat_info);
+    publish_keyboard(state, false, true);
+}
+
+void x12_seat_select_keyboard(struct wlr_seat *seat, struct wlr_keyboard *kb)
+{
+    struct wlr_seat_keyboard_state *state = &seat->keyboard_state;
+    struct wlr_keyboard *old = state->keyboard;
+    if (old == kb) return;
+    if (old) {
+        wl_list_remove(&state->keyboard_keymap.link);
+        wl_list_remove(&state->keyboard_repeat_info.link);
+    }
+    state->keyboard = kb;
+    if (!kb) return;
+    state->keyboard_keymap.notify = keymap_changed;
+    state->keyboard_repeat_info.notify = repeat_changed;
+    wl_signal_add(&kb->events.keymap, &state->keyboard_keymap);
+    wl_signal_add(&kb->events.repeat_info, &state->keyboard_repeat_info);
+    bool map = !old || (old->keymap != kb->keymap &&
+        (old->keymap_size != kb->keymap_size ||
+         memcmp(old->keymap_string, kb->keymap_string, kb->keymap_size) != 0));
+    bool repeat = !old || old->repeat_info.rate != kb->repeat_info.rate ||
+        old->repeat_info.delay != kb->repeat_info.delay;
+    if (map || repeat) publish_keyboard(state, map, repeat);
+}
+
 void x12_seat_key(struct wlr_seat *seat, uint32_t time, uint32_t code, uint32_t state)
 {
     struct wlr_seat_keyboard_state *keyboard = &seat->keyboard_state;
