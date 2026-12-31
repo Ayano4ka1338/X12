@@ -216,12 +216,12 @@ static void layer_commit(struct wlr_surface *surface)
     if (!layer)
         return;
     bool was_mapped = layer->window.tree->node.enabled;
-    if (layer->reset_on_unmap || (!wlr_surface_has_buffer(surface) && surface->mapped)) {
+    if (layer->reset_on_unmap || (!surface->buffer && surface->mapped)) {
         wlr_surface_unmap(surface);
         layer->reset_on_unmap = false;
         return;
     }
-    if (wlr_surface_has_buffer(surface) && layer->configured)
+    if (surface->buffer && layer->configured)
         wlr_surface_map(surface);
     int width = surface->mapped ? surface->current.width : 0;
     int height = surface->mapped ? surface->current.height : 0;
@@ -482,7 +482,7 @@ static void get_layer_surface(struct wl_client *client, struct wl_resource *shel
         wl_resource_post_error(shell, ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER, "invalid layer");
         return;
     }
-    if (wlr_surface_has_buffer(surface) ||
+    if (surface->buffer ||
         ((surface->pending.committed & WLR_SURFACE_STATE_BUFFER) && surface->pending.buffer)) {
         wl_resource_post_error(shell, ZWLR_LAYER_SHELL_V1_ERROR_ALREADY_CONSTRUCTED,
                                "surface already has a buffer");

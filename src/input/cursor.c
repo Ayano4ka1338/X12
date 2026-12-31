@@ -84,7 +84,7 @@ static void output_image(struct x12_sprite *sprite)
     double scale = sprite->scene->output->scale;
     if (surface && surface->buffer) {
         const struct wlr_surface_state *state = &surface->current;
-        struct wlr_texture *texture = wlr_surface_get_texture(surface);
+        struct wlr_texture *texture = surface->buffer->texture;
         buffer = surface->buffer->source;
         double width = state->width * scale, height = state->height * scale;
         bool sample = state->viewport.has_src || state->transform || !texture ||

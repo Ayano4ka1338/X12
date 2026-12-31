@@ -253,7 +253,7 @@ static void move_pointer(struct x12_server *server, const void *device,
          * Cursor hiding also occurs during typing. Keep the local position
          * in sync without dispatching a second motion to the child. */
         bool captured = nested && !server->cursor_name &&
-            (!server->cursor_surface || !wlr_surface_has_buffer(server->cursor_surface));
+            (!server->cursor_surface || !server->cursor_surface->buffer);
         bool locked = x12_pointer_locked(server);
         if (captured || locked) {
             /* Locked clients may read either pair. Keep both in device counts. */

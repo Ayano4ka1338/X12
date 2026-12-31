@@ -136,8 +136,11 @@ protocols. Disabling an output remains unsupported.
 
 X12 handles `xdg-decoration` and KDE server decoration requests. It selects
 server frames for XDG windows managed through the X11 window manager and
-client frames otherwise. Window content and nested menus have separate
-origins so shadows do not displace submenus.
+client frames otherwise. X12 computes window bounds from committed, mapped
+subsurfaces and clips the client geometry to those bounds. Window content
+and nested menus have separate origins so shadows do not displace submenus.
+Only pointer presses on the toplevel or its mapped subsurfaces can start a
+client-requested move or resize.
 X12 tracks changes per buffer and composites the software cursor on native
 virtual frames. Moving the cursor repaints its previous and current bounds.
 

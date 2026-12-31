@@ -139,7 +139,7 @@ static void get_decoration(struct wl_client *client, struct wl_resource *manager
                                "duplicate decoration");
         return;
     }
-    if (wlr_surface_has_buffer(surface) || (surface->pending.committed & WLR_SURFACE_STATE_BUFFER)) {
+    if (surface->buffer || (surface->pending.committed & WLR_SURFACE_STATE_BUFFER)) {
         wl_resource_post_error(res, ZXDG_TOPLEVEL_DECORATION_V1_ERROR_UNCONFIGURED_BUFFER,
                                "toplevel already has a buffer");
         return;

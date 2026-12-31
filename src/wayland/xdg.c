@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wlr/types/wlr_xdg_shell.h>
+#include <wlr/types/wlr_subcompositor.h>
 #include "../input/seat.h"
 #include <wlr/util/edges.h>
 #include <wlr/util/box.h>
@@ -36,6 +37,66 @@ struct x12_xdg_scene {
     struct wlr_scene_tree *tree, *content;
     struct wl_listener destroy, commit, reposition, layout, popup_destroy, unmap;
 };
+
+static int scene_int(int64_t value)
+{
+    return value < INT32_MIN ? INT32_MIN : value > INT32_MAX ? INT32_MAX : value;
+}
+
+struct surface_bounds {
+    int64_t left, top, right, bottom;
+};
+
+/* Walk only committed subsurfaces. XDG popups have their own geometry and
+ * cannot authorize a move or resize of their parent. A focus lookup stops
+ * as soon as it finds the target, without computing the bounding box. */
+static bool walk_surfaces(struct wlr_surface *surface, int64_t x, int64_t y,
+                          struct surface_bounds *bounds, struct wlr_surface *target)
+{
+    if (surface == target) return true;
+    if (bounds) {
+        int64_t right = x + surface->current.width, bottom = y + surface->current.height;
+        if (x < bounds->left) bounds->left = x;
+        if (y < bounds->top) bounds->top = y;
+        if (right > bounds->right) bounds->right = right;
+        if (bottom > bounds->bottom) bounds->bottom = bottom;
+    }
+
+    struct wl_list *layers[] = {&surface->current.subsurfaces_below,
+                                &surface->current.subsurfaces_above};
+    for (int i = 0; i < 2; i++) {
+        struct wlr_subsurface *child;
+        wl_list_for_each(child, layers[i], current.link) {
+            if (!child->surface->mapped) continue;
+            if (walk_surfaces(child->surface, x + child->current.x, y + child->current.y,
+                              bounds, target)) return true;
+        }
+    }
+    return false;
+}
+
+static struct wlr_box window_geometry(const struct wlr_xdg_surface *xdg)
+{
+    struct surface_bounds b = {0};
+    walk_surfaces(xdg->surface, 0, 0, &b, NULL);
+
+    /* Intersect before narrowing. Nested offsets may extend beyond the
+     * coordinate range, and the scene uses the negative of the origin. */
+    const struct wlr_box *requested = &xdg->current.geometry;
+    if (!x12_box_empty(requested)) {
+        int64_t right = (int64_t)requested->x + requested->width;
+        int64_t bottom = (int64_t)requested->y + requested->height;
+        if (b.left < requested->x) b.left = requested->x;
+        if (b.top < requested->y) b.top = requested->y;
+        if (b.right > right) b.right = right;
+        if (b.bottom > bottom) b.bottom = bottom;
+    }
+    if (b.left < -INT32_MAX) b.left = -INT32_MAX;
+    if (b.top < -INT32_MAX) b.top = -INT32_MAX;
+    int64_t width = b.right - b.left, height = b.bottom - b.top;
+    if (width <= 0 || height <= 0) return (struct wlr_box){0};
+    return (struct wlr_box){b.left, b.top, scene_int(width), scene_int(height)};
+}
 
 /* Size and state changes share the serial of the next xdg_surface.configure. */
 static uint32_t schedule_size(struct wlr_xdg_toplevel *xdg, int width, int height)
@@ -133,8 +194,8 @@ static struct wlr_box position_popup(const struct wlr_xdg_positioner_rules *rule
         box.width = width;
         box.height = height;
     }
-    box.x = x < INT32_MIN ? INT32_MIN : x > INT32_MAX ? INT32_MAX : x;
-    box.y = y < INT32_MIN ? INT32_MIN : y > INT32_MAX ? INT32_MAX : y;
+    box.x = scene_int(x);
+    box.y = scene_int(y);
     x12_fit_popup(&box, bounds);
     return box;
 }
@@ -196,8 +257,7 @@ static void scene_commit(struct wl_listener *listener, void *data)
     struct wlr_xdg_surface *xdg = scene->surface;
     /* Child popups use the parent window's geometry origin. Shadows and
      * other content outside that geometry offset only the surface tree. */
-    struct wlr_box geometry;
-    wlr_xdg_surface_get_geometry(xdg, &geometry);
+    struct wlr_box geometry = window_geometry(xdg);
     wlr_scene_node_set_position(&scene->content->node, -geometry.x, -geometry.y);
     if (xdg->role == WLR_XDG_SURFACE_ROLE_POPUP) {
         const struct wlr_box *pos = &xdg->popup->current.geometry;
@@ -288,8 +348,7 @@ static bool begin_interactive(struct x12_window *window, uint32_t edges)
         view->xdg->requested.fullscreen || view->xdg->requested.maximized)
         return false;
 
-    struct wlr_box geometry;
-    wlr_xdg_surface_get_geometry(view->xdg->base, &geometry);
+    struct wlr_box geometry = window_geometry(view->xdg->base);
     struct wlr_scene_node *node = &window->tree->node;
     int x = 0, y = 0;
     x12_scene_origin(node, &x, &y);
@@ -308,7 +367,7 @@ static bool begin_interactive(struct x12_window *window, uint32_t edges)
     return true;
 }
 
-static int clamp_size(int size, int minimum, int maximum)
+static int clamp_size(int64_t size, int minimum, int maximum)
 {
     if (minimum < 1)
         minimum = 1;
@@ -316,7 +375,7 @@ static int clamp_size(int size, int minimum, int maximum)
         return minimum;
     if (maximum >= minimum && size > maximum)
         return maximum;
-    return size;
+    return scene_int(size);
 }
 
 static void update_interactive(struct x12_window *window)
@@ -333,7 +392,7 @@ static void update_interactive(struct x12_window *window)
         return;
     }
 
-    int width = geometry.width, height = geometry.height;
+    int64_t width = geometry.width, height = geometry.height;
     if (view->resize_edges & WLR_EDGE_LEFT)
         width -= dx;
     else if (view->resize_edges & WLR_EDGE_RIGHT)
@@ -388,7 +447,7 @@ static void start_client_interactive(struct x12_toplevel *view,
     if (client->seat != seat || x12_pointer_grabbed(seat) || !focus ||
         seat->pointer_state.focused_client != client || seat->pointer_state.button_count != 1 ||
         seat->pointer_state.grab_serial != serial ||
-        wlr_surface_get_root_surface(focus) != view->window.surface)
+        !walk_surfaces(view->window.surface, 0, 0, NULL, focus))
         return;
 
     x12_window_begin_interactive(&view->window, edges, seat->pointer_state.grab_button);
@@ -413,8 +472,7 @@ static void map(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_toplevel *view = wl_container_of(listener, view, map);
-    struct wlr_box geometry;
-    wlr_xdg_surface_get_geometry(view->xdg->base, &geometry);
+    struct wlr_box geometry = window_geometry(view->xdg->base);
     bool bridged = x12_x11_bridge_window(view->window.server->x11, &view->window,
         geometry.width, geometry.height, view->xdg->title, view->xdg->app_id,
         x12_server_decorated(view->xdg));
@@ -430,13 +488,16 @@ static void update_bridge_surface(struct x12_toplevel *view, bool fit)
     struct x12_xdg_scene *scene = view->xdg->base->data;
     if (!scene)
         return;
-    struct wlr_box geometry;
-    wlr_xdg_surface_get_geometry(view->xdg->base, &geometry);
+    if (!fit) {
+        wlr_scene_subsurface_tree_set_clip(&scene->content->node, NULL);
+        return;
+    }
+    struct wlr_box geometry = window_geometry(view->xdg->base);
     struct wlr_box clip = {
-        .width = view->bridge_width + (geometry.x > 0 ? geometry.x : 0),
-        .height = view->bridge_height + (geometry.y > 0 ? geometry.y : 0),
+        .width = scene_int((int64_t)view->bridge_width + (geometry.x > 0 ? geometry.x : 0)),
+        .height = scene_int((int64_t)view->bridge_height + (geometry.y > 0 ? geometry.y : 0)),
     };
-    wlr_scene_subsurface_tree_set_clip(&scene->content->node, fit ? &clip : NULL);
+    wlr_scene_subsurface_tree_set_clip(&scene->content->node, &clip);
 }
 
 static int fit_bridge_frame(void *data)
@@ -458,8 +519,7 @@ static int fit_bridge_frame(void *data)
         return 0;
 
     view->bridge_serial = 0;
-    struct wlr_box geometry;
-    wlr_xdg_surface_get_geometry(view->xdg->base, &geometry);
+    struct wlr_box geometry = window_geometry(view->xdg->base);
     if (geometry.width <= 0 || geometry.height <= 0 ||
         (geometry.width == view->bridge_width && geometry.height == view->bridge_height)) {
         update_bridge_surface(view, false);
@@ -603,14 +663,13 @@ static void commit(struct wl_listener *listener, void *data)
         wlr_scene_node_set_position(node, view->normal_x, view->normal_y);
     } else if (view->resize_edges) {
         /* Position left/top edges using the size the client actually committed. */
-        struct wlr_box geometry;
-        wlr_xdg_surface_get_geometry(xdg->base, &geometry);
+        struct wlr_box geometry = window_geometry(xdg->base);
         struct wlr_box initial = view->grab_geometry;
         int x = initial.x, y = initial.y;
         if (view->resize_edges & WLR_EDGE_LEFT)
-            x += initial.width - geometry.width;
+            x = scene_int((int64_t)x + initial.width - geometry.width);
         if (view->resize_edges & WLR_EDGE_TOP)
-            y += initial.height - geometry.height;
+            y = scene_int((int64_t)y + initial.height - geometry.height);
         wlr_scene_node_set_position(node, x, y);
         if (view->window.server->interactive_window != &view->window &&
             (int32_t)(xdg->base->current.configure_serial - view->resize_serial) >= 0) {
