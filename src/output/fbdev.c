@@ -3,6 +3,7 @@
 #include "damage.h"
 #include "nvidia.h"
 #include "virtual.h"
+#include "modes.h"
 #include "../server/server.h"
 #include <drm_fourcc.h>
 #include <fcntl.h>
@@ -359,14 +360,7 @@ const struct x12_modes *x12_fbdev_modes(struct x12_fbdev *fbdev)
 static bool commit_mode(struct x12_fbdev *fbdev)
 {
     struct x12_mode mode = fbdev->modes.items[fbdev->modes.current];
-    struct wlr_output_state state;
-    wlr_output_state_init(&state);
-    wlr_output_state_set_custom_mode(&state, mode.width, mode.height, mode.refresh);
-    bool ok = wlr_output_commit_state(fbdev->output, &state);
-    wlr_output_state_finish(&state);
-    if (ok)
-        x12_output_repaint(fbdev->output);
-    return ok;
+    return x12_commit_timing(fbdev->output, mode);
 }
 
 bool x12_fbdev_set_mode(struct x12_fbdev *fbdev, struct x12_mode mode)

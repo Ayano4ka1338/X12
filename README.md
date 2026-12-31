@@ -137,7 +137,9 @@ X12 implements `zwlr_output_manager_v1` versions 1–4. Display settings
 clients can test a configuration before applying it. Changing a mode through
 RandR updates Wayland clients and invalidates outstanding configurations.
 The virtual output advertises the same resolutions and refresh rates to both
-protocols. Disabling an output remains unsupported.
+protocols. Headless sessions also accept custom Wayland modes. A zero
+refresh request keeps the current refresh rate. RandR lists the custom
+mode while it is active. Disabling an output remains unsupported.
 
 X12 handles `xdg-decoration` and KDE server decoration requests. It selects
 server frames for XDG windows managed through the X11 window manager and

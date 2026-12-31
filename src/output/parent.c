@@ -5,6 +5,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "virtual.h"
+#include "modes.h"
 #include "../server/server.h"
 #include <drm_fourcc.h>
 #include <linux/input-event-codes.h>
@@ -70,13 +71,8 @@ static void apply_size(struct x12_parent *parent)
     struct wlr_output *out = nested(parent)->output;
     if (!out || parent->waiting ||
         (out->width == parent->width && out->height == parent->height)) return;
-    struct wlr_output_state state;
-    wlr_output_state_init(&state);
-    wlr_output_state_set_custom_mode(&state, parent->width, parent->height, out->refresh);
-    bool ok = wlr_output_commit_state(out, &state);
-    wlr_output_state_finish(&state);
-    if (ok) x12_output_repaint(out);
-    else x12_parent_quit(parent);
+    struct x12_mode mode = {parent->width, parent->height, out->refresh};
+    if (!x12_commit_timing(out, mode)) x12_parent_quit(parent);
 }
 
 void x12_parent_resize(struct x12_parent *parent, int width, int height)

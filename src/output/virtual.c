@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "virtual.h"
+#include "modes.h"
 #include "parent.h"
 #include <stdlib.h>
 #include "../core/pixels.h"
@@ -247,8 +248,9 @@ static struct wlr_output *add_output(struct wlr_backend *base, int width, int he
     for (unsigned i = 0; i < 2; ++i) pixman_region32_init(&out->stale[i]);
     struct wlr_output_state initial;
     wlr_output_state_init(&initial);
-    wlr_output_state_set_custom_mode(&initial, width, height, 60000);
-    wlr_output_state_set_enabled(&initial, true);
+    x12_mode_state(&initial, NULL, (struct x12_mode){width, height, 60000});
+    initial.committed |= WLR_OUTPUT_STATE_ENABLED;
+    initial.enabled = true;
     wlr_output_init(&out->base, base, &output_impl, backend->loop, &initial);
     wlr_output_state_finish(&initial);
     wlr_output_set_name(&out->base, !parent ? "HEADLESS-1" : parent->wayland ? "WL-1" : "X11-1");

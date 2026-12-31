@@ -34,6 +34,14 @@ static inline unsigned x12_mode_add(struct x12_modes *modes, struct x12_mode mod
 }
 
 struct x12_server;
+struct wlr_output;
+struct wlr_output_state;
+struct wlr_output_mode;
+
+void x12_mode_state(struct wlr_output_state *state, struct wlr_output_mode *fixed,
+                    struct x12_mode timing);
+bool x12_commit_timing(struct wlr_output *output, struct x12_mode timing);
+
 void x12_output_modes(struct x12_server *server, struct x12_modes *modes);
 bool x12_output_set_mode(struct x12_server *server, struct x12_mode mode);
 

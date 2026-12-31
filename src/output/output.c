@@ -319,6 +319,39 @@ static void destroy(struct wl_listener *listener, void *data)
     free(output);
 }
 
+/* Keep connector modes by identity. Memory outputs use explicit timings,
+ * even when a client selected an advertised mode. */
+void x12_mode_state(struct wlr_output_state *state, struct wlr_output_mode *fixed,
+                    struct x12_mode timing)
+{
+    state->committed |= WLR_OUTPUT_STATE_MODE;
+    state->allow_reconfiguration = true;
+    state->mode_type = fixed ? WLR_OUTPUT_STATE_MODE_FIXED : WLR_OUTPUT_STATE_MODE_CUSTOM;
+    state->mode = fixed;
+    if (!fixed) {
+        state->custom_mode.width = timing.width;
+        state->custom_mode.height = timing.height;
+        state->custom_mode.refresh = timing.refresh;
+    }
+}
+
+static bool commit_mode(struct wlr_output *out, struct wlr_output_mode *fixed,
+                        struct x12_mode timing)
+{
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    x12_mode_state(&state, fixed, timing);
+    bool ok = wlr_output_commit_state(out, &state);
+    wlr_output_state_finish(&state);
+    if (ok) x12_output_repaint(out);
+    return ok;
+}
+
+bool x12_commit_timing(struct wlr_output *out, struct x12_mode timing)
+{
+    return commit_mode(out, NULL, timing);
+}
+
 static void new_output(struct wl_listener *listener, void *data)
 {
     struct x12_server *server = wl_container_of(listener, server, new_output);
@@ -328,21 +361,23 @@ static void new_output(struct wl_listener *listener, void *data)
 
     struct wlr_output_state state;
     wlr_output_state_init(&state);
-    wlr_output_state_set_enabled(&state, true);
+    state.committed |= WLR_OUTPUT_STATE_ENABLED;
+    state.allow_reconfiguration = true;
+    state.enabled = true;
     struct wlr_output_mode *mode = NULL, *candidate;
     wl_list_for_each(candidate, &output->modes, link) {
         if (!mode || candidate->preferred) mode = candidate;
         if (candidate->preferred) break;
     }
     if (mode)
-        wlr_output_state_set_mode(&state, mode);
+        x12_mode_state(&state, mode, (struct x12_mode){0});
     bool enabled = wlr_output_commit_state(output, &state);
     if (!enabled && server->session && mode) {
         struct wlr_output_mode *fallback;
         wl_list_for_each(fallback, &output->modes, link) {
             if (fallback == mode)
                 continue;
-            wlr_output_state_set_mode(&state, fallback);
+            x12_mode_state(&state, fallback, (struct x12_mode){0});
             if (wlr_output_commit_state(output, &state)) {
                 enabled = true;
                 break;
@@ -397,14 +432,58 @@ fail:
     wlr_log(WLR_ERROR, "Could not initialize output %s", output->name);
 }
 
-bool x12_configure_outputs(struct x12_server *server, struct x12_head_state *heads,
+/* Build the backend delta without modifying the client's proposed layout.
+ * A zero refresh on headless means keep the current frame cadence. */
+static bool plan_head(const struct x12_head_state *head, struct wlr_output_state *state)
+{
+    struct wlr_output *out = head->output;
+    struct wlr_output_mode *fixed = head->mode;
+    struct x12_mode timing = head->custom;
+    if (x12_is_virtual(out)) {
+        if (fixed) {
+            timing = (struct x12_mode){fixed->width, fixed->height, fixed->refresh};
+            fixed = NULL;
+        }
+        if (!timing.refresh) timing.refresh = out->refresh;
+    }
+    if (fixed) {
+        if (fixed != out->current_mode) x12_mode_state(state, fixed, timing);
+    } else {
+        if (!timing.width || !timing.height || timing.width > 16384 || timing.height > 16384 ||
+            (uint64_t)timing.width * timing.height > 64 * 1024 * 1024 ||
+            timing.refresh > 1000000) return false;
+        if (out->current_mode || !x12_mode_equal(timing,
+                (struct x12_mode){out->width, out->height, out->refresh}))
+            x12_mode_state(state, NULL, timing);
+    }
+    if (!out->enabled) {
+        state->committed |= WLR_OUTPUT_STATE_ENABLED;
+        state->allow_reconfiguration = true;
+        state->enabled = true;
+    }
+    if (head->scale != out->scale) {
+        state->committed |= WLR_OUTPUT_STATE_SCALE;
+        state->scale = head->scale;
+    }
+    if (head->transform != out->transform) {
+        state->committed |= WLR_OUTPUT_STATE_TRANSFORM;
+        state->transform = head->transform;
+    }
+    if (head->adaptive != (out->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED)) {
+        state->committed |= WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED;
+        state->adaptive_sync_enabled = head->adaptive;
+    }
+    return true;
+}
+
+bool x12_configure_outputs(struct x12_server *server, const struct x12_head_state *heads,
                            size_t count, bool apply)
 {
     if ((server->session && !server->session->active) || !count ||
         count != (size_t)wl_list_length(&server->layout.outputs)) return false;
 
     for (size_t i = 0; i < count; i++) {
-        struct x12_head_state *s = &heads[i];
+        const struct x12_head_state *s = &heads[i];
         struct wlr_output *out = s->output;
         /* Leave room for scaled dimensions and differences between origins. */
         if (s->x < INT32_MIN / 4 || s->x > INT32_MAX / 4 ||
@@ -421,50 +500,29 @@ bool x12_configure_outputs(struct x12_server *server, struct x12_head_state *hea
                 s->mode->refresh == (out->refresh > 0 ? out->refresh : 60000);
             return !apply || current || x12_output_set_mode(server, mode);
         }
-        struct x12_output *view = out->data;
-        if (view && view->virtual_modes) {
-            if (!s->mode) return false;
-            s->custom = (struct x12_mode){s->mode->width, s->mode->height, s->mode->refresh};
-            s->mode = NULL;
-        }
-        if (!s->mode && (!s->custom.width || !s->custom.height ||
-            s->custom.width > 16384 || s->custom.height > 16384 ||
-            (uint64_t)s->custom.width * s->custom.height > 64 * 1024 * 1024 ||
-            s->custom.refresh > 1000000)) return false;
     }
 
     struct wlr_backend_output_state *states = calloc(count, sizeof(*states));
     if (!states) return false;
-    for (size_t i = 0; i < count; i++) {
-        struct x12_head_state *s = &heads[i];
-        struct wlr_output *out = s->output;
-        states[i].output = out;
-        struct wlr_output_state *state = &states[i].base;
-        wlr_output_state_init(state);
-        if (!out->enabled) wlr_output_state_set_enabled(state, true);
-        if (s->mode) {
-            if (s->mode != out->current_mode) wlr_output_state_set_mode(state, s->mode);
-        } else if (out->width != (int)s->custom.width || out->height != (int)s->custom.height ||
-                   out->refresh != (int)s->custom.refresh || out->current_mode) {
-            wlr_output_state_set_custom_mode(state, s->custom.width, s->custom.height,
-                                             s->custom.refresh);
-        }
-        if (s->scale != out->scale) wlr_output_state_set_scale(state, s->scale);
-        if (s->transform != out->transform) wlr_output_state_set_transform(state, s->transform);
-        if (s->adaptive != (out->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED))
-            wlr_output_state_set_adaptive_sync_enabled(state, s->adaptive);
+    bool ok = true;
+    size_t prepared = 0;
+    while (prepared < count && ok) {
+        size_t i = prepared++;
+        states[i].output = heads[i].output;
+        wlr_output_state_init(&states[i].base);
+        ok = plan_head(&heads[i], &states[i].base);
     }
-    bool ok = wlr_backend_test(server->backend, states, count);
+    if (ok) ok = wlr_backend_test(server->backend, states, count);
     if (ok && apply) {
         server->layout.configuring = true;
         ok = wlr_backend_commit(server->backend, states, count);
         server->layout.configuring = false;
     }
-    for (size_t i = 0; i < count; i++) wlr_output_state_finish(&states[i].base);
+    for (size_t i = 0; i < prepared; i++) wlr_output_state_finish(&states[i].base);
     free(states);
     if (ok && apply) {
         for (size_t i = 0; i < count; i++) {
-            struct x12_head_state *s = &heads[i];
+            const struct x12_head_state *s = &heads[i];
             struct x12_monitor *m = x12_layout_get(&server->layout, s->output);
             m->automatic = false;
             m->x = s->x;
@@ -513,23 +571,11 @@ bool x12_output_set_mode(struct x12_server *server, struct x12_mode mode)
     if (server->direct)
         return x12_fbdev_set_mode(server->direct, mode);
 
-    struct wlr_output_state state;
-    wlr_output_state_init(&state);
-    if (x12_is_virtual(output)) {
-        wlr_output_state_set_custom_mode(&state, mode.width, mode.height, mode.refresh);
-    } else {
-        struct wlr_output_mode *candidate;
-        wl_list_for_each(candidate, &output->modes, link) {
-            struct x12_mode native = {candidate->width, candidate->height, candidate->refresh};
-            if (x12_mode_equal(mode, native)) {
-                wlr_output_state_set_mode(&state, candidate);
-                break;
-            }
-        }
+    if (x12_is_virtual(output)) return x12_commit_timing(output, mode);
+    struct wlr_output_mode *candidate;
+    wl_list_for_each(candidate, &output->modes, link) {
+        struct x12_mode native = {candidate->width, candidate->height, candidate->refresh};
+        if (x12_mode_equal(mode, native)) return commit_mode(output, candidate, mode);
     }
-    bool ok = (state.committed & WLR_OUTPUT_STATE_MODE) && wlr_output_commit_state(output, &state);
-    wlr_output_state_finish(&state);
-    if (ok)
-        x12_output_repaint(output);
-    return ok;
+    return false;
 }

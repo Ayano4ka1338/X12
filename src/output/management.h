@@ -17,7 +17,7 @@ struct x12_head_state {
 };
 
 bool x12_management_init(struct x12_server *server);
-bool x12_configure_outputs(struct x12_server *server, struct x12_head_state *heads,
+bool x12_configure_outputs(struct x12_server *server, const struct x12_head_state *heads,
                            size_t count, bool apply);
 
 #endif

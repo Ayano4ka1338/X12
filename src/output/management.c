@@ -156,14 +156,17 @@ static struct wl_resource *add_mode(struct head *head, struct wlr_output_mode *f
 
 static void send_current_mode(struct head *head)
 {
-    struct mode *mode, *tmp;
+    struct mode *mode, *previous = NULL;
     struct wl_resource *current = NULL;
-    wl_list_for_each_safe(mode, tmp, &head->modes, link) {
-        if (!mode->fixed) retire_mode(mode, true);
+    wl_list_for_each(mode, &head->modes, link) {
+        if (!mode->fixed) previous = mode;
         else if (mode->fixed == head->state.mode) current = mode->resource;
     }
+    /* Allocate before retiring the old custom mode. On v1/v2 its server
+     * ID could otherwise be reused in the same batch of events. */
     if (!current) current = add_mode(head, head->state.mode);
     if (current) zwlr_output_head_v1_send_current_mode(head->resource, current);
+    if (previous) retire_mode(previous, true);
 }
 
 static bool update_head(struct head *head, struct x12_monitor *monitor, bool initial)
