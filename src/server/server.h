@@ -2,6 +2,7 @@
 #define X12_SERVER_H
 
 #include "../input/cursor.h"
+#include "../input/scroll.h"
 #include "../wayland/selection.h"
 #include "../output/layout.h"
 #include <sys/types.h>
@@ -50,7 +51,9 @@ struct x12_server {
     struct x12_window *interactive_window;
     uint32_t interactive_button;
     double pointer_grab_x, pointer_grab_y;
-    double scroll_remainder[2];
+    struct x12_scroll scroll[2];
+    struct x12_wheel legacy_wheel[2];
+    unsigned axis_sources;
     unsigned next_window;
     unsigned output_count;
     unsigned pointer_count;

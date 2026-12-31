@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "export.h"
+#include "pointer-constraints-client.h"
 #include "../server/server.h"
 #include "../core/i3_ipc.h"
 #include "../x11/server.h"
@@ -57,6 +58,9 @@ struct x12_export {
     struct zwlr_data_control_device_v1 *device;
     char marker[64];
     struct wl_pointer *pointer;
+    struct zwp_pointer_constraints_v1 *constraints;
+    struct zwp_confined_pointer_v1 *confinement;
+    struct export_view *confined_view;
     struct wl_keyboard *keyboard;
     struct wl_list views, retired_buffers;
     bool update_scheduled;
@@ -64,6 +68,8 @@ struct x12_export {
     double x, y;
     uint32_t mods;
     unsigned buttons;
+    struct x12_scroll scroll[2];
+    struct x12_axis_frame axes[2];
 };
 
 struct export_view {
@@ -234,6 +240,8 @@ static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t seria
 {
     (void)pointer; (void)serial;
     struct x12_export *bridge = data;
+    memset(bridge->scroll, 0, sizeof(bridge->scroll));
+    memset(bridge->axes, 0, sizeof(bridge->axes));
     bridge->pointer_view = wl_surface_get_user_data(surface);
     bridge->x = wl_fixed_to_double(x); bridge->y = wl_fixed_to_double(y);
     input(bridge, bridge->pointer_view, X12_POINTER_ENTER, 0, 0, false);
@@ -265,18 +273,71 @@ static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t seri
     }
     input(bridge, bridge->pointer_view, X12_POINTER_BUTTON, time, button, pressed);
 }
-static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis, wl_fixed_t value)
+static void pointer_frame(void *data, struct wl_pointer *pointer)
 {
     (void)pointer;
     struct x12_export *bridge = data;
-    if (!value) return;
-    uint32_t button = axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? (value < 0 ? 4 : 5) : (value < 0 ? 6 : 7);
-    input(bridge, bridge->pointer_view, X12_POINTER_SCROLL, time, button, true);
-    input(bridge, bridge->pointer_view, X12_POINTER_SCROLL, time, button, false);
+    for (unsigned axis = 0; axis < 2; axis++) {
+        struct x12_axis_frame *a = &bridge->axes[axis];
+        if (a->active) {
+            int clicks = x12_scroll_clicks(&bridge->scroll[axis], a->delta, a->units);
+            uint32_t button = 4 + 2 * axis + (clicks > 0);
+            for (int i = 0; i < abs(clicks); ++i) {
+                input(bridge, bridge->pointer_view, X12_POINTER_SCROLL, a->time, button, true);
+                input(bridge, bridge->pointer_view, X12_POINTER_SCROLL, a->time, button, false);
+            }
+        }
+        if (a->stopped) bridge->scroll[axis] = (struct x12_scroll){0};
+        *a = (struct x12_axis_frame){0};
+    }
 }
+
+static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis, wl_fixed_t value)
+{
+    struct x12_export *bridge = data;
+    if (axis > 1 || !value) return;
+    struct x12_axis_frame *a = &bridge->axes[axis];
+    a->active = true;
+    a->time = time;
+    a->delta += wl_fixed_to_double(value);
+    if (wl_pointer_get_version(pointer) < WL_POINTER_FRAME_SINCE_VERSION) {
+        /* Old compositors supply no separate wheel metadata. */
+        a->units = value < 0 ? -120 : 120;
+        pointer_frame(data, pointer);
+    }
+}
+
+static void pointer_units(void *data, struct wl_pointer *pointer, uint32_t axis, int32_t units)
+{
+    (void)pointer;
+    struct x12_export *bridge = data;
+    if (axis <= 1) x12_axis_units(&bridge->axes[axis], units);
+}
+
+static void pointer_discrete(void *data, struct wl_pointer *pointer, uint32_t axis, int32_t steps)
+{
+    (void)pointer;
+    struct x12_export *bridge = data;
+    if (axis <= 1) x12_axis_units(&bridge->axes[axis], (int64_t)steps * 120);
+}
+
+static void pointer_stop(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis)
+{
+    (void)pointer; (void)time;
+    struct x12_export *bridge = data;
+    if (axis <= 1) bridge->axes[axis].stopped = true;
+}
+
+static void pointer_source(void *data, struct wl_pointer *pointer, uint32_t source)
+{
+    (void)data; (void)pointer; (void)source;
+}
+
 static const struct wl_pointer_listener pointer_listener = {
     .enter = pointer_enter, .leave = pointer_leave, .motion = pointer_motion,
-    .button = pointer_button, .axis = pointer_axis,
+    .button = pointer_button, .axis = pointer_axis, .frame = pointer_frame,
+    .axis_value120 = pointer_units, .axis_discrete = pointer_discrete,
+    .axis_stop = pointer_stop, .axis_source = pointer_source,
 };
 static void keyboard_keymap(void *data, struct wl_keyboard *keyboard, uint32_t format, int32_t fd, uint32_t size)
 {
@@ -363,10 +424,49 @@ static const struct wl_keyboard_listener keyboard_listener = {
     .keymap = keyboard_keymap, .enter = keyboard_enter, .leave = keyboard_leave,
     .key = keyboard_key, .modifiers = keyboard_mods, .repeat_info = keyboard_repeat_info,
 };
+bool x12_export_can_confine(const struct x12_export *bridge)
+{
+    return bridge && bridge->constraints && bridge->pointer;
+}
+
+/* The compositor activates a persistent constraint on focus and suspends
+ * it on leave. Neither transition ends the X11 grab. */
+static void confinement_changed(void *data, struct zwp_confined_pointer_v1 *constraint)
+{
+    (void)data; (void)constraint;
+}
+
+void x12_export_confine(struct x12_export *bridge, uint32_t id)
+{
+    if (bridge->confined_view && bridge->confined_view->id == id) return;
+    if (bridge->confinement) {
+        zwp_confined_pointer_v1_destroy(bridge->confinement);
+        bridge->confinement = NULL;
+        bridge->confined_view = NULL;
+    }
+    if (!id || !x12_export_can_confine(bridge)) return;
+    struct export_view *view;
+    wl_list_for_each(view, &bridge->views, link) {
+        if (view->id != id) continue;
+        static const struct zwp_confined_pointer_v1_listener listener = {
+            .confined = confinement_changed, .unconfined = confinement_changed,
+        };
+        bridge->confinement = zwp_pointer_constraints_v1_confine_pointer(
+            bridge->constraints, view->surface, bridge->pointer, NULL,
+            ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+        if (bridge->confinement) {
+            bridge->confined_view = view;
+            zwp_confined_pointer_v1_add_listener(bridge->confinement, &listener, bridge);
+        }
+        break;
+    }
+}
+
 static void seat_caps(void *data, struct wl_seat *seat, uint32_t caps)
 {
     struct x12_export *bridge = data;
     if (!(caps & WL_SEAT_CAPABILITY_POINTER) && bridge->pointer) {
+        x12_export_confine(bridge, 0);
         input(bridge, bridge->pointer_view, X12_POINTER_LEAVE, 0, 0, false);
         bridge->pointer_view = NULL;
         bridge->buttons = 0;
@@ -389,6 +489,7 @@ static void seat_caps(void *data, struct wl_seat *seat, uint32_t caps)
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !bridge->pointer) {
         bridge->pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(bridge->pointer, &pointer_listener, bridge);
+        x12_export_schedule(bridge);
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !bridge->keyboard) {
         bridge->keyboard = wl_seat_get_keyboard(seat);
@@ -412,8 +513,10 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
                !bridge->decoration_manager) {
         bridge->decoration_manager = wl_registry_bind(registry, name,
             &zxdg_decoration_manager_v1_interface, 1);
+    } else if (!strcmp(interface, "zwp_pointer_constraints_v1") && !bridge->constraints) {
+        bridge->constraints = wl_registry_bind(registry, name, &zwp_pointer_constraints_v1_interface, 1);
     } else if (!strcmp(interface, "wl_seat") && !bridge->seat) {
-        bridge->seat = wl_registry_bind(registry, name, &wl_seat_interface, version < 4 ? version : 4);
+        bridge->seat = wl_registry_bind(registry, name, &wl_seat_interface, version < 8 ? version : 8);
         wl_seat_add_listener(bridge->seat, &seat_listener, bridge);
     } else if (!strcmp(interface, zwlr_data_control_manager_v1_interface.name) && !bridge->control) {
         bridge->control = wl_registry_bind(registry, name, &zwlr_data_control_manager_v1_interface,
@@ -428,6 +531,7 @@ static const struct wl_registry_listener registry_listener = {.global = registry
 static void view_destroy(struct export_view *view)
 {
     struct x12_export *bridge = view->bridge;
+    if (bridge->confined_view == view) x12_export_confine(bridge, 0);
     if (bridge->pointer_view == view) bridge->pointer_view = NULL;
     if (bridge->keyboard_view == view) { bridge->keyboard_view = NULL; x12_x11_export_focus(bridge->x11, 0); }
     struct export_buffer *buffer, *next;
@@ -880,6 +984,7 @@ void x12_export_destroy(struct x12_export *bridge)
     struct export_buffer *buffer, *next_buffer;
     wl_list_for_each_safe(buffer, next_buffer, &bridge->retired_buffers, link) destroy_buffer(buffer);
     if (bridge->keyboard) wl_keyboard_destroy(bridge->keyboard);
+    if (bridge->constraints) zwp_pointer_constraints_v1_destroy(bridge->constraints);
     if (bridge->pointer) wl_pointer_destroy(bridge->pointer);
     nested_finished(bridge, bridge->device);
     if (bridge->control) zwlr_data_control_manager_v1_destroy(bridge->control);

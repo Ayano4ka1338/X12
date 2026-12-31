@@ -147,7 +147,7 @@ static void update_hover(struct x12_server *server, struct x12_window *window, u
         keyboard->modifiers.latched | keyboard->modifiers.locked : 0;
     x12_x11_crossing(server->pointer_hover, hover, time, mods);
     server->pointer_hover = hover;
-    server->scroll_remainder[0] = server->scroll_remainder[1] = 0;
+    memset(server->scroll, 0, sizeof(server->scroll));
 }
 
 /* A restack or ungrab can change the target without physical mouse motion. */
@@ -166,12 +166,12 @@ void x12_pointer_recheck(struct x12_server *server, uint32_t time)
         /* Establish focus when the scene changes, before the next physical
          * motion. A nested compositor consumes enter and motion separately. */
         wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
-        wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
+        x12_seat_motion(server->seat, time, sx, sy);
     } else {
         wlr_seat_pointer_notify_clear_focus(server->seat);
         x12_update_cursor(server);
     }
-    wlr_seat_pointer_notify_frame(server->seat);
+    x12_seat_frame(server);
 }
 
 void x12_pointer_motion(struct x12_server *server, uint32_t time)
@@ -192,7 +192,7 @@ void x12_pointer_motion(struct x12_server *server, uint32_t time)
     }
     if (pointer->button_count && !x12_pointer_grabbed(server->seat)) {
         if (pointer->focused_surface) {
-            wlr_seat_pointer_notify_motion(server->seat, time,
+            x12_seat_motion(server->seat, time,
                 server->cursor.x - server->pointer_grab_x,
                 server->cursor.y - server->pointer_grab_y);
         }
@@ -210,7 +210,7 @@ void x12_pointer_motion(struct x12_server *server, uint32_t time)
         deliver_input(window, X12_POINTER_MOTION, time, 0, false);
     } else if (surface) {
         wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
-        wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
+        x12_seat_motion(server->seat, time, sx, sy);
     } else {
         wlr_seat_pointer_notify_clear_focus(server->seat);
         x12_cursor_set_name(server, "default");
@@ -221,6 +221,8 @@ static void pointer_focus(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_server *server = wl_container_of(listener, server, pointer_focus);
+    server->axis_sources = 0;
+    memset(server->legacy_wheel, 0, sizeof(server->legacy_wheel));
     x12_constraint_update(server);
 }
 
@@ -434,6 +436,7 @@ static void axis(struct wl_listener *listener, void *data)
 void x12_pointer_axis(struct x12_server *server, uint32_t time, unsigned orientation,
                       double delta, int discrete, unsigned source, unsigned direction)
 {
+    if (orientation > WL_POINTER_AXIS_HORIZONTAL_SCROLL) return;
     x12_screen_saver_set(server, false);
     if (server->interactive_window)
         return;
@@ -445,31 +448,17 @@ void x12_pointer_axis(struct x12_server *server, uint32_t time, unsigned orienta
         if (!window)
             window = window_at(server, &surface, &sx, &sy);
         if (window && window->input) {
-            bool vertical = orientation == WL_POINTER_AXIS_VERTICAL_SCROLL;
-            double *remainder = &server->scroll_remainder[vertical ? 0 : 1];
-            if (!delta && !discrete) {
-                *remainder = 0;
-                return;
-            }
-            /* Translate a wheel detent or about 15 units of smooth motion to one click. */
-            *remainder += discrete ?
-                (double)discrete / WLR_POINTER_AXIS_DISCRETE_STEP : delta / 15.0;
-            if (*remainder > 32)
-                *remainder = 32;
-            else if (*remainder < -32)
-                *remainder = -32;
-            while (*remainder >= 1 || *remainder <= -1) {
-                bool positive = *remainder > 0;
-                uint32_t button = vertical ? (positive ? 5 : 4) : (positive ? 7 : 6);
-                *remainder += positive ? -1 : 1;
+            int clicks = x12_scroll_clicks(&server->scroll[orientation], delta, discrete);
+            uint32_t button = 4 + 2 * orientation + (clicks > 0);
+            for (int i = 0; i < abs(clicks); ++i) {
                 deliver_input(window, X12_POINTER_SCROLL, time, button, true);
                 deliver_input(window, X12_POINTER_SCROLL, time, button, false);
             }
             return;
         }
     }
-    server->scroll_remainder[0] = server->scroll_remainder[1] = 0;
-    wlr_seat_pointer_notify_axis(server->seat, time, orientation,
+    memset(server->scroll, 0, sizeof(server->scroll));
+    x12_seat_axis(server, time, orientation,
         delta, discrete, source, direction);
 }
 
@@ -482,7 +471,7 @@ static void frame(struct wl_listener *listener, void *data)
 
 void x12_pointer_frame(struct x12_server *server)
 {
-    wlr_seat_pointer_notify_frame(server->seat);
+    x12_seat_frame(server);
     x12_x11_flush_input(server->x11);
     struct wlr_seat_client *target = server->seat->pointer_state.focused_client;
     if (target) wl_client_flush(target->client);
@@ -752,7 +741,7 @@ static void session_input_active(struct wl_listener *listener, void *data)
     struct x12_server *server = wl_container_of(listener, server, session_input_active);
     if (server->session->active) {
         x12_pointer_motion(server, 0);
-        wlr_seat_pointer_notify_frame(server->seat);
+        x12_seat_frame(server);
         if (server->focused)
             x12_window_set_focus(server, server->focused);
         return;
@@ -766,7 +755,7 @@ static void session_input_active(struct wl_listener *listener, void *data)
     for (size_t i = pointer->button_count; i > 0; --i)
         wlr_seat_pointer_notify_button(server->seat, time,
             pointer->buttons[i - 1], WL_POINTER_BUTTON_STATE_RELEASED);
-    wlr_seat_pointer_notify_frame(server->seat);
+    x12_seat_frame(server);
     wlr_seat_pointer_notify_clear_focus(server->seat);
     server->pointer_grab_buttons = 0;
     x12_x11_reset_grabs(server->x11);

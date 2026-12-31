@@ -56,6 +56,10 @@ constraints_code = custom_target('pointer-constraints-code',
   output: 'pointer-constraints-server.c',
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 
+constraints_client = custom_target('pointer-constraints-client',
+  input: constraints_xml, output: 'pointer-constraints-client.h',
+  command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+
 constraints_header = custom_target('pointer-constraints-header',
   input: constraints_xml,
   output: 'pointer-constraints-unstable-v1-protocol.h',
@@ -144,6 +148,7 @@ executable('x12',
   'src/core/pixels.c',
   'src/core/geometry.c',
   'src/input/input.c',
+  'src/input/pointer.c',
   'src/input/keyboard.c',
   'src/input/cursor.c',
   'src/input/theme.c',
@@ -182,7 +187,7 @@ executable('x12',
   'src/x11/font.c',
   'src/x11/properties.c',
   xdg_shell,
-  constraints_header,
+  constraints_header, constraints_client,
   c_args: [vulkan.found() ? '-DX12_VULKAN=1' : '-DX12_VULKAN=0', '-DWLR_USE_UNSTABLE', '-DX12_VERSION="@0@"'.format(meson.project_version())],
   dependencies: [wayland_server, wayland_client, wlroots, xkbcommon, pixman, xproto, xcb, xcb_shm, drm, zlib, threads, vulkan],
   install: true)

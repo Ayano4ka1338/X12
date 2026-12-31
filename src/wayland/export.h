@@ -13,6 +13,8 @@ struct wl_event_loop;
 struct x12_export *x12_export_create(struct x12_x11 *x11, struct wl_event_loop *loop, struct x12_server *local, pid_t session_pid);
 const char *x12_export_display(const struct x12_export *bridge);
 bool x12_export_ready(const struct x12_export *bridge);
+bool x12_export_can_confine(const struct x12_export *bridge);
+void x12_export_confine(struct x12_export *bridge, uint32_t id);
 void x12_export_reset_input(struct x12_export *bridge);
 void x12_export_schedule(struct x12_export *bridge);
 void x12_export_destroy(struct x12_export *bridge);

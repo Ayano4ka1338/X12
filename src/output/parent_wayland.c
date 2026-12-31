@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "parent.h"
+#include "../input/pointer.h"
+#include "../input/scroll.h"
 #include "damage.h"
 #include "../wayland/presentation.h"
 #include "presentation-client.h"
@@ -46,7 +48,7 @@ struct whost {
     struct page pages[3], *drawing;
     int width, height;
     uint32_t seat_id, source;
-    struct { double delta; int steps; uint32_t time; bool active; } axes[2];
+    struct x12_axis_frame axes[2];
     bool configured, closed;
 };
 
@@ -300,9 +302,16 @@ static void pointer_frame(void *data, struct wl_pointer *pointer)
     (void)pointer;
     struct x12_parent *p = data;
     struct whost *w = p->transport;
-    for (unsigned i = 0; i < 2; i++)
-        if (w->axes[i].active)
-            x12_parent_scroll(p, w->axes[i].time, i, w->axes[i].delta, w->axes[i].steps, w->source);
+    bool scroll = false;
+    for (unsigned i = 0; i < 2; i++) {
+        struct x12_axis_frame *a = &w->axes[i];
+        if (a->active)
+            x12_pointer_axis(p->server, a->time, i, a->delta, a->units, w->source, a->direction);
+        if (a->stopped)
+            x12_pointer_axis(p->server, a->stop_time, i, 0, 0, w->source, 0);
+        scroll |= a->active || a->stopped;
+    }
+    if (scroll) x12_pointer_frame(p->server);
     memset(w->axes, 0, sizeof(w->axes));
     w->source = WL_POINTER_AXIS_SOURCE_WHEEL;
 }
@@ -326,19 +335,32 @@ static void source(void *data, struct wl_pointer *pointer, uint32_t type)
 
 static void stop(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t id)
 {
-    axis(data, pointer, time, id, 0);
+    (void)pointer;
+    struct whost *w = ((struct x12_parent *)data)->transport;
+    if (id > 1) return;
+    w->axes[id].stopped = true;
+    w->axes[id].stop_time = time;
 }
 
 static void value120(void *data, struct wl_pointer *pointer, uint32_t id, int32_t value)
 {
     (void)pointer;
     struct whost *w = ((struct x12_parent *)data)->transport;
-    if (id <= 1) w->axes[id].steps += value;
+    if (id <= 1) x12_axis_units(&w->axes[id], value);
 }
 
 static void discrete(void *data, struct wl_pointer *pointer, uint32_t id, int32_t value)
 {
-    value120(data, pointer, id, value * 120);
+    (void)pointer;
+    struct whost *w = ((struct x12_parent *)data)->transport;
+    if (id <= 1) x12_axis_units(&w->axes[id], (int64_t)value * 120);
+}
+
+static void direction(void *data, struct wl_pointer *pointer, uint32_t id, uint32_t value)
+{
+    (void)pointer;
+    struct whost *w = ((struct x12_parent *)data)->transport;
+    if (id <= 1) w->axes[id].direction = value;
 }
 
 static void keymap(void *data, struct wl_keyboard *kb, uint32_t format, int fd, uint32_t size)
@@ -404,7 +426,7 @@ static void capabilities(void *data, struct wl_seat *seat, uint32_t caps)
     static const struct wl_pointer_listener mouse = {
         .enter = enter, .leave = leave, .motion = motion, .button = button,
         .axis = axis, .axis_source = source, .axis_discrete = discrete, .axis_stop = stop,
-        .axis_value120 = value120, .frame = pointer_frame,
+        .axis_value120 = value120, .axis_relative_direction = direction, .frame = pointer_frame,
     };
     struct whost *w = ((struct x12_parent *)data)->transport;
     if (caps & WL_SEAT_CAPABILITY_POINTER) {
@@ -414,6 +436,8 @@ static void capabilities(void *data, struct wl_seat *seat, uint32_t caps)
         }
     } else if (w->pointer) {
         x12_parent_release(data, false);
+        memset(w->axes, 0, sizeof(w->axes));
+        w->source = WL_POINTER_AXIS_SOURCE_WHEEL;
         if (wl_pointer_get_version(w->pointer) >= 3) wl_pointer_release(w->pointer);
         else wl_pointer_destroy(w->pointer);
         w->pointer = NULL;
@@ -463,7 +487,7 @@ static void global(void *data, struct wl_registry *registry, uint32_t id,
         w->decorations = wl_registry_bind(registry, id, &zxdg_decoration_manager_v1_interface, 1);
     else if (!strcmp(name, "wl_seat") && !w->seat) {
         w->seat_id = id;
-        w->seat = wl_registry_bind(registry, id, &wl_seat_interface, version < 8 ? version : 8);
+        w->seat = wl_registry_bind(registry, id, &wl_seat_interface, version < 9 ? version : 9);
         wl_seat_add_listener(w->seat, &seat_events, data);
     }
 }

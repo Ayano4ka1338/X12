@@ -1342,8 +1342,10 @@ static void release_pointer_grab(struct x11_window *window)
         x11->pointer_freeze_on_button = false;
         clear_frozen_pointer_events(x11);
     }
-    if (window->owner->server->export_pointer_grab == window)
-        window->owner->server->export_pointer_grab = NULL;
+    if (x11->export_pointer_grab == window) {
+        x11->export_pointer_grab = NULL;
+        if (window->active_grab.confine) x12_export_schedule(x11->export);
+    }
     window->drag_target = None;
     window->active_grab = (struct x11_button_grab){0};
     window->view.explicit_pointer_grab = false;
@@ -5983,7 +5985,9 @@ static void pointer_grab_request(struct x11_client *client, uint8_t opcode, cons
         return;
     }
     if (in[11] != GrabModeAsync ||
-        (exported && confine && confine != X11_ROOT) ||
+        (exported && confine && confine != X11_ROOT &&
+         (confine != id || window->parent || window->input_only || window->override_redirect ||
+          window->wayland || !x12_export_can_confine(client->server->export))) ||
         (!exported && (seat->pointer_state.button_count || x12_pointer_grabbed(seat)))) {
         packet(client, 1)[1] = GrabFrozen;
         return;
@@ -6015,9 +6019,10 @@ static void pointer_grab_request(struct x11_client *client, uint8_t opcode, cons
     };
     window->view.explicit_pointer_grab = true;
     window->view.grab_cursor_name = cursor ? find_cursor(client->server, cursor)->name : NULL;
-    if (exported)
+    if (exported) {
         client->server->export_pointer_grab = window;
-    else {
+        x12_export_schedule(client->server->export);
+    } else {
         server->pointer_grab = &window->view;
         x12_x11_constrain_pointer(server);
         x12_update_cursor(server);
@@ -9453,6 +9458,9 @@ void x12_x11_export_refresh(struct x12_x11 *server, struct x12_export *bridge)
             window->x - parent->x + window->border_width - parent->border_width,
             window->y - parent->y + window->border_width - parent->border_width);
     }
+    /* MapWindow and GrabPointer may arrive before the first export pass. */
+    struct x11_window *grab = server->export_pointer_grab;
+    x12_export_confine(bridge, grab && grab->active_grab.confine == grab->id ? grab->id : 0);
 }
 
 void x12_x11_export_restore(struct x12_x11 *server)

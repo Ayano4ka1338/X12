@@ -267,11 +267,20 @@ GPU-only images and released sources can still use texture readback.
 
 Native X11 pointer grabs can confine the cursor to the visible bounds of
 a window. Empty bitmap cursor masks hide the pointer during capture.
+An X11 application exported to a Wayland compositor can confine the
+pointer to its own toplevel when the compositor supports pointer
+constraints. The compositor controls activation on focus changes.
 X12 implements the Wayland relative pointer and pointer constraints
 protocols. A locked pointer delivers relative motion without moving the
 cursor. Confinement follows the motion path through the surface input
 region so that large deltas cannot skip over gaps. Region updates and
 cursor position hints take effect on surface commit.
+
+X12 sends pointer motion and scroll frames to focused Wayland clients.
+Both axes of a scroll gesture share a frame. Version 8 and newer pointers
+receive high-resolution wheel units. Older pointers and X11 windows
+accumulate partial wheel steps independently on each axis. A direction
+change discards an unfinished step.
 
 The XKEYBOARD interface exposes the active keyboard map, modifiers,
 state notifications and per-client detectable repeat. As with core X11,

@@ -1,0 +1,87 @@
+#define _POSIX_C_SOURCE 200809L
+#include "pointer.h"
+#include "seat.h"
+#include "../server/server.h"
+#include <time.h>
+
+/* Keep explicit protocol grabs in control. For normal seat focus the
+ * coordinates, wheel precision and frame boundaries are managed here. */
+void x12_seat_motion(struct wlr_seat *seat, uint32_t time, double x, double y)
+{
+    struct wlr_seat_pointer_state *p = &seat->pointer_state;
+    clock_gettime(CLOCK_MONOTONIC, &seat->last_event);
+    if (x12_pointer_grabbed(seat)) {
+        p->grab->interface->motion(p->grab, time, x, y);
+        return;
+    }
+    if (!p->focused_client) return;
+    wl_fixed_t sx = wl_fixed_from_double(x), sy = wl_fixed_from_double(y);
+    bool changed = sx != wl_fixed_from_double(p->sx) || sy != wl_fixed_from_double(p->sy);
+    p->sx = x;
+    p->sy = y;
+    if (!changed) return;
+    struct wl_resource *res;
+    wl_resource_for_each(res, &p->focused_client->pointers)
+        if (wl_resource_get_user_data(res)) wl_pointer_send_motion(res, time, sx, sy);
+}
+
+void x12_seat_axis(struct x12_server *server, uint32_t time, unsigned axis, double delta,
+                   int units, unsigned source, unsigned direction)
+{
+    struct wlr_seat *seat = server->seat;
+    struct wlr_seat_pointer_state *p = &seat->pointer_state;
+    clock_gettime(CLOCK_MONOTONIC, &seat->last_event);
+    if (x12_pointer_grabbed(seat)) {
+        p->grab->interface->axis(p->grab, time, axis, delta, units, source, direction);
+        return;
+    }
+    if (!p->focused_client) return;
+
+    /* Multiple pointer resources of different versions can share a seat.
+     * Accumulate once per input sample, never once per resource. */
+    double legacy = delta;
+    int clicks = x12_wheel_steps(&server->legacy_wheel[axis], units, &legacy);
+    unsigned sent = server->axis_sources;
+    struct wl_resource *res;
+    wl_resource_for_each(res, &p->focused_client->pointers) {
+        if (!wl_resource_get_user_data(res)) continue;
+        int version = wl_resource_get_version(res);
+        bool precise = version >= WL_POINTER_AXIS_VALUE120_SINCE_VERSION;
+        if (!precise && units && !clicks) continue;
+        unsigned bit = precise ? 2 : 1;
+        if (version >= WL_POINTER_AXIS_SOURCE_SINCE_VERSION && !(sent & bit)) {
+            unsigned type = source;
+            if (version < WL_POINTER_AXIS_SOURCE_WHEEL_TILT_SINCE_VERSION &&
+                type == WL_POINTER_AXIS_SOURCE_WHEEL_TILT) type = WL_POINTER_AXIS_SOURCE_WHEEL;
+            wl_pointer_send_axis_source(res, type);
+            server->axis_sources |= bit;
+        }
+        if (!delta && !units) {
+            if (version >= WL_POINTER_AXIS_STOP_SINCE_VERSION)
+                wl_pointer_send_axis_stop(res, time, axis);
+            continue;
+        }
+        if (version >= WL_POINTER_AXIS_RELATIVE_DIRECTION_SINCE_VERSION)
+            wl_pointer_send_axis_relative_direction(res, axis, direction);
+        if (precise && units)
+            wl_pointer_send_axis_value120(res, axis, units);
+        else if (clicks && version >= WL_POINTER_AXIS_DISCRETE_SINCE_VERSION)
+            wl_pointer_send_axis_discrete(res, axis, clicks);
+        wl_pointer_send_axis(res, time, axis, wl_fixed_from_double(precise ? delta : legacy));
+    }
+}
+
+void x12_seat_frame(struct x12_server *server)
+{
+    struct wlr_seat_pointer_state *p = &server->seat->pointer_state;
+    server->axis_sources = 0;
+    if (x12_pointer_grabbed(server->seat)) {
+        if (p->grab->interface->frame) p->grab->interface->frame(p->grab);
+        return;
+    }
+    if (!p->focused_client) return;
+    struct wl_resource *res;
+    wl_resource_for_each(res, &p->focused_client->pointers)
+        if (wl_resource_get_user_data(res) && wl_resource_get_version(res) >= WL_POINTER_FRAME_SINCE_VERSION)
+            wl_pointer_send_frame(res);
+}
