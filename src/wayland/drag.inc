@@ -373,6 +373,6 @@ static void start_drag(struct wl_client *client, struct wl_resource *resource,
         wl_signal_add(&image->events.commit, &drag->icon_commit);
         if (image->buffer) wlr_surface_map(image);
     }
-    wlr_seat_pointer_notify_clear_focus(server->seat);
+    x12_seat_pointer_focus(server->seat, NULL, 0, 0);
     x12_pointer_motion(server, pointer->grab_time);
 }

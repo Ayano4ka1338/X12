@@ -1,5 +1,6 @@
 #include "../core/geometry.h"
 #include "pointer.h"
+#include "../input/seat.h"
 #include "../server/server.h"
 #include "pointer-constraints-unstable-v1-protocol.h"
 #include "relative-pointer-server.h"
@@ -20,13 +21,11 @@ static bool active_pointer(struct wlr_seat *seat, struct wl_client *client,
                            struct wl_resource *pointer)
 {
     if (!(seat->capabilities & WL_SEAT_CAPABILITY_POINTER)) return false;
-    struct wlr_seat_client *binding;
-    wl_list_for_each(binding, &seat->clients, link) {
-        if (binding->client != client) continue;
-        struct wl_resource *res;
-        wl_resource_for_each(res, &binding->pointers)
-            if (res == pointer) return wl_resource_get_user_data(res) != NULL;
-    }
+    struct wlr_seat_client *binding = x12_seat_binding(seat, client);
+    if (!binding) return false;
+    struct wl_resource *res;
+    wl_resource_for_each(res, &binding->pointers)
+        if (res == pointer) return wl_resource_get_user_data(res) != NULL;
     return false;
 }
 

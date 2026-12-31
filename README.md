@@ -276,6 +276,11 @@ cursor. Confinement follows the motion path through the surface input
 region so that large deltas cannot skip over gaps. Region updates and
 cursor position hints take effect on surface commit.
 
+X12 manages keyboard and pointer focus for Wayland surfaces and delegates
+explicit grabs to their protocol handlers. Keyboard focus carries the held
+keys and current modifiers. When the pointer crosses between surfaces of
+one client, X12 groups leave and enter in one frame. Dismissing an XDG
+menu restores pointer focus under the cursor without waiting for motion.
 X12 sends pointer motion and scroll frames to focused Wayland clients.
 X12 also dispatches buttons, keys and modifiers. Multiple bindings of
 the same input device in one client share an event serial. The seat

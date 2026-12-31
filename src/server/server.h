@@ -54,6 +54,7 @@ struct x12_server {
     struct x12_scroll scroll[2];
     struct x12_wheel legacy_wheel[2];
     unsigned axis_sources;
+    bool pointer_frame_pending;
     unsigned next_window;
     unsigned output_count;
     unsigned pointer_count;

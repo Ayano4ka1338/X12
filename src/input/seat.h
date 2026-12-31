@@ -4,6 +4,17 @@
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_keyboard.h>
 
+void x12_seat_keyboard_focus(struct wlr_seat *seat, struct wlr_surface *surface);
+void x12_seat_pointer_focus(struct wlr_seat *seat, struct wlr_surface *surface, double x, double y);
+
+static inline struct wlr_seat_client *x12_seat_binding(struct wlr_seat *seat, struct wl_client *client)
+{
+    struct wlr_seat_client *binding;
+    wl_list_for_each(binding, &seat->clients, link)
+        if (binding->client == client) return binding;
+    return NULL;
+}
+
 static inline bool x12_pointer_grabbed(const struct wlr_seat *seat)
 {
     return seat->pointer_state.grab != seat->pointer_state.default_grab;

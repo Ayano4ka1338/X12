@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "selection.h"
+#include "../input/seat.h"
 #include "../server/server.h"
 #include "../x11/server.h"
 #include "primary-server.h"

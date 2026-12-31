@@ -1,6 +1,6 @@
 #include "window.h"
 #include "../output/scene.h"
-#include <wlr/types/wlr_seat.h>
+#include "../input/seat.h"
 
 bool x12_window_init(struct x12_window *window, struct x12_server *server,
                      struct wlr_surface *surface)
@@ -39,17 +39,8 @@ void x12_window_set_focus(struct x12_server *server, struct x12_window *window)
     if (window && previous != window && window->activate)
         window->activate(window, true);
 
-    struct wlr_keyboard *keyboard = server->seat->keyboard_state.keyboard;
     /* Seat focus also routes selection offers on pointer-only seats. */
-    if (window && window->surface) {
-        const struct wlr_keyboard_modifiers idle = {0};
-        wlr_seat_keyboard_notify_enter(server->seat, window->surface,
-                                       keyboard ? keyboard->keycodes : NULL,
-                                       keyboard ? keyboard->num_keycodes : 0,
-                                       keyboard ? &keyboard->modifiers : &idle);
-    } else {
-        wlr_seat_keyboard_notify_clear_focus(server->seat);
-    }
+    x12_seat_keyboard_focus(server->seat, window ? window->surface : NULL);
 }
 
 bool x12_window_begin_interactive(struct x12_window *window, uint32_t edges,
@@ -100,5 +91,5 @@ void x12_window_hide(struct x12_window *window)
             return;
         }
     }
-    wlr_seat_keyboard_notify_clear_focus(server->seat);
+    x12_seat_keyboard_focus(server->seat, NULL);
 }

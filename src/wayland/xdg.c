@@ -240,7 +240,10 @@ static void popup_destroy(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_xdg_scene *scene = wl_container_of(listener, scene, popup_destroy);
+    struct x12_server *server = scene->server;
     wlr_scene_node_destroy(&scene->tree->node);
+    /* A dismissed menu can uncover a stationary pointer. */
+    x12_pointer_recheck(server, 0);
 }
 
 static void scene_unmap(struct wl_listener *listener, void *data)

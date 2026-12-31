@@ -47,6 +47,7 @@
 #include <unistd.h>
 #include <wayland-server-core.h>
 #include "../input/seat.h"
+#include "../input/pointer.h"
 #include <wlr/util/box.h>
 #include <wlr/util/edges.h>
 #include <wlr/util/log.h>
@@ -5485,6 +5486,7 @@ static void warp_pointer(struct x11_client *client)
     clock_gettime(CLOCK_MONOTONIC, &now);
     uint32_t time = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
     x12_pointer_motion(server, time);
+    x12_seat_frame(server);
 }
 
 static void translate_coordinates(struct x11_client *client)

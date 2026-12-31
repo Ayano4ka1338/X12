@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "keyboard.h"
 #include "seat.h"
+#include <wlr/types/wlr_compositor.h>
 #include <time.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -84,6 +85,67 @@ static void send_modifiers(struct wlr_seat_client *client, const struct wlr_keyb
             wl_keyboard_send_modifiers(res, serial, mods->depressed, mods->latched,
                                        mods->locked, mods->group);
     }
+}
+
+static void keyboard_surface_destroyed(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    struct wlr_seat_keyboard_state *k = wl_container_of(listener, k, surface_destroy);
+    wl_list_remove(&listener->link);
+    wl_list_init(&listener->link);
+    struct wlr_seat_keyboard_focus_change_event event = {
+        .seat = k->seat, .old_surface = k->focused_surface,
+    };
+    k->focused_surface = NULL;
+    k->focused_client = NULL;
+    wl_signal_emit_mutable(&k->events.focus_change, &event);
+}
+
+void x12_seat_keyboard_focus(struct wlr_seat *seat, struct wlr_surface *surface)
+{
+    struct wlr_seat_keyboard_state *k = &seat->keyboard_state;
+    struct wlr_keyboard *kb = k->keyboard;
+    const struct wlr_keyboard_modifiers idle = {0};
+    const struct wlr_keyboard_modifiers *mods = kb ? &kb->modifiers : &idle;
+    struct wl_array keys = {
+        .data = kb ? kb->keycodes : NULL,
+        .size = kb ? kb->num_keycodes * sizeof(*kb->keycodes) : 0,
+    };
+    if (k->grab != k->default_grab) {
+        if (surface)
+            k->grab->interface->enter(k->grab, surface, keys.data, kb ? kb->num_keycodes : 0, mods);
+        else
+            k->grab->interface->clear_focus(k->grab);
+        return;
+    }
+    if (surface == k->focused_surface) return;
+    struct wlr_seat_keyboard_focus_change_event event = {
+        .seat = seat, .old_surface = k->focused_surface, .new_surface = surface,
+    };
+    struct wl_resource *res;
+    if (k->focused_client) {
+        uint32_t serial = wlr_seat_client_next_serial(k->focused_client);
+        wl_resource_for_each(res, &k->focused_client->keyboards)
+            if (wl_resource_get_user_data(res))
+                wl_keyboard_send_leave(res, serial, k->focused_surface->resource);
+    }
+    if (k->focused_surface) wl_list_remove(&k->surface_destroy.link);
+    wl_list_init(&k->surface_destroy.link);
+    k->focused_surface = surface;
+    k->focused_client = NULL;
+    if (surface) {
+        k->surface_destroy.notify = keyboard_surface_destroyed;
+        wl_signal_add(&surface->events.destroy, &k->surface_destroy);
+        k->focused_client = x12_seat_binding(seat, wl_resource_get_client(surface->resource));
+    }
+    if (k->focused_client) {
+        uint32_t serial = wlr_seat_client_next_serial(k->focused_client);
+        wl_resource_for_each(res, &k->focused_client->keyboards)
+            if (wl_resource_get_user_data(res))
+                wl_keyboard_send_enter(res, serial, surface->resource, &keys);
+        send_modifiers(k->focused_client, mods);
+    }
+    wl_signal_emit_mutable(&k->events.focus_change, &event);
 }
 
 void x12_seat_modifiers(struct wlr_seat *seat, const struct wlr_keyboard_modifiers *mods)
