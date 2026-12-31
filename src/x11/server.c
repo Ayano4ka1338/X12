@@ -9079,7 +9079,7 @@ bool x12_x11_export_ready(const struct x12_x11 *server)
 bool x12_x11_export_session(struct x12_x11 *server, pid_t session_pid)
 {
     if (!server || server->export) return false;
-    server->export = x12_export_create(server, server->loop, server->compositor->seat, session_pid);
+    server->export = x12_export_create(server, server->loop, server->compositor, session_pid);
     return server->export != NULL;
 }
 

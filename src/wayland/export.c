@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "export.h"
+#include "../server/server.h"
 #include "../core/i3_ipc.h"
 #include "../x11/server.h"
 #include "data-control-client-protocol.h"
@@ -22,6 +23,14 @@
 #include <linux/input-event-codes.h>
 #include <xkbcommon/xkbcommon.h>
 
+struct selection_channel {
+    struct x12_export *bridge;
+    struct wl_listener local_change;
+    struct nested_offer *incoming;
+    struct zwlr_data_control_source_v1 *outgoing;
+    bool importing;
+};
+
 struct x12_export {
     struct x12_x11 *x11;
     struct wl_event_source *timer;
@@ -41,13 +50,12 @@ struct x12_export {
     struct xdg_wm_base *shell;
     struct zxdg_decoration_manager_v1 *decoration_manager;
     struct wl_seat *seat;
-    struct wlr_seat *local;
-    struct wl_listener local_change;
+    struct x12_server *local;
+    struct selection_channel clipboard, primary;
+    struct wl_list pending_offers;
     struct zwlr_data_control_manager_v1 *control;
     struct zwlr_data_control_device_v1 *device;
-    struct zwlr_data_control_source_v1 *outgoing;
     char marker[64];
-    bool importing;
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
     struct wl_list views, retired_buffers;
@@ -408,7 +416,8 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
         bridge->seat = wl_registry_bind(registry, name, &wl_seat_interface, version < 4 ? version : 4);
         wl_seat_add_listener(bridge->seat, &seat_listener, bridge);
     } else if (!strcmp(interface, zwlr_data_control_manager_v1_interface.name) && !bridge->control) {
-        bridge->control = wl_registry_bind(registry, name, &zwlr_data_control_manager_v1_interface, 1);
+        bridge->control = wl_registry_bind(registry, name, &zwlr_data_control_manager_v1_interface,
+                                           version < 2 ? version : 2);
     }
     nested_clipboard_init(bridge);
 }
@@ -738,6 +747,7 @@ static int disconnect_session(struct x12_export *bridge)
     }
     wl_event_source_timer_update(bridge->repeat_timer, 0);
     bridge->socket_name[0] = 0;
+    nested_finished(bridge, bridge->device);
     x12_x11_export_restore(bridge->x11);
     return 0;
 }
@@ -826,15 +836,18 @@ void x12_export_reset_input(struct x12_export *bridge)
 
 void x12_export_schedule(struct x12_export *bridge)
 {
-    if (x12_export_ready(bridge) && !bridge->update_scheduled)
+    /* Clipboard traffic can be ready before the window globals. The
+     * refresh path checks those separately before exporting any views. */
+    if (bridge && bridge->socket_source && !bridge->update_scheduled)
         bridge->update_scheduled = wl_event_source_timer_update(bridge->timer, 1) == 0;
 }
 
-struct x12_export *x12_export_create(struct x12_x11 *x11, struct wl_event_loop *loop, struct wlr_seat *local, pid_t session_pid)
+struct x12_export *x12_export_create(struct x12_x11 *x11, struct wl_event_loop *loop, struct x12_server *local, pid_t session_pid)
 {
     if (session_pid <= 0) return NULL;
     struct x12_export *bridge = calloc(1, sizeof(*bridge)); if (!bridge) return NULL;
     bridge->local = local;
+    wl_list_init(&bridge->pending_offers);
     bridge->x11 = x11; bridge->session_pid = session_pid;
     bridge->loop = loop;
     wl_list_init(&bridge->views); wl_list_init(&bridge->retired_buffers);

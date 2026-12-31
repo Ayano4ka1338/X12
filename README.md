@@ -358,7 +358,9 @@ Wayland client with keyboard focus receives offers. Changing the owner or
 losing focus invalidates old offers. The headless seat supplies a virtual
 keyboard so clients receive a keymap and focus serials without a host display.
 Nested sessions such as Sway share the regular clipboard through
-`zwlr_data_control_manager_v1`.
+`zwlr_data_control_manager_v1`. Version 2 also bridges PRIMARY independently
+when the nested compositor supports it. Transfers pass file descriptors
+directly between clients without staging a second copy in the bridge.
 Qt services activated by the private D-Bus outside a nested desktop prefer X11
 when both displays exist, because they lack a Wayland input serial. An explicit
 `QT_QPA_PLATFORM` takes precedence. Desktop applications retain their own backend.
