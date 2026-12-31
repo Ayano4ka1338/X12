@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "keyboard.h"
+#include "seat.h"
+#include <time.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -52,6 +54,50 @@ void x12_keyboard_repeat(struct wlr_keyboard *kb, int32_t rate, int32_t delay)
     kb->repeat_info.rate = rate;
     kb->repeat_info.delay = delay;
     wl_signal_emit_mutable(&kb->events.repeat_info, kb);
+}
+
+void x12_seat_key(struct wlr_seat *seat, uint32_t time, uint32_t code, uint32_t state)
+{
+    struct wlr_seat_keyboard_state *keyboard = &seat->keyboard_state;
+    clock_gettime(CLOCK_MONOTONIC, &seat->last_event);
+    if (keyboard->grab != keyboard->default_grab) {
+        keyboard->grab->interface->key(keyboard->grab, time, code, state);
+        return;
+    }
+    struct wlr_seat_client *client = keyboard->focused_client;
+    if (!client) return;
+    /* All bindings of one client receive the same serial. Register it
+     * with the seat so selection and popup requests can use it. */
+    uint32_t serial = wlr_seat_client_next_serial(client);
+    struct wl_resource *res;
+    wl_resource_for_each(res, &client->keyboards)
+        if (wl_resource_get_user_data(res)) wl_keyboard_send_key(res, serial, time, code, state);
+}
+
+static void send_modifiers(struct wlr_seat_client *client, const struct wlr_keyboard_modifiers *mods)
+{
+    if (!client || wl_list_empty(&client->keyboards)) return;
+    uint32_t serial = wlr_seat_client_next_serial(client);
+    struct wl_resource *res;
+    wl_resource_for_each(res, &client->keyboards) {
+        if (wl_resource_get_user_data(res))
+            wl_keyboard_send_modifiers(res, serial, mods->depressed, mods->latched,
+                                       mods->locked, mods->group);
+    }
+}
+
+void x12_seat_modifiers(struct wlr_seat *seat, const struct wlr_keyboard_modifiers *mods)
+{
+    struct wlr_seat_keyboard_state *keyboard = &seat->keyboard_state;
+    clock_gettime(CLOCK_MONOTONIC, &seat->last_event);
+    if (keyboard->grab != keyboard->default_grab) {
+        keyboard->grab->interface->modifiers(keyboard->grab, mods);
+        return;
+    }
+    send_modifiers(keyboard->focused_client, mods);
+    /* A pointer shortcut can target a different client from keyboard input. */
+    if (seat->pointer_state.focused_client != keyboard->focused_client)
+        send_modifiers(seat->pointer_state.focused_client, mods);
 }
 
 struct wlr_keyboard_modifiers x12_keyboard_modifiers(struct xkb_state *state)

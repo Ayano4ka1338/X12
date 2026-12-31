@@ -351,16 +351,10 @@ void x12_pointer_button(struct x12_server *server, uint32_t time, uint32_t code,
     struct wlr_seat_pointer_state *pointer = &seat->pointer_state;
     bool explicit_grab = x12_pointer_grabbed(seat);
     bool x11_grab_active = server->pointer_grab != NULL;
-    bool wayland_pressed = false;
-    for (size_t i = 0; i < pointer->button_count; ++i) {
-        if (pointer->buttons[i] == code)
-            wayland_pressed = true;
-    }
-
     if (server->interactive_window || server->interactive_button) {
         bool ends = !pressed && code == server->interactive_button;
-        if (!pressed && wayland_pressed)
-            wlr_seat_pointer_notify_button(seat, time, code, pressed);
+        if (!pressed)
+            x12_seat_button(seat, time, code, pressed);
         if (ends) {
             x12_window_end_interactive(server);
             x12_pointer_motion(server, time);
@@ -414,11 +408,8 @@ void x12_pointer_button(struct x12_server *server, uint32_t time, uint32_t code,
         }
     }
 
-    if (pressed == wayland_pressed ||
-        (pressed && pointer->button_count == WLR_POINTER_BUTTONS_CAP))
-        return;
     bool drop = server->drag && !pressed && code == pointer->grab_button;
-    wlr_seat_pointer_notify_button(seat, time, code, pressed);
+    x12_seat_button(seat, time, code, pressed);
     if (drop) x12_drag_end(server, true);
     if (!pressed && !pointer->button_count)
         x12_pointer_motion(server, time);
@@ -578,8 +569,7 @@ static void dispatch_key(struct x12_keyboard *keyboard, struct wlr_keyboard_key_
         // A grab may start after the Wayland client saw a modifier press.
         if (!pressed && code < KEY_CNT && keyboard->wayland_keys[code]) {
             keyboard->wayland_keys[code] = false;
-            wlr_seat_keyboard_notify_key(keyboard->server->seat, event->time_msec,
-                                         code, event->state);
+            x12_seat_key(keyboard->server->seat, event->time_msec, code, event->state);
         }
         return;
     }
@@ -587,8 +577,7 @@ static void dispatch_key(struct x12_keyboard *keyboard, struct wlr_keyboard_key_
         return;
     if (code < KEY_CNT)
         keyboard->wayland_keys[code] = pressed && keyboard->server->seat->keyboard_state.focused_surface;
-    wlr_seat_keyboard_notify_key(keyboard->server->seat, event->time_msec,
-                                 event->keycode, event->state);
+    x12_seat_key(keyboard->server->seat, event->time_msec, code, event->state);
 }
 
 static void flush_keyboard(struct x12_server *server)
@@ -622,7 +611,7 @@ static void modifiers(struct wl_listener *listener, void *data)
         }
     }
     wlr_seat_set_keyboard(keyboard->server->seat, keyboard->device);
-    wlr_seat_keyboard_notify_modifiers(keyboard->server->seat, state);
+    x12_seat_modifiers(keyboard->server->seat, state);
     x12_x11_modifiers(keyboard->server->x11, state);
     flush_keyboard(keyboard->server);
 }
@@ -640,10 +629,10 @@ static void keyboard_destroy(struct wl_listener *listener, void *data)
         for (size_t i = 0; i < keyboard->device->num_keycodes; ++i) {
             uint32_t code = keyboard->device->keycodes[i];
             if (code < KEY_CNT && keyboard->wayland_keys[code])
-                wlr_seat_keyboard_notify_key(server->seat, time, code, WL_KEYBOARD_KEY_STATE_RELEASED);
+                x12_seat_key(server->seat, time, code, WL_KEYBOARD_KEY_STATE_RELEASED);
         }
         struct wlr_keyboard_modifiers cleared = {0};
-        wlr_seat_keyboard_notify_modifiers(server->seat, &cleared);
+        x12_seat_modifiers(server->seat, &cleared);
         x12_x11_modifiers(server->x11, &cleared);
     }
     wl_list_remove(&keyboard->key.link);
@@ -753,8 +742,7 @@ static void session_input_active(struct wl_listener *listener, void *data)
     wlr_seat_pointer_end_grab(server->seat);
     struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
     for (size_t i = pointer->button_count; i > 0; --i)
-        wlr_seat_pointer_notify_button(server->seat, time,
-            pointer->buttons[i - 1], WL_POINTER_BUTTON_STATE_RELEASED);
+        x12_seat_button(server->seat, time, pointer->buttons[i - 1], false);
     x12_seat_frame(server);
     wlr_seat_pointer_notify_clear_focus(server->seat);
     server->pointer_grab_buttons = 0;
@@ -779,7 +767,7 @@ bool x12_input_set_keymap(struct x12_server *server, struct xkb_keymap *map)
     if (server->parent) server->parent->local_keymap = true;
     if (active) {
         wlr_seat_set_keyboard(server->seat, active);
-        wlr_seat_keyboard_notify_modifiers(server->seat, &active->modifiers);
+        x12_seat_modifiers(server->seat, &active->modifiers);
         x12_x11_modifiers(server->x11, &active->modifiers);
     }
     return true;

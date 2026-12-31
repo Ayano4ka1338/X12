@@ -339,7 +339,7 @@ static void start_drag(struct wl_client *client, struct wl_resource *resource,
         return;
     }
     struct wlr_surface *surface = wlr_surface_from_resource(origin);
-    if (server->drag || !pointer->button_count || pointer->focused_surface != surface ||
+    if (server->drag || !pointer->grab_button || pointer->focused_surface != surface ||
         pointer->grab_serial != serial || !surface->mapped) return;
     struct wlr_surface *image = icon ? wlr_surface_from_resource(icon) : NULL;
     if (image && !wlr_surface_set_role(image, &role, resource, WL_DATA_DEVICE_ERROR_ROLE)) return;

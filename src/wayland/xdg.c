@@ -446,7 +446,7 @@ static void start_client_interactive(struct x12_toplevel *view,
     struct wlr_surface *focus = seat->pointer_state.focused_surface;
     if (client->seat != seat || x12_pointer_grabbed(seat) || !focus ||
         seat->pointer_state.focused_client != client || seat->pointer_state.button_count != 1 ||
-        seat->pointer_state.grab_serial != serial ||
+        !seat->pointer_state.grab_button || seat->pointer_state.grab_serial != serial ||
         !walk_surfaces(view->window.surface, 0, 0, NULL, focus))
         return;
 

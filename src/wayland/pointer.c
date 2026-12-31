@@ -14,6 +14,22 @@ static void release(struct wl_client *client, struct wl_resource *resource)
     wl_resource_destroy(resource);
 }
 
+/* A client can bind several seats and keep an inert pointer resource
+ * after a capability change. Match the exact live binding on our seat. */
+static bool active_pointer(struct wlr_seat *seat, struct wl_client *client,
+                           struct wl_resource *pointer)
+{
+    if (!(seat->capabilities & WL_SEAT_CAPABILITY_POINTER)) return false;
+    struct wlr_seat_client *binding;
+    wl_list_for_each(binding, &seat->clients, link) {
+        if (binding->client != client) continue;
+        struct wl_resource *res;
+        wl_resource_for_each(res, &binding->pointers)
+            if (res == pointer) return wl_resource_get_user_data(res) != NULL;
+    }
+    return false;
+}
+
 struct relative {
     struct wl_resource *resource;
     struct wl_list link;
@@ -52,8 +68,7 @@ static void get_relative(struct wl_client *client, struct wl_resource *manager, 
         return;
     }
     wl_resource_set_implementation(res, &impl, NULL, relative_destroyed);
-    struct wlr_seat_client *seat = wlr_seat_client_from_pointer_resource(pointer);
-    if (!seat || seat->seat != server->seat) return;
+    if (!active_pointer(server->seat, client, pointer)) return;
     struct relative *r = calloc(1, sizeof(*r));
     if (!r) {
         wl_client_post_no_memory(client);
@@ -281,8 +296,7 @@ static void constrain(struct wl_client *client, struct wl_resource *manager, uin
     }
     wl_resource_set_implementation(res, locked ? (const void *)&lock_impl : (const void *)&confine_impl,
                                    NULL, constraint_destroyed);
-    struct wlr_seat_client *seat = wlr_seat_client_from_pointer_resource(pointer);
-    if (!seat || seat->seat != server->seat) return;
+    if (!active_pointer(server->seat, client, pointer)) return;
     struct x12_constraint *c = calloc(1, sizeof(*c));
     if (!c || !wlr_surface_synced_init(&c->synced, target, &sync, &c->pending, &c->current)) {
         free(c);

@@ -277,6 +277,11 @@ region so that large deltas cannot skip over gaps. Region updates and
 cursor position hints take effect on surface commit.
 
 X12 sends pointer motion and scroll frames to focused Wayland clients.
+X12 also dispatches buttons, keys and modifiers. Multiple bindings of
+the same input device in one client share an event serial. The seat
+records these serials for clipboard and popup requests. Only the press
+that started a pointer grab can authorize a drag, move or resize, and
+its serial expires when that button is released.
 Both axes of a scroll gesture share a frame. Version 8 and newer pointers
 receive high-resolution wheel units. Older pointers and X11 windows
 accumulate partial wheel steps independently on each axis. A direction

@@ -25,6 +25,50 @@ void x12_seat_motion(struct wlr_seat *seat, uint32_t time, double x, double y)
         if (wl_resource_get_user_data(res)) wl_pointer_send_motion(res, time, sx, sy);
 }
 
+void x12_seat_button(struct wlr_seat *seat, uint32_t time, uint32_t code, bool pressed)
+{
+    struct wlr_seat_pointer_state *p = &seat->pointer_state;
+    size_t i = 0;
+    while (i < p->button_count && p->buttons[i] != code) ++i;
+    if (pressed) {
+        if (i != p->button_count || i == WLR_POINTER_BUTTONS_CAP) return;
+        p->buttons[p->button_count++] = code;
+    } else {
+        if (i == p->button_count) return;
+        p->buttons[i] = p->buttons[--p->button_count];
+        /* Other held buttons retain focus, but cannot reuse this press
+         * to start a drag, move or resize after its release. */
+        if (code == p->grab_button) {
+            p->grab_button = 0;
+            p->grab_serial = 0;
+            p->grab_time = 0;
+        }
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &seat->last_event);
+    uint32_t serial = 0;
+    bool sent = false;
+    if (x12_pointer_grabbed(seat)) {
+        serial = p->grab->interface->button(p->grab, time, code, pressed);
+        sent = serial != 0;
+    } else if (p->focused_client) {
+        struct wl_resource *res;
+        wl_resource_for_each(res, &p->focused_client->pointers) {
+            if (!wl_resource_get_user_data(res)) continue;
+            if (!sent) {
+                serial = wlr_seat_client_next_serial(p->focused_client);
+                sent = true;
+            }
+            wl_pointer_send_button(res, serial, time, code, pressed);
+        }
+    }
+    if (pressed && p->button_count == 1) {
+        p->grab_serial = serial;
+        p->grab_button = sent ? code : 0;
+        p->grab_time = time;
+    }
+}
+
 void x12_seat_axis(struct x12_server *server, uint32_t time, unsigned axis, double delta,
                    int units, unsigned source, unsigned direction)
 {
