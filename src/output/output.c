@@ -16,7 +16,7 @@
 #include <wlr/backend/session.h>
 #include "../output/parent.h"
 #include <wlr/types/wlr_output.h>
-#include <wlr/types/wlr_output_management_v1.h>
+#include "management.h"
 #include "../wayland/presentation.h"
 #include <wlr/util/log.h>
 
@@ -290,7 +290,11 @@ static void new_output(struct wl_listener *listener, void *data)
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     wlr_output_state_set_enabled(&state, true);
-    struct wlr_output_mode *mode = wlr_output_preferred_mode(output);
+    struct wlr_output_mode *mode = NULL, *candidate;
+    wl_list_for_each(candidate, &output->modes, link) {
+        if (!mode || candidate->preferred) mode = candidate;
+        if (candidate->preferred) break;
+    }
     if (mode)
         wlr_output_state_set_mode(&state, mode);
     bool enabled = wlr_output_commit_state(output, &state);
@@ -353,50 +357,14 @@ fail:
     wlr_log(WLR_ERROR, "Could not initialize output %s", output->name);
 }
 
-static void publish_outputs(struct wl_listener *listener, void *data)
+bool x12_configure_outputs(struct x12_server *server, struct x12_head_state *heads,
+                           size_t count, bool apply)
 {
-    (void)data;
-    struct x12_server *server = wl_container_of(listener, server, layout_changed);
-    struct wlr_output_configuration_v1 *config = wlr_output_configuration_v1_create();
-    if (!config) return;
-    struct x12_monitor *entry;
-    wl_list_for_each(entry, &server->layout.outputs, link) {
-        struct wlr_output_configuration_head_v1 *head =
-            wlr_output_configuration_head_v1_create(config, entry->output);
-        if (!head) {
-            wlr_output_configuration_v1_destroy(config);
-            return;
-        }
-        head->state.x = entry->x;
-        head->state.y = entry->y;
-        struct x12_output *view = entry->output->data;
-        if (view && view->virtual_modes) {
-            struct wlr_output *out = entry->output;
-            int refresh = out->refresh > 0 ? out->refresh : 60000;
-            struct wlr_output_mode *mode;
-            wl_list_for_each(mode, &out->modes, link) {
-                if (mode->width == out->width && mode->height == out->height &&
-                    mode->refresh == refresh) {
-                    head->state.mode = mode;
-                    break;
-                }
-            }
-            if (!head->state.mode) head->state.mode = wlr_output_preferred_mode(out);
-        }
-    }
-    wlr_output_manager_v1_set_configuration(server->output_manager, config);
-}
+    if ((server->session && !server->session->active) || !count ||
+        count != (size_t)wl_list_length(&server->layout.outputs)) return false;
 
-static bool configure_outputs(struct x12_server *server,
-                              struct wlr_output_configuration_v1 *config, bool apply)
-{
-    if ((server->session && !server->session->active) || wl_list_empty(&config->heads) ||
-        wl_list_length(&config->heads) != wl_list_length(&server->layout.outputs))
-        return false;
-
-    struct wlr_output_configuration_head_v1 *head;
-    wl_list_for_each(head, &config->heads, link) {
-        struct wlr_output_head_v1_state *s = &head->state;
+    for (size_t i = 0; i < count; i++) {
+        struct x12_head_state *s = &heads[i];
         struct wlr_output *out = s->output;
         /* Leave room for scaled dimensions and differences between origins. */
         if (s->x < INT32_MIN / 4 || s->x > INT32_MAX / 4 ||
@@ -407,7 +375,7 @@ static bool configure_outputs(struct x12_server *server,
          * rollback path as RandR. The selected mode belongs to this head. */
         if (server->direct) {
             if (!s->mode || s->transform != out->transform || s->scale != out->scale ||
-                s->adaptive_sync_enabled || s->x || s->y) return false;
+                count != 1 || s->adaptive || s->x || s->y) return false;
             struct x12_mode mode = {s->mode->width, s->mode->height, s->mode->refresh};
             bool current = s->mode->width == out->width && s->mode->height == out->height &&
                 s->mode->refresh == (out->refresh > 0 ? out->refresh : 60000);
@@ -416,20 +384,36 @@ static bool configure_outputs(struct x12_server *server,
         struct x12_output *view = out->data;
         if (view && view->virtual_modes) {
             if (!s->mode) return false;
-            s->custom_mode.width = s->mode->width;
-            s->custom_mode.height = s->mode->height;
-            s->custom_mode.refresh = s->mode->refresh;
+            s->custom = (struct x12_mode){s->mode->width, s->mode->height, s->mode->refresh};
             s->mode = NULL;
         }
-        if (!s->mode && (s->custom_mode.width <= 0 || s->custom_mode.height <= 0 ||
-            s->custom_mode.width > 16384 || s->custom_mode.height > 16384 ||
-            (int64_t)s->custom_mode.width * s->custom_mode.height > 64 * 1024 * 1024 ||
-            s->custom_mode.refresh < 0 || s->custom_mode.refresh > 1000000)) return false;
+        if (!s->mode && (!s->custom.width || !s->custom.height ||
+            s->custom.width > 16384 || s->custom.height > 16384 ||
+            (uint64_t)s->custom.width * s->custom.height > 64 * 1024 * 1024 ||
+            s->custom.refresh > 1000000)) return false;
     }
 
-    size_t count = 0;
-    struct wlr_backend_output_state *states = wlr_output_configuration_v1_build_state(config, &count);
+    struct wlr_backend_output_state *states = calloc(count, sizeof(*states));
     if (!states) return false;
+    for (size_t i = 0; i < count; i++) {
+        struct x12_head_state *s = &heads[i];
+        struct wlr_output *out = s->output;
+        states[i].output = out;
+        struct wlr_output_state *state = &states[i].base;
+        wlr_output_state_init(state);
+        if (!out->enabled) wlr_output_state_set_enabled(state, true);
+        if (s->mode) {
+            if (s->mode != out->current_mode) wlr_output_state_set_mode(state, s->mode);
+        } else if (out->width != (int)s->custom.width || out->height != (int)s->custom.height ||
+                   out->refresh != (int)s->custom.refresh || out->current_mode) {
+            wlr_output_state_set_custom_mode(state, s->custom.width, s->custom.height,
+                                             s->custom.refresh);
+        }
+        if (s->scale != out->scale) wlr_output_state_set_scale(state, s->scale);
+        if (s->transform != out->transform) wlr_output_state_set_transform(state, s->transform);
+        if (s->adaptive != (out->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED))
+            wlr_output_state_set_adaptive_sync_enabled(state, s->adaptive);
+    }
     bool ok = wlr_backend_test(server->backend, states, count);
     if (ok && apply) {
         server->layout.configuring = true;
@@ -439,8 +423,8 @@ static bool configure_outputs(struct x12_server *server,
     for (size_t i = 0; i < count; i++) wlr_output_state_finish(&states[i].base);
     free(states);
     if (ok && apply) {
-        wl_list_for_each(head, &config->heads, link) {
-            struct wlr_output_head_v1_state *s = &head->state;
+        for (size_t i = 0; i < count; i++) {
+            struct x12_head_state *s = &heads[i];
             struct x12_monitor *m = x12_layout_get(&server->layout, s->output);
             m->automatic = false;
             m->x = s->x;
@@ -451,29 +435,6 @@ static bool configure_outputs(struct x12_server *server,
     return ok;
 }
 
-static void output_configuration(struct x12_server *server,
-                                 struct wlr_output_configuration_v1 *config, bool apply)
-{
-    if (configure_outputs(server, config, apply))
-        wlr_output_configuration_v1_send_succeeded(config);
-    else
-        wlr_output_configuration_v1_send_failed(config);
-    wlr_output_configuration_v1_destroy(config);
-    if (apply) x12_layout_update(&server->layout);
-}
-
-static void test_outputs(struct wl_listener *listener, void *data)
-{
-    struct x12_server *server = wl_container_of(listener, server, test_outputs);
-    output_configuration(server, data, false);
-}
-
-static void apply_outputs(struct wl_listener *listener, void *data)
-{
-    struct x12_server *server = wl_container_of(listener, server, apply_outputs);
-    output_configuration(server, data, true);
-}
-
 bool x12_output_init(struct x12_server *server)
 {
     if (!wlr_screencopy_manager_v1_create(server->display))
@@ -482,14 +443,7 @@ bool x12_output_init(struct x12_server *server)
     if (!server->scene || !x12_layout_init(&server->layout, server->display) ||
         !x12_presentation_init(server))
         return false;
-    server->output_manager = wlr_output_manager_v1_create(server->display);
-    if (!server->output_manager) return false;
-    server->layout_changed.notify = publish_outputs;
-    server->test_outputs.notify = test_outputs;
-    server->apply_outputs.notify = apply_outputs;
-    wl_signal_add(&server->layout.change, &server->layout_changed);
-    wl_signal_add(&server->output_manager->events.test, &server->test_outputs);
-    wl_signal_add(&server->output_manager->events.apply, &server->apply_outputs);
+    if (!x12_management_init(server)) return false;
     server->new_output.notify = new_output;
     wl_signal_add(&server->backend->events.new_output, &server->new_output);
     return true;

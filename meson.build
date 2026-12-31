@@ -113,6 +113,13 @@ control_code = custom_target('data-control-client-code',
   output: 'data-control-client-protocol.c',
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 
+management_header = custom_target('output-management-header',
+  input: 'protocols/output-management.xml', output: 'output-management-server.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+management_code = custom_target('output-management-code',
+  input: 'protocols/output-management.xml', output: 'output-management.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+
 executable('x12',
   control_header, control_code,
   'src/server/main.c',
@@ -124,6 +131,7 @@ executable('x12',
   'src/input/cursor.c',
   'src/input/theme.c',
   'src/output/output.c',
+  'src/output/management.c', management_header, management_code,
   'src/output/layout.c',
   xdg_output_header, xdg_output_code,
   'src/output/virtual.c',

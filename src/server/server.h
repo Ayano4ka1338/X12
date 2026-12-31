@@ -30,8 +30,9 @@ struct x12_server {
     struct x12_window *layer_keyboard;
     struct wlr_scene_rect *screen_saver;
     struct x12_layout layout;
-    struct wlr_output_manager_v1 *output_manager;
-    struct wl_listener layout_changed, test_outputs, apply_outputs;
+    struct wl_list output_managers;
+    uint32_t output_serial;
+    struct wl_listener layout_changed;
     struct wlr_seat *seat;
     struct wl_list decoration_managers;
     bool server_decorations;

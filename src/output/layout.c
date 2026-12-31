@@ -1,4 +1,5 @@
 #include "layout.h"
+#include "../core/geometry.h"
 #include "xdg-output-server.h"
 #include <math.h>
 #include <wlr/types/wlr_output.h>
@@ -149,6 +150,13 @@ bool x12_layout_init(struct x12_layout *layout, struct wl_display *display)
     return wl_global_create(display, &zxdg_output_manager_v1_interface, 3, layout, bind_manager) != NULL;
 }
 
+static void logical_size(const struct wlr_output *out, int *width, int *height)
+{
+    bool swap = x12_buffer_axes(out->transform).swap;
+    *width = (swap ? out->height : out->width) / out->scale;
+    *height = (swap ? out->width : out->height) / out->scale;
+}
+
 /* Place automatic outputs after manually positioned ones. Publish only once
  * all heads in a display configuration have their final logical positions. */
 void x12_layout_update(struct x12_layout *layout)
@@ -158,13 +166,13 @@ void x12_layout_update(struct x12_layout *layout)
     wl_list_for_each(m, &layout->outputs, link) {
         if (!m->automatic && m->output->enabled) {
             int w, h;
-            wlr_output_effective_resolution(m->output, &w, &h);
+            logical_size(m->output, &w, &h);
             if (m->x + w > right) right = m->x + w;
         }
     }
     wl_list_for_each(m, &layout->outputs, link) {
         int w, h;
-        wlr_output_effective_resolution(m->output, &w, &h);
+        logical_size(m->output, &w, &h);
         if (m->automatic) {
             m->x = right;
             m->y = 0;
@@ -187,7 +195,8 @@ static void committed(struct wl_listener *listener, void *data)
     struct wlr_output_event_commit *event = data;
     if (!m->layout->configuring && (event->state->committed &
         (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ENABLED |
-         WLR_OUTPUT_STATE_SCALE | WLR_OUTPUT_STATE_TRANSFORM)))
+         WLR_OUTPUT_STATE_SCALE | WLR_OUTPUT_STATE_TRANSFORM |
+         WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED)))
         x12_layout_update(m->layout);
 }
 

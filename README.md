@@ -128,6 +128,12 @@ interval. Headless sessions use the configured virtual frame period.
 X12 manages monitor placement, publishes logical geometry through
 `xdg-output` versions 1–3 and positions menus relative to their parent.
 Pointer movement and popup placement use the same monitor boundaries.
+X12 implements `zwlr_output_manager_v1` versions 1–4. Display settings
+clients can test a configuration before applying it. Changing a mode through
+RandR updates Wayland clients and invalidates outstanding configurations.
+The virtual output advertises the same resolutions and refresh rates to both
+protocols. Disabling an output remains unsupported.
+
 X12 handles `xdg-decoration` and KDE server decoration requests. It selects
 server frames for XDG windows managed through the X11 window manager and
 client frames otherwise. Window content and nested menus have separate
@@ -136,7 +142,7 @@ X12 tracks changes per buffer and composites the software cursor on native
 virtual frames. Moving the cursor repaints its previous and current bounds.
 
 X12 still requires wlroots for the scene tree and its damage events, core
-Wayland objects, XDG shell, seat and output integration, display configuration
+Wayland objects, XDG shell, seat and output integration, backend mode testing
 and DRM/KMS. Output scaling, output transforms and unsupported pixel
 formats use the wlroots renderer. Physical outputs and the fallback renderer use the
 wlroots output cursor API.
