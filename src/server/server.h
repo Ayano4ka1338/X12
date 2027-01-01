@@ -8,6 +8,7 @@
 #include <sys/types.h>
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
+#include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_scene.h>
 
 struct wlr_xdg_popup;
@@ -36,6 +37,7 @@ struct x12_server {
     uint32_t output_serial;
     struct wl_listener layout_changed;
     struct wlr_seat *seat;
+    struct wlr_keyboard_modifiers modifiers;
     struct wl_list decoration_managers;
     bool server_decorations;
     struct x12_cursor cursor;

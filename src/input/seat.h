@@ -4,9 +4,12 @@
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_keyboard.h>
 
+struct x12_server;
+size_t x12_pressed_keys(struct x12_server *server, uint32_t *keys, size_t capacity);
+
 uint32_t x12_seat_next_serial(struct wlr_seat_client *client);
 bool x12_seat_valid_serial(const struct wlr_seat_client *client, uint32_t serial);
-void x12_seat_keyboard_focus(struct wlr_seat *seat, struct wlr_surface *surface);
+void x12_seat_keyboard_focus(struct x12_server *server, struct wlr_surface *surface);
 void x12_seat_cancel_pointer_grab(struct wlr_seat *seat);
 void x12_seat_pointer_focus(struct wlr_seat *seat, struct wlr_surface *surface, double x, double y);
 
@@ -36,9 +39,9 @@ static inline uint32_t x12_modifier_mask(const struct wlr_keyboard *keyboard,
     return mask;
 }
 
-static inline uint32_t x12_active_modifiers(const struct wlr_keyboard *keyboard)
+static inline uint32_t x12_event_modifiers(const struct wlr_keyboard_modifiers *mods)
 {
-    return x12_modifier_mask(keyboard, keyboard->modifiers.depressed | keyboard->modifiers.latched);
+    return mods->depressed | mods->latched | mods->locked;
 }
 
 #endif

@@ -5564,7 +5564,7 @@ static void query_pointer(struct x11_client *client, uint32_t id)
     uint16_t state = 0;
     struct wlr_keyboard *keyboard = compositor->seat->keyboard_state.keyboard;
     if (keyboard)
-        state = x12_active_modifiers(keyboard);
+        state = x12_modifier_mask(keyboard, x12_event_modifiers(&compositor->modifiers));
     for (unsigned code = BTN_LEFT; code <= BTN_MIDDLE; ++code) {
         if (compositor->pointer_grab_buttons & (1u << (code - BTN_LEFT)))
             state |= Button1Mask << (x11_button(code) - 1);
@@ -8425,15 +8425,12 @@ static void request(struct x11_client *client, size_t size)
             put32(client, out + 4, 2);
             memset(out + 8, 0, 32);
             client->output_size = 40;
-            struct wlr_keyboard *keyboard = client->server->compositor->seat->keyboard_state.keyboard;
-            if (keyboard) {
-                for (size_t i = 0; i < keyboard->num_keycodes; ++i) {
-                    uint32_t code = keyboard->keycodes[i];
-                    if (code <= X11_MAX_KEYCODE - X11_MIN_KEYCODE) {
-                        code += X11_MIN_KEYCODE;
-                        out[8 + code / 8] |= 1u << (code % 8);
-                    }
-                }
+            uint32_t keys[KEY_CNT];
+            size_t count = x12_pressed_keys(client->server->compositor, keys, KEY_CNT);
+            for (size_t i = 0; i < count; ++i) {
+                if (keys[i] > X11_MAX_KEYCODE - X11_MIN_KEYCODE) continue;
+                uint32_t code = keys[i] + X11_MIN_KEYCODE;
+                out[8 + code / 8] |= 1u << (code % 8);
             }
             return;
         }
@@ -9289,13 +9286,11 @@ bool x12_x11_bridge_key(struct x12_window *window, uint32_t time, uint32_t code)
     struct x11_window *proxy = window->x11_proxy;
     if (!proxy || code > X11_MAX_KEYCODE - X11_MIN_KEYCODE)
         return false;
-    struct wlr_keyboard *keyboard = window->server->seat->keyboard_state.keyboard;
     const struct x12_input_event event = {
         .kind = X12_KEYBOARD_KEY,
         .time = time,
         .code = code,
-        .modifiers = keyboard ? keyboard->modifiers.depressed |
-            keyboard->modifiers.latched | keyboard->modifiers.locked : 0,
+        .modifiers = x12_event_modifiers(&window->server->modifiers),
         .pressed = true,
     };
     if (!activate_key_grab(proxy, code + X11_MIN_KEYCODE,

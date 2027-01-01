@@ -22,14 +22,14 @@
 #include <xkbcommon/xkbcommon-keysyms.h>
 #include <xkbcommon/xkbcommon-names.h>
 
+enum key_route { KEY_UP_STATE, KEY_CONSUMED, KEY_X11, KEY_WAYLAND };
+
 struct x12_keyboard {
     struct x12_server *server;
     struct wlr_keyboard *device;
     struct wl_list link;
     struct wl_listener key, modifiers, destroy;
-    bool vt_keys[KEY_CNT];
-    bool wayland_keys[KEY_CNT];
-    bool terminal_key, drag_escape;
+    uint8_t keys[KEY_CNT];
     struct wl_event_source *repeat_timer;
     struct x12_window *repeat_window;
     uint32_t repeat_key;
@@ -150,18 +150,62 @@ static struct x12_window *window_at(struct x12_server *server,
     return NULL;
 }
 
+/* Use one key set for Wayland focus changes and X11 QueryKeymap.
+ * Compositor shortcuts are not part of the client's pressed keys. */
+size_t x12_pressed_keys(struct x12_server *server, uint32_t *keys, size_t capacity)
+{
+    bool seen[KEY_CNT] = {0};
+    size_t count = 0;
+    struct x12_keyboard *kb;
+    wl_list_for_each(kb, &server->keyboards, link) {
+        for (size_t i = 0; i < kb->device->num_keycodes; ++i) {
+            uint32_t code = kb->device->keycodes[i];
+            if (code >= KEY_CNT || seen[code] || kb->keys[code] <= KEY_CONSUMED) continue;
+            if (count == capacity) return count;
+            keys[count++] = code;
+            seen[code] = true;
+        }
+    }
+    return count;
+}
+
+/* A held modifier affects the whole seat. Locks and layout belong to
+ * the selected keyboard. Translate held bits by name across keymaps. */
+static void publish_modifiers(struct x12_server *server)
+{
+    struct wlr_keyboard *active = server->seat->keyboard_state.keyboard;
+    struct wlr_keyboard_modifiers mods = {0};
+    if (active) {
+        mods = active->modifiers;
+        struct x12_keyboard *kb;
+        wl_list_for_each(kb, &server->keyboards, link) {
+            struct wlr_keyboard *other = kb->device;
+            if (other == active || !other->modifiers.depressed) continue;
+            mods.depressed |= x12_remap_modifiers(other->keymap, active->keymap,
+                                                   other->modifiers.depressed);
+        }
+    }
+    server->modifiers = mods;
+    x12_seat_modifiers(server->seat, &mods);
+    x12_x11_modifiers(server->x11, &mods);
+}
+
+static uint32_t shortcut_modifiers(struct x12_server *server)
+{
+    struct wlr_keyboard *kb = server->seat->keyboard_state.keyboard;
+    return kb ? x12_modifier_mask(kb, server->modifiers.depressed | server->modifiers.latched) : 0;
+}
+
 static void deliver_input_event(struct x12_window *window, enum x12_input_kind kind,
                                 uint32_t time, uint32_t code, bool pressed, bool repeat)
 {
-    struct wlr_keyboard *keyboard = window->server->seat->keyboard_state.keyboard;
     const struct x12_input_event event = {
         .kind = kind,
         .time = time,
         .code = code,
         .pressed = pressed,
         .repeat = repeat,
-        .modifiers = keyboard ? keyboard->modifiers.depressed |
-            keyboard->modifiers.latched | keyboard->modifiers.locked : 0,
+        .modifiers = x12_event_modifiers(&window->server->modifiers),
     };
     window->input(window, &event);
 }
@@ -195,9 +239,7 @@ static void update_hover(struct x12_server *server, struct x12_window *window, u
     struct x12_window *hover = window && window->input ? window : NULL;
     if (hover == server->pointer_hover)
         return;
-    struct wlr_keyboard *keyboard = server->seat->keyboard_state.keyboard;
-    uint32_t mods = keyboard ? keyboard->modifiers.depressed |
-        keyboard->modifiers.latched | keyboard->modifiers.locked : 0;
+    uint32_t mods = x12_event_modifiers(&server->modifiers);
     x12_x11_crossing(server->pointer_hover, hover, time, mods);
     server->pointer_hover = hover;
     memset(server->scroll, 0, sizeof(server->scroll));
@@ -448,8 +490,7 @@ void x12_pointer_button(struct x12_server *server, uint32_t time, uint32_t code,
         }
 
         if (pressed && window && surface) {
-            struct wlr_keyboard *keyboard = seat->keyboard_state.keyboard;
-            uint32_t modifiers = keyboard ? x12_active_modifiers(keyboard) : 0;
+            uint32_t modifiers = shortcut_modifiers(server);
             if (!explicit_grab && (modifiers & WLR_MODIFIER_ALT) &&
                 (code == BTN_LEFT || code == BTN_RIGHT) &&
                 x12_window_begin_interactive(window,
@@ -554,43 +595,74 @@ static int repeat_x11_key(void *data)
     return 0;
 }
 
+static struct x12_window *keyboard_target(struct x12_server *server)
+{
+    if (server->keyboard_grab) return server->keyboard_grab;
+    if (server->focused) return server->focused;
+    return server->nested_wayland || !server->x11 ? NULL : x12_x11_root_input(server->x11);
+}
+
+/* A seat exposes one logical key even if two keyboards hold it. Remember
+ * the original route until the last release, including a device removal. */
+static enum key_route other_key(struct x12_keyboard *keyboard, uint32_t code)
+{
+    struct x12_keyboard *other;
+    wl_list_for_each(other, &keyboard->server->keyboards, link)
+        if (other != keyboard && other->keys[code]) return other->keys[code];
+    return KEY_UP_STATE;
+}
+
+static void release_key(struct x12_keyboard *keyboard, uint32_t time, uint32_t code)
+{
+    enum key_route route = keyboard->keys[code];
+    keyboard->keys[code] = KEY_UP_STATE;
+    if (route == KEY_UP_STATE || route == KEY_CONSUMED || other_key(keyboard, code)) return;
+    struct x12_server *server = keyboard->server;
+    struct x12_window *window = keyboard_target(server);
+    if (window && window->input)
+        deliver_input(window, X12_KEYBOARD_KEY, time, code, false);
+    /* A grab may start after the Wayland client saw a modifier press. */
+    if (route == KEY_WAYLAND || !window || !window->input)
+        x12_seat_key(server->seat, time, code, WL_KEYBOARD_KEY_STATE_RELEASED);
+}
+
 static void dispatch_key(struct x12_keyboard *keyboard, struct wlr_keyboard_key_event *event)
 {
-    x12_screen_saver_set(keyboard->server, false);
-    bool pressed = event->state == WL_KEYBOARD_KEY_STATE_PRESSED;
     uint32_t code = event->keycode;
-    if (keyboard->repeat_timer && code == keyboard->repeat_key)
-        wl_event_source_timer_update(keyboard->repeat_timer, 0);
-    if (code == KEY_ESC && (keyboard->drag_escape || (pressed && keyboard->server->drag))) {
-        keyboard->drag_escape = pressed;
-        if (pressed) x12_drag_end(keyboard->server, false);
+    if (code >= KEY_CNT) return;
+    x12_screen_saver_set(keyboard->server, false);
+    if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        if (keyboard->repeat_timer && code == keyboard->repeat_key)
+            wl_event_source_timer_update(keyboard->repeat_timer, 0);
+        release_key(keyboard, event->time_msec, code);
+        return;
+    }
+    if (keyboard->keys[code]) return;
+    keyboard->keys[code] = other_key(keyboard, code);
+    if (keyboard->keys[code]) return;
+    if (keyboard->server->seat->keyboard_state.keyboard != keyboard->device) {
+        x12_seat_select_keyboard(keyboard->server->seat, keyboard->device);
+        publish_modifiers(keyboard->server);
+    }
+    keyboard->keys[code] = KEY_CONSUMED;
+    if (code == KEY_ESC && keyboard->server->drag) {
+        x12_drag_end(keyboard->server, false);
         return;
     }
     if (code == KEY_ENTER) {
-        if (!pressed && keyboard->terminal_key) {
-            keyboard->terminal_key = false;
-            return;
-        }
-        uint32_t mods = x12_active_modifiers(keyboard->device);
-        if (pressed && (mods & (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL | WLR_MODIFIER_SHIFT)) == WLR_MODIFIER_LOGO) {
-            if (!keyboard->terminal_key)
-                x12_terminal_open(keyboard->server);
-            keyboard->terminal_key = true;
+        uint32_t mods = shortcut_modifiers(keyboard->server);
+        if ((mods & (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL | WLR_MODIFIER_SHIFT)) == WLR_MODIFIER_LOGO) {
+            x12_terminal_open(keyboard->server);
             return;
         }
     }
-    if (!pressed && code < KEY_CNT && keyboard->vt_keys[code]) {
-        keyboard->vt_keys[code] = false;
-        return;
-    }
-    if (pressed && code < KEY_CNT && keyboard->server->session &&
-        keyboard->device->xkb_state) {
+    if (keyboard->server->session && keyboard->device->xkb_state) {
         xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->device->xkb_state, code + 8);
         unsigned vt = 0;
         if (sym >= XKB_KEY_XF86Switch_VT_1 && sym <= XKB_KEY_XF86Switch_VT_12) {
             vt = sym - XKB_KEY_XF86Switch_VT_1 + 1;
         } else {
-            uint32_t modifiers = x12_active_modifiers(keyboard->device);
+            uint32_t modifiers = shortcut_modifiers(keyboard->server);
             const uint32_t chord = WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT;
             if ((modifiers & chord) == chord) {
                 if (code >= KEY_F1 && code <= KEY_F10)
@@ -600,27 +672,17 @@ static void dispatch_key(struct x12_keyboard *keyboard, struct wlr_keyboard_key_
             }
         }
         if (vt) {
-            keyboard->vt_keys[code] = true;
             if (!x12_change_vt(keyboard->server, vt))
                 wlr_log(WLR_ERROR, "Could not switch to VT %u", vt);
             return;
         }
     }
-    if (keyboard->server->seat->keyboard_state.keyboard != keyboard->device) {
-        x12_seat_select_keyboard(keyboard->server->seat, keyboard->device);
-        x12_seat_modifiers(keyboard->server->seat, &keyboard->device->modifiers);
-        x12_x11_modifiers(keyboard->server->x11, &keyboard->device->modifiers);
-    }
-    struct x12_window *window = keyboard->server->keyboard_grab;
-    if (!window)
-        window = keyboard->server->focused;
-    if (!window && !keyboard->server->nested_wayland)
-        window = x12_x11_root_input(keyboard->server->x11);
+    struct x12_window *window = keyboard_target(keyboard->server);
     if (window && window->input) {
+        keyboard->keys[code] = KEY_X11;
         bool grabbed = keyboard->server->keyboard_grab != NULL;
-        deliver_input(window, X12_KEYBOARD_KEY, event->time_msec, event->keycode,
-                      event->state == WL_KEYBOARD_KEY_STATE_PRESSED);
-        if (pressed && keyboard->repeat_timer && keyboard->device->repeat_info.rate > 0 && !grabbed &&
+        deliver_input(window, X12_KEYBOARD_KEY, event->time_msec, code, true);
+        if (keyboard->repeat_timer && keyboard->device->repeat_info.rate > 0 && !grabbed &&
                 !keyboard->server->keyboard_grab && window == keyboard->server->focused &&
                 xkb_keymap_key_repeats(keyboard->device->keymap, code + 8)) {
             keyboard->repeat_window = window;
@@ -628,17 +690,13 @@ static void dispatch_key(struct x12_keyboard *keyboard, struct wlr_keyboard_key_
             int32_t delay = keyboard->device->repeat_info.delay;
             wl_event_source_timer_update(keyboard->repeat_timer, delay > 0 ? delay : 1);
         }
-        // A grab may start after the Wayland client saw a modifier press.
-        if (!pressed && code < KEY_CNT && keyboard->wayland_keys[code]) {
-            keyboard->wayland_keys[code] = false;
-            x12_seat_key(keyboard->server->seat, event->time_msec, code, event->state);
-        }
         return;
     }
-    if (pressed && window && x12_x11_bridge_key(window, event->time_msec, code))
+    if (window && x12_x11_bridge_key(window, event->time_msec, code)) {
+        keyboard->keys[code] = KEY_X11;
         return;
-    if (code < KEY_CNT)
-        keyboard->wayland_keys[code] = pressed && keyboard->server->seat->keyboard_state.focused_surface;
+    }
+    keyboard->keys[code] = KEY_WAYLAND;
     x12_seat_key(keyboard->server->seat, event->time_msec, code, event->state);
 }
 
@@ -673,8 +731,7 @@ static void modifiers(struct wl_listener *listener, void *data)
         }
     }
     x12_seat_select_keyboard(keyboard->server->seat, keyboard->device);
-    x12_seat_modifiers(keyboard->server->seat, state);
-    x12_x11_modifiers(keyboard->server->x11, state);
+    publish_modifiers(keyboard->server);
     flush_keyboard(keyboard->server);
 }
 
@@ -687,23 +744,8 @@ static void keyboard_destroy(struct wl_listener *listener, void *data)
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     uint32_t time = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-    for (unsigned code = 0; code < KEY_CNT; ++code) {
-        if (!keyboard->wayland_keys[code]) continue;
-        struct x12_keyboard *other;
-        bool held = false;
-        wl_list_for_each(other, &server->keyboards, link) {
-            if (other != keyboard && other->wayland_keys[code]) {
-                held = true;
-                break;
-            }
-        }
-        if (!held) x12_seat_key(server->seat, time, code, WL_KEYBOARD_KEY_STATE_RELEASED);
-    }
-    if (active) {
-        struct wlr_keyboard_modifiers cleared = {0};
-        x12_seat_modifiers(server->seat, &cleared);
-        x12_x11_modifiers(server->x11, &cleared);
-    }
+    for (unsigned code = 0; code < KEY_CNT; ++code)
+        if (keyboard->keys[code]) release_key(keyboard, time, code);
     wl_list_remove(&keyboard->key.link);
     wl_list_remove(&keyboard->modifiers.link);
     wl_list_remove(&keyboard->destroy.link);
@@ -713,10 +755,9 @@ static void keyboard_destroy(struct wl_listener *listener, void *data)
         if (!wl_list_empty(&server->keyboards)) {
             struct x12_keyboard *next = wl_container_of(server->keyboards.next, next, link);
             x12_seat_select_keyboard(server->seat, next->device);
-            x12_seat_modifiers(server->seat, &next->device->modifiers);
-            x12_x11_modifiers(server->x11, &next->device->modifiers);
         }
     }
+    publish_modifiers(server);
     update_seat_capabilities(server);
     if (keyboard->repeat_timer)
         wl_event_source_remove(keyboard->repeat_timer);
@@ -788,8 +829,10 @@ static void new_input(struct wl_listener *listener, void *data)
     wl_signal_add(&wlr_keyboard->events.modifiers, &keyboard->modifiers);
     wl_signal_add(&device->events.destroy, &keyboard->destroy);
     if (!server->parent) x12_keyboard_repeat(wlr_keyboard, 25, 600);
-    if (!server->seat->keyboard_state.keyboard)
+    if (!server->seat->keyboard_state.keyboard) {
         x12_seat_select_keyboard(server->seat, keyboard->device);
+        publish_modifiers(server);
+    }
     update_seat_capabilities(server);
     wlr_log(WLR_INFO, "Input keyboard: %s", device->name);
 }
@@ -837,10 +880,7 @@ bool x12_input_set_keymap(struct x12_server *server, struct xkb_keymap *map)
     free(devices);
     if (!ok) return false;
     if (server->parent) server->parent->local_keymap = true;
-    if (active) {
-        x12_seat_modifiers(server->seat, &active->modifiers);
-        x12_x11_modifiers(server->x11, &active->modifiers);
-    }
+    if (active) publish_modifiers(server);
     return true;
 }
 

@@ -301,10 +301,13 @@ change discards an unfinished step.
 X12 announces seat capabilities as devices connect and disconnect.
 Plugging in an additional keyboard leaves focus and the active keyboard
 unchanged until input arrives. X12 sends updated keymaps and repeat
-settings to Wayland clients when the active device changes. When several
-mice hold the same button, clients see a single press. Releasing or
-disconnecting the last mouse holding it ends the press. X12 cancels
-pointer grabs on session deactivation or loss of the pointer capability.
+settings to Wayland clients when the active device changes. X11 and
+Wayland share the set of held keys across keyboards. Holding Shift on one
+keyboard affects typing on another, including after a focus change.
+When multiple devices hold the same key or mouse button, clients receive
+one press and a release when the last device lets go or disconnects.
+X12 cancels pointer grabs on session deactivation or loss of the pointer
+capability.
 
 The XKEYBOARD interface exposes the active keyboard map, modifiers,
 state notifications and per-client detectable repeat. As with core X11,

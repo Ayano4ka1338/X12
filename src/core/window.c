@@ -40,7 +40,7 @@ void x12_window_set_focus(struct x12_server *server, struct x12_window *window)
         window->activate(window, true);
 
     /* Seat focus also routes selection offers on pointer-only seats. */
-    x12_seat_keyboard_focus(server->seat, window ? window->surface : NULL);
+    x12_seat_keyboard_focus(server, window ? window->surface : NULL);
 }
 
 bool x12_window_begin_interactive(struct x12_window *window, uint32_t edges,
@@ -91,5 +91,5 @@ void x12_window_hide(struct x12_window *window)
             return;
         }
     }
-    x12_seat_keyboard_focus(server->seat, NULL);
+    x12_seat_keyboard_focus(server, NULL);
 }

@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "keyboard.h"
 #include "seat.h"
+#include "../server/server.h"
+#include <linux/input-event-codes.h>
 #include <wlr/types/wlr_compositor.h>
 #include <time.h>
 #include <errno.h>
@@ -157,24 +159,21 @@ static void keyboard_surface_destroyed(struct wl_listener *listener, void *data)
     wl_signal_emit_mutable(&k->events.focus_change, &event);
 }
 
-void x12_seat_keyboard_focus(struct wlr_seat *seat, struct wlr_surface *surface)
+void x12_seat_keyboard_focus(struct x12_server *server, struct wlr_surface *surface)
 {
+    struct wlr_seat *seat = server->seat;
     struct wlr_seat_keyboard_state *k = &seat->keyboard_state;
-    struct wlr_keyboard *kb = k->keyboard;
-    const struct wlr_keyboard_modifiers idle = {0};
-    const struct wlr_keyboard_modifiers *mods = kb ? &kb->modifiers : &idle;
-    struct wl_array keys = {
-        .data = kb ? kb->keycodes : NULL,
-        .size = kb ? kb->num_keycodes * sizeof(*kb->keycodes) : 0,
-    };
+    if (k->grab == k->default_grab && surface == k->focused_surface) return;
+    uint32_t held[KEY_CNT];
+    size_t count = surface ? x12_pressed_keys(server, held, KEY_CNT) : 0;
+    struct wl_array keys = {.data = held, .size = count * sizeof(*held)};
     if (k->grab != k->default_grab) {
         if (surface)
-            k->grab->interface->enter(k->grab, surface, keys.data, kb ? kb->num_keycodes : 0, mods);
+            k->grab->interface->enter(k->grab, surface, held, count, &server->modifiers);
         else
             k->grab->interface->clear_focus(k->grab);
         return;
     }
-    if (surface == k->focused_surface) return;
     struct wlr_seat_keyboard_focus_change_event event = {
         .seat = seat, .old_surface = k->focused_surface, .new_surface = surface,
     };
@@ -199,7 +198,7 @@ void x12_seat_keyboard_focus(struct wlr_seat *seat, struct wlr_surface *surface)
         wl_resource_for_each(res, &k->focused_client->keyboards)
             if (wl_resource_get_user_data(res))
                 wl_keyboard_send_enter(res, serial, surface->resource, &keys);
-        send_modifiers(k->focused_client, mods);
+        send_modifiers(k->focused_client, &server->modifiers);
     }
     wl_signal_emit_mutable(&k->events.focus_change, &event);
 }
@@ -247,7 +246,7 @@ static int map_file(const char *text, size_t size)
     return -1;
 }
 
-static xkb_mod_mask_t remap(struct xkb_keymap *from, struct xkb_keymap *to, xkb_mod_mask_t mask)
+xkb_mod_mask_t x12_remap_modifiers(struct xkb_keymap *from, struct xkb_keymap *to, xkb_mod_mask_t mask)
 {
     xkb_mod_mask_t result = 0;
     for (unsigned i = 0; mask; ++i, mask >>= 1) {
@@ -273,7 +272,7 @@ static struct xkb_state *device_state(struct wlr_keyboard *kb, struct xkb_keymap
         const char *name = xkb_keymap_layout_get_name(kb->keymap, old->group);
         xkb_layout_index_t group = name ? xkb_keymap_layout_get_index(map, name) : XKB_LAYOUT_INVALID;
         xkb_state_update_mask(state, xkb_state_serialize_mods(state, XKB_STATE_MODS_DEPRESSED),
-            remap(kb->keymap, map, old->latched), remap(kb->keymap, map, old->locked),
+            x12_remap_modifiers(kb->keymap, map, old->latched), x12_remap_modifiers(kb->keymap, map, old->locked),
             0, 0, group == XKB_LAYOUT_INVALID ? 0 : group);
     }
     return state;
