@@ -159,10 +159,10 @@ bool x12_capture_clean_frame(struct wlr_output *output, struct wlr_output_state 
     wl_list_init(&cursors);
     wl_list_insert_list(&cursors, &output->cursors);
     wl_list_init(&output->cursors);
-    wlr_output_lock_attach_render(output, true);
+    x12_output_require_composition(output);
     x12_scene_damage_all(view->scene);
     bool ok = wlr_scene_output_build_state(view->scene, state, NULL);
-    wlr_output_lock_attach_render(output, false);
+    x12_output_release_composition(output);
     wl_list_insert_list(&output->cursors, &cursors);
     /* The capture consumed scene damage. Repaint the visible frame normally. */
     x12_output_repaint(output);

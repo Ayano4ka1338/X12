@@ -28,6 +28,7 @@ void x12_layout_attach(struct x12_layout *, struct x12_monitor *, struct wlr_sce
                        struct wl_display *);
 void x12_layout_detach(struct x12_monitor *);
 void x12_layout_update(struct x12_layout *);
+struct x12_monitor *x12_layout_resource(struct x12_layout *, struct wl_resource *);
 struct x12_monitor *x12_layout_get(struct x12_layout *, struct wlr_output *);
 void x12_layout_box(struct x12_layout *, struct wlr_output *, struct wlr_box *);
 struct wlr_output *x12_layout_at(struct x12_layout *, double x, double y);

@@ -13,6 +13,13 @@ struct x12_monitor *x12_layout_get(struct x12_layout *layout, struct wlr_output 
     return NULL;
 }
 
+/* A wl_output binding may outlive its connector. Only return monitors
+ * still attached to this layout, even for requests queued before unplug. */
+struct x12_monitor *x12_layout_resource(struct x12_layout *layout, struct wl_resource *resource)
+{
+    return x12_layout_get(layout, wl_resource_get_user_data(resource));
+}
+
 void x12_layout_box(struct x12_layout *layout, struct wlr_output *output, struct wlr_box *box)
 {
     *box = (struct wlr_box){0};
@@ -77,6 +84,27 @@ struct wlr_output *x12_layout_center(struct x12_layout *layout)
     return x12_layout_project(layout, &x, &y);
 }
 
+static void output_done(void *data)
+{
+    struct wlr_output *output = data;
+    output->idle_done = NULL;
+    struct wl_resource *resource;
+    wl_resource_for_each(resource, &output->resources) {
+        if (wl_resource_get_version(resource) >= WL_OUTPUT_DONE_SINCE_VERSION)
+            wl_output_send_done(resource);
+    }
+}
+
+/* Version 3 shares the core output batch. Use the same idle slot as
+ * mode changes so a single update produces one completion per binding. */
+static void schedule_done(struct wlr_output *output)
+{
+    if (!output->idle_done) {
+        output->idle_done = wl_event_loop_add_idle(output->event_loop, output_done, output);
+        if (!output->idle_done) output_done(output);
+    }
+}
+
 static void send_geometry(struct x12_monitor *m, struct wl_resource *resource, bool initial)
 {
     int version = wl_resource_get_version(resource);
@@ -88,7 +116,7 @@ static void send_geometry(struct x12_monitor *m, struct wl_resource *resource, b
             zxdg_output_v1_send_description(resource, m->output->description);
     }
     if (version < 3) zxdg_output_v1_send_done(resource);
-    else wlr_output_schedule_done(m->output);
+    else schedule_done(m->output);
 }
 
 static void description_changed(struct wl_listener *listener, void *data)
@@ -99,7 +127,7 @@ static void description_changed(struct wl_listener *listener, void *data)
     wl_resource_for_each(resource, &m->resources)
         if (wl_resource_get_version(resource) >= 3)
             zxdg_output_v1_send_description(resource, m->output->description ? m->output->description : "");
-    wlr_output_schedule_done(m->output);
+    schedule_done(m->output);
 }
 
 static void release(struct wl_client *client, struct wl_resource *resource)
@@ -123,8 +151,7 @@ static void get_output(struct wl_client *client, struct wl_resource *manager, ui
         wl_client_post_no_memory(client);
         return;
     }
-    struct x12_monitor *m = x12_layout_get(wl_resource_get_user_data(manager),
-                                           wlr_output_from_resource(output));
+    struct x12_monitor *m = x12_layout_resource(wl_resource_get_user_data(manager), output);
     wl_resource_set_implementation(resource, &impl, NULL, unlink_resource);
     wl_list_init(wl_resource_get_link(resource));
     if (!m) return;

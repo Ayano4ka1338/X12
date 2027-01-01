@@ -412,7 +412,7 @@ void x12_scene_damage_all(struct wlr_scene_output *scene)
 
 /* Rotating rectangles can reorder the region's bands. Rebuild them once
  * instead of repeatedly merging the growing region for each rectangle. */
-static bool set_frame_damage(struct wlr_scene_output *scene, struct wlr_output_state *state)
+static bool set_frame_damage(struct wlr_scene_output *scene, pixman_region32_t *changed)
 {
     struct wlr_output *out = scene->output;
     int count;
@@ -420,10 +420,9 @@ static bool set_frame_damage(struct wlr_scene_output *scene, struct wlr_output_s
     if (!count || out->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
         /* Transfer the region into this submission. New damage raised by
          * callbacks during the commit belongs to the next frame. */
-        pixman_region32_t empty = state->damage;
-        state->damage = scene->damage_ring.current;
+        pixman_region32_t empty = *changed;
+        *changed = scene->damage_ring.current;
         scene->damage_ring.current = empty;
-        state->committed |= WLR_OUTPUT_STATE_DAMAGE;
         return true;
     }
 
@@ -439,35 +438,33 @@ static bool set_frame_damage(struct wlr_scene_output *scene, struct wlr_output_s
         b = x12_buffer_box(axes, out->width, out->height, b);
         mapped[i] = (pixman_box32_t){b.x, b.y, b.x + b.width, b.y + b.height};
     }
-    pixman_region32_fini(&state->damage);
-    bool ok = pixman_region32_init_rects(&state->damage, mapped, count);
+    pixman_region32_fini(changed);
+    bool ok = pixman_region32_init_rects(changed, mapped, count);
     if (mapped != local) free(mapped);
     if (!ok) return false;
-    state->committed |= WLR_OUTPUT_STATE_DAMAGE;
     pixman_region32_clear(&scene->damage_ring.current);
     return true;
 }
 
-static bool render_frame(struct frame *frame, struct wlr_scene_output *scene,
-                         struct wlr_output_state *state)
+static struct x12_pixels *render_frame(struct frame *frame, struct wlr_scene_output *scene,
+                                       pixman_region32_t *changed)
 {
     struct wlr_output *out = scene->output;
-    if (!set_frame_damage(scene, state)) return false;
     if (out->transform != WL_OUTPUT_TRANSFORM_NORMAL)
         orient_frame(frame, out);
     pixman_region32_t damage;
     pixman_region32_init(&damage);
-    struct x12_pixels *page = x12_virtual_acquire(out, &state->damage, &damage);
+    struct x12_pixels *page = x12_virtual_acquire(out, changed, &damage);
     if (!page) {
         pixman_region32_fini(&damage);
-        return false;
+        return NULL;
     }
     bool ok = prepare_patch(frame, out, &damage) &&
         x12_compose(page->data, (size_t)out->width * 4, out->width, out->height,
                     &damage, frame->layers, frame->count);
     pixman_region32_fini(&damage);
-    if (ok) wlr_output_state_set_buffer(state, &page->buffer);
-    return ok;
+    /* Sampling callbacks may replace the output pages before commit. */
+    return ok ? x12_pixels_ref(page) : NULL;
 }
 
 static bool submit_native(struct wlr_scene_output *scene)
@@ -478,11 +475,12 @@ static bool submit_native(struct wlr_scene_output *scene)
         .output = out,
         .clip = {0, 0, swap ? out->height : out->width, swap ? out->width : out->height},
     };
-    struct wlr_output_state state;
-    x12_output_state_init(&state);
-    bool ok = collect(&frame, &scene->scene->tree, -scene->x, -scene->y) &&
-        cursor_layer(&frame, out) && render_frame(&frame, scene, &state);
-    if (ok) {
+    pixman_region32_t changed;
+    pixman_region32_init(&changed);
+    bool prepared = collect(&frame, &scene->scene->tree, -scene->x, -scene->y) &&
+        cursor_layer(&frame, out) && set_frame_damage(scene, &changed);
+    struct x12_pixels *page = prepared ? render_frame(&frame, scene, &changed) : NULL;
+    if (page) {
         struct wlr_scene_output_sample_event sample = {.output = scene};
         for (size_t i = 0; i < frame.count; i++) {
             struct wlr_scene_buffer *node = frame.layers[i].source;
@@ -491,19 +489,26 @@ static bool submit_native(struct wlr_scene_output *scene)
         }
     }
     free(frame.layers);
-    if (ok) {
+    bool ok = false;
+    if (page) {
         struct x12_copies *copies = x12_output_copies(out);
         copies->patch = &frame.patch;
-        ok = wlr_output_commit_state(out, &state);
+        /* Both the page and its damage are borrowed for this commit. */
+        const struct wlr_output_state submission = {
+            .committed = WLR_OUTPUT_STATE_DAMAGE | WLR_OUTPUT_STATE_BUFFER,
+            .damage = changed,
+            .buffer = &page->buffer,
+        };
+        ok = wlr_output_commit_state(out, &submission);
         copies->patch = NULL;
+        x12_pixels_unref(page);
     }
     free(frame.patch.pixels);
     if (!ok) {
         x12_virtual_invalidate(out);
-        if (state.committed & WLR_OUTPUT_STATE_DAMAGE)
-            x12_scene_damage_all(scene);
+        if (prepared) x12_scene_damage_all(scene);
     }
-    x12_output_state_finish(&state);
+    pixman_region32_fini(&changed);
     return ok;
 }
 

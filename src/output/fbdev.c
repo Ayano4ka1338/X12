@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fbdev.h"
+#include "frame.h"
 #include "../core/pixels.h"
 #include "damage.h"
 #include "nvidia.h"
@@ -633,7 +634,7 @@ bool x12_fbdev_add_output(struct x12_fbdev *fbdev)
     }
     // fbdev presents the software-rendered output, including the cursor.
     // Client buffers can have a layout the framebuffer copy cannot read.
-    wlr_output_lock_attach_render(output, true);
+    x12_output_require_composition(output);
     fbdev->commit.notify = commit;
     fbdev->destroy.notify = output_destroy;
     fbdev->session_active.notify = session_active;

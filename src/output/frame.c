@@ -1,7 +1,21 @@
 #include "frame.h"
+#include <assert.h>
 #include <stdlib.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output.h>
+
+/* Captures may overlap or run on a permanently composited framebuffer.
+ * The renderer consults this shared count before trying direct scanout. */
+void x12_output_require_composition(struct wlr_output *output)
+{
+    ++output->attach_render_locks;
+}
+
+void x12_output_release_composition(struct wlr_output *output)
+{
+    assert(output->attach_render_locks > 0);
+    --output->attach_render_locks;
+}
 
 void x12_output_frame_ready(struct wlr_output *output)
 {

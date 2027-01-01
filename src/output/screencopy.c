@@ -114,7 +114,7 @@ static void finish(struct frame *f)
     struct wlr_output *out = f->history->output;
     if (f->locked && out) {
         if (f->overlay) wlr_output_lock_software_cursors(out, false);
-        wlr_output_lock_attach_render(out, false);
+        x12_output_release_composition(out);
     }
     if (f->target) wlr_buffer_unlock(f->target);
     wl_resource_set_user_data(f->resource, NULL);
@@ -362,7 +362,7 @@ static void request_copy(struct wl_resource *res, struct wl_resource *buffer, bo
     }
     struct wlr_output *out = f->history->output;
     f->locked = true;
-    wlr_output_lock_attach_render(out, true);
+    x12_output_require_composition(out);
     if (f->overlay) wlr_output_lock_software_cursors(out, true);
     else if (!f->dma) wl_list_insert(&x12_output_copies(out)->clean, &f->clean_link);
     if (!damage || dirty(f)) x12_output_schedule_frame(out);
@@ -412,13 +412,14 @@ static void capture(struct wl_client *client, struct wl_resource *manager, uint3
         return;
     }
     wl_resource_set_implementation(res, &impl, NULL, frame_destroy);
-    struct wlr_output *out = wlr_output_from_resource(output);
-    if (!out || !out->enabled || !out->data) {
+    struct reader *reader = wl_resource_get_user_data(manager);
+    struct x12_monitor *monitor = x12_layout_resource(&reader->server->layout, output);
+    if (!monitor || !monitor->output->enabled || !monitor->output->data) {
         zwlr_screencopy_frame_v1_send_failed(res);
         return;
     }
+    struct wlr_output *out = monitor->output;
     struct frame *f = calloc(1, sizeof(*f));
-    struct reader *reader = wl_resource_get_user_data(manager);
     if (!f || !(f->history = history_for(reader, out))) {
         free(f);
         wl_client_post_no_memory(client);

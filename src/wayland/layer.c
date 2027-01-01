@@ -498,11 +498,15 @@ static void get_layer_surface(struct wl_client *client, struct wl_resource *shel
     }
     wl_resource_set_implementation(resource, &layer_surface_impl, NULL, NULL);
     wlr_surface_set_role_object(surface, resource);
-    struct wlr_output *output = output_resource ? wlr_output_from_resource(output_resource) :
-        x12_layout_at(&server->layout, server->cursor.x, server->cursor.y);
-    if (!output && !output_resource)
-        output = x12_layout_center(&server->layout);
-    if (!output || !x12_layout_get(&server->layout, output)) {
+    struct wlr_output *output;
+    if (output_resource) {
+        struct x12_monitor *monitor = x12_layout_resource(&server->layout, output_resource);
+        output = monitor ? monitor->output : NULL;
+    } else {
+        output = x12_layout_at(&server->layout, server->cursor.x, server->cursor.y);
+        if (!output) output = x12_layout_center(&server->layout);
+    }
+    if (!output) {
         zwlr_layer_surface_v1_send_closed(resource);
         return;
     }

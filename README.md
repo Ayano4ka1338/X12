@@ -136,6 +136,9 @@ interval. Headless sessions use the configured virtual frame period.
 X12 manages monitor placement, publishes logical geometry through
 `xdg-output` versions 1–3 and positions menus relative to their parent.
 Pointer movement and popup placement use the same monitor boundaries.
+Layer surfaces and screen captures resolve output bindings against the
+current layout. X12 groups version 3 geometry updates with the corresponding
+`wl_output.done` event.
 X12 implements `zwlr_output_manager_v1` versions 1–4. Display settings
 clients can test a configuration before applying it. Changing a mode through
 RandR updates Wayland clients and invalidates outstanding configurations.
@@ -156,8 +159,10 @@ virtual frames. Moving the cursor repaints its previous and current bounds.
 X12 coalesces repaint requests into one callback per output. If a frame
 is already in flight, the next repaint waits for backend completion.
 Headless outputs wake on the frame timer and nested outputs wake when
-the parent is ready. X12 tracks damage and buffer ownership for each
-submission. On native frames it transfers the damage region directly,
+the parent is ready. Each native frame holds a reference to its pixel
+page until submission finishes, including across mode changes. Overlapping
+screen captures keep composition enabled until the last capture ends.
+On native frames X12 transfers the damage region directly,
 transforming rectangles only for rotated or flipped outputs. Buffers
 outside the target or entirely covered by opaque layers do not force a
 switch to the fallback renderer.
