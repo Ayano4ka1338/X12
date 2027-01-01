@@ -2782,18 +2782,6 @@ static void create_window(struct x11_client *client, size_t size)
 
 static struct x11_property *export_property(struct x11_window *window, const char *name);
 
-/* WM_CLASS contains two bounded strings. Match the application class,
- * leaving game classes such as steam_app_730 alone. */
-static bool steam_client(struct x11_window *window)
-{
-    struct x11_property *prop = x11_property_find(&window->properties, XA_WM_CLASS);
-    if (!prop || prop->format != 8 || !prop->size) return false;
-    const char *instance = (const char *)prop->value;
-    size_t offset = strnlen(instance, prop->size) + 1;
-    return offset < prop->size && strnlen(instance + offset, prop->size - offset) == 5 &&
-           strncasecmp(instance + offset, "steam", 5) == 0;
-}
-
 /* i3 honors Motif border hints but ignores client positioning while tiled.
  * Only promote explicitly positioned, self-decorated normal windows, once
  * per managed lifetime. Leave subsequent layout decisions to the user. */
@@ -2837,8 +2825,7 @@ static void position_client_frame(struct x11_window *window)
         return;
     memcpy(addr.sun_path, path->value, path->size);
     char command[80];
-    snprintf(command, sizeof(command), "[id=%u] floating enable, border %s", window->id,
-             steam_client(window) ? "normal" : "none");
+    snprintf(command, sizeof(command), "[id=%u] floating enable, border none", window->id);
     int fd = x12_i3_command(&addr, wm->pid, command);
     window->positioned = fd >= 0;
     if (fd >= 0) close(fd);
