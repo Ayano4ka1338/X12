@@ -21,6 +21,8 @@ struct x12_nvidia {
     VkDeviceMemory memory;
     void *mapped;
     VkFence ready;
+    VkSemaphore acquired, *uploaded;
+    bool in_flight;
     VkExtent2D extent;
     uint32_t count;
     VkImage *images;
@@ -43,6 +45,10 @@ void x12_nvidia_close(struct x12_nvidia *nv)
     if (nv->device) {
         VkDevice d = nv->device;
         vkDeviceWaitIdle(d);
+        vkDestroySemaphore(d, nv->acquired, NULL);
+        if (nv->uploaded)
+            for (uint32_t i = 0; i < nv->count; i++)
+                vkDestroySemaphore(d, nv->uploaded[i], NULL);
         vkDestroyFence(d, nv->ready, NULL);
         vkDestroyCommandPool(d, nv->pool, NULL);
         if (nv->mapped)
@@ -56,6 +62,7 @@ void x12_nvidia_close(struct x12_nvidia *nv)
         vkDestroySurfaceKHR(nv->instance, nv->surface, NULL);
     if (nv->instance)
         vkDestroyInstance(nv->instance, NULL);
+    free(nv->uploaded);
     free(nv->images);
     free(nv);
 }
@@ -215,6 +222,24 @@ static bool prepare_upload(struct x12_nvidia *nv, uint32_t family)
     return false;
 }
 
+static bool prepare_images(struct x12_nvidia *nv)
+{
+    TRY(vkGetSwapchainImagesKHR(nv->device, nv->chain, &nv->count, NULL));
+    nv->images = calloc(nv->count, sizeof(*nv->images));
+    if (!nv->images)
+        return false;
+    TRY(vkGetSwapchainImagesKHR(nv->device, nv->chain, &nv->count, nv->images));
+    /* Presentation can still be waiting after the upload fence signals.
+     * Reacquiring that same image makes its semaphore safe to reuse. */
+    nv->uploaded = calloc(nv->count, sizeof(*nv->uploaded));
+    if (!nv->uploaded) return false;
+    VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    TRY(vkCreateSemaphore(nv->device, &info, NULL, &nv->acquired));
+    for (uint32_t i = 0; i < nv->count; i++)
+        TRY(vkCreateSemaphore(nv->device, &info, NULL, &nv->uploaded[i]));
+    return true;
+}
+
 static bool initialize(struct x12_nvidia *nv, bool probe)
 {
     if (!find_display(nv))
@@ -301,12 +326,7 @@ static bool initialize(struct x12_nvidia *nv, bool probe)
     }
     if (chain.presentMode == VK_PRESENT_MODE_FIFO_KHR)
         TRY(vkCreateSwapchainKHR(nv->device, &chain, NULL, &nv->chain));
-    TRY(vkGetSwapchainImagesKHR(nv->device, nv->chain, &nv->count, NULL));
-    nv->images = calloc(nv->count, sizeof(*nv->images));
-    if (!nv->images)
-        return false;
-    TRY(vkGetSwapchainImagesKHR(nv->device, nv->chain, &nv->count, nv->images));
-    return true;
+    return prepare_images(nv);
 }
 
 struct x12_nvidia *x12_nvidia_open(bool probe, struct x12_modes *modes)
@@ -326,18 +346,21 @@ struct x12_nvidia *x12_nvidia_open(bool probe, struct x12_modes *modes)
 enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
                         const pixman_region32_t *damage)
 {
+    /* Wait only when the CPU needs to overwrite the previous upload. */
+    if (nv->in_flight) {
+        TRY(vkWaitForFences(nv->device, 1, &nv->ready, VK_TRUE, UINT64_MAX));
+        TRY(vkResetFences(nv->device, 1, &nv->ready));
+        nv->in_flight = false;
+    }
     /* Keep staging current even when image acquisition times out. */
     if (damage) x12_copy_damage(nv->mapped, (size_t)nv->extent.width * 4, pixels, stride, damage);
     uint32_t index;
     VkResult r = vkAcquireNextImageKHR(nv->device, nv->chain, 50000000,
-                                        VK_NULL_HANDLE, nv->ready, &index);
+                                        nv->acquired, VK_NULL_HANDLE, &index);
     if (r == VK_TIMEOUT || r == VK_NOT_READY)
         return X12_PRESENT_BUSY;
     if (r != VK_SUBOPTIMAL_KHR && !check(r, "vkAcquireNextImageKHR"))
         return X12_PRESENT_FAILED;
-    TRY(vkWaitForFences(nv->device, 1, &nv->ready, VK_TRUE, UINT64_MAX));
-    TRY(vkResetFences(nv->device, 1, &nv->ready));
-
     VkCommandBuffer cmd = nv->cmd;
     VkCommandBufferBeginInfo begin = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -354,7 +377,7 @@ enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pi
         .image = nv->images[index],
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
     };
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 0, NULL, 0, NULL, 1, &barrier);
     VkBufferImageCopy copy = {
         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -368,16 +391,19 @@ enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pi
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                          0, 0, NULL, 0, NULL, 1, &barrier);
     TRY(vkEndCommandBuffer(cmd));
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo submit = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &nv->acquired,
+        .pWaitDstStageMask = &stage,
         .commandBufferCount = 1, .pCommandBuffers = &cmd,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &nv->uploaded[index],
     };
     TRY(vkQueueSubmit(nv->queue, 1, &submit, nv->ready));
-    // One upload at a time. Finish before reusing the staging buffer or leaving the VT.
-    TRY(vkWaitForFences(nv->device, 1, &nv->ready, VK_TRUE, UINT64_MAX));
-    TRY(vkResetFences(nv->device, 1, &nv->ready));
+    nv->in_flight = true;
     VkPresentInfoKHR present = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &nv->uploaded[index],
         .swapchainCount = 1, .pSwapchains = &nv->chain, .pImageIndices = &index,
     };
     r = vkQueuePresentKHR(nv->queue, &present);
