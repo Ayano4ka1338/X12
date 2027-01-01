@@ -21,8 +21,8 @@ struct x12_toplevel {
     double grab_x, grab_y;
     uint32_t resize_edges, resize_serial;
     int requested_width, requested_height;
-    struct wl_event_source *resize_configure_timer;
-    bool resize_configure_pending;
+    struct wl_listener resize_ack;
+    bool resize_waiting, resize_pending;
     struct wl_event_source *bridge_fit_timer;
     uint32_t bridge_serial;
     int bridge_width, bridge_height;
@@ -106,14 +106,25 @@ static uint32_t schedule_size(struct wlr_xdg_toplevel *xdg, int width, int heigh
     return wlr_xdg_surface_schedule_configure(xdg->base);
 }
 
-static int send_resize_configure(void *data)
+/* Fold motion into an unsent configure. Once sent, keep just the latest
+ * size until the client acknowledges it, independently of monitor speed. */
+static void send_resize(struct x12_toplevel *view)
 {
-    struct x12_toplevel *view = data;
-    view->resize_configure_pending = false;
-    if (view->resize_edges && !view->window.x11_proxy)
-        view->resize_serial = schedule_size(view->xdg,
-            view->requested_width, view->requested_height);
-    return 0;
+    view->resize_pending = false;
+    view->resize_waiting = true;
+    view->resize_serial = schedule_size(view->xdg,
+        view->requested_width, view->requested_height);
+}
+
+static void resize_ack(struct wl_listener *listener, void *data)
+{
+    struct x12_toplevel *view = wl_container_of(listener, view, resize_ack);
+    const struct wlr_xdg_surface_configure *config = data;
+    if (!view->resize_waiting || config->serial != view->resize_serial) return;
+    view->resize_waiting = false;
+    if (view->resize_pending && view->window.server->interactive_window == &view->window &&
+        !view->xdg->scheduled.fullscreen && !view->xdg->scheduled.maximized)
+        send_resize(view);
 }
 
 static void xdg_scene_destroy(struct wl_listener *listener, void *data)
@@ -419,25 +430,20 @@ static void update_interactive(struct x12_window *window)
         return;
     view->requested_width = width;
     view->requested_height = height;
-    if (window->x11_proxy)
-        x12_x11_resize_bridged_window(window, width, height);
-    else {
-        if (view->resize_configure_timer) {
-            if (!view->resize_configure_pending) {
-                view->resize_configure_pending = true;
-                wl_event_source_timer_update(view->resize_configure_timer, 16);
-            }
-        } else
-            view->resize_serial = schedule_size(view->xdg, width, height);
+    if (window->x11_proxy) {
+        x12_x11_resize_from_edges(window, &geometry, view->resize_edges, width, height);
+    } else if (view->resize_waiting && (!view->xdg->base->configure_idle ||
+               view->xdg->base->scheduled_serial != view->resize_serial)) {
+        view->resize_pending = true;
+    } else {
+        send_resize(view);
     }
 }
 
 static void end_interactive(struct x12_window *window)
 {
     struct x12_toplevel *view = wl_container_of(window, view, window);
-    if (view->resize_configure_timer)
-        wl_event_source_timer_update(view->resize_configure_timer, 0);
-    view->resize_configure_pending = false;
+    view->resize_waiting = view->resize_pending = false;
     if (view->resize_edges && window->surface->mapped && !window->x11_proxy) {
         view->xdg->scheduled.resizing = false;
         view->resize_serial = schedule_size(view->xdg,
@@ -711,8 +717,7 @@ static void destroy(struct wl_listener *listener, void *data)
     wlr_scene_node_destroy(&view->window.tree->node);
     if (view->bridge_fit_timer)
         wl_event_source_remove(view->bridge_fit_timer);
-    if (view->resize_configure_timer)
-        wl_event_source_remove(view->resize_configure_timer);
+    wl_list_remove(&view->resize_ack.link);
     free(view);
 }
 
@@ -771,8 +776,8 @@ static void new_toplevel(struct wl_listener *listener, void *data)
         return;
     }
     view->xdg = xdg;
-    view->resize_configure_timer = wl_event_loop_add_timer(
-        wl_display_get_event_loop(server->display), send_resize_configure, view);
+    view->resize_ack.notify = resize_ack;
+    wl_signal_add(&xdg->base->events.ack_configure, &view->resize_ack);
     view->window.activate = activate;
     view->window.configure_size = configure_size;
     view->window.close = close_window;

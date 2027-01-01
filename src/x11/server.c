@@ -236,7 +236,7 @@ struct x11_window {
     uint16_t width, height;
     uint16_t border_width;
     uint8_t bit_gravity, win_gravity, visibility;
-    bool visibility_valid;
+    bool visibility_valid, awaiting_repaint;
     bool mapped, client_frame, positioned, override_redirect, input_only, background_none, pixels_pending, exported;
 };
 
@@ -376,6 +376,7 @@ static void clear_window_pixels(struct x11_window *window)
         wl_list_init(&window->pending_link);
     }
     window->damage = (struct wlr_box){0};
+    window->awaiting_repaint = false;
     if (!window->pixels)
         return;
     window->owner->server->backing_pixels -=
@@ -3488,7 +3489,7 @@ static void replace_window_pixels(struct x11_window *window, struct x12_pixels *
 
 /* A single X11 repaint can span dozens of PutImage requests. Keep the
  * writable buffer until the next display frame, not just the next socket read. */
-void x12_x11_flush_pixels(struct x12_x11 *server)
+bool x12_x11_flush_pixels(struct x12_x11 *server, bool allow_defer)
 {
     struct x11_outline *o = &server->outline;
     if (o->pending) {
@@ -3501,6 +3502,12 @@ void x12_x11_flush_pixels(struct x12_x11 *server)
     }
     struct x11_window *window, *next;
     wl_list_for_each_safe(window, next, &server->pending_pixels, pending_link) {
+        /* Keep the last complete image for one refresh while the client
+         * handles Expose. Synchronous captures must see current pixels. */
+        if (window->awaiting_repaint) {
+            window->awaiting_repaint = false;
+            if (allow_defer && window->mapped) continue;
+        }
         wl_list_remove(&window->pending_link);
         wl_list_init(&window->pending_link);
         struct x11_window *root = window;
@@ -3518,6 +3525,7 @@ void x12_x11_flush_pixels(struct x12_x11 *server)
         window->damage = (struct wlr_box){0};
         clip_window_scene(window, false);
     }
+    return !wl_list_empty(&server->pending_pixels);
 }
 
 static void schedule_pixels(struct x11_window *window)
@@ -3565,6 +3573,7 @@ static void set_window_exported(struct x11_window *window, bool exported)
 static bool publish_region(struct x11_window *window, struct x12_pixels *pixels,
                            struct wlr_box rect)
 {
+    window->awaiting_repaint = false;
     x12_box_extend(&window->damage, &rect);
     export_damage(window);
     if (pixels == window->pixels)
@@ -3634,15 +3643,14 @@ static bool resize_window_pixels(struct x11_window *window, uint16_t width, uint
     if (!pixels)
         return false;
 
-    /* ForgetGravity invalidates the entire drawable, including windows
-     * with undefined background. The previous scene buffer remains visible
-     * until the replacement frame is published. */
-    if (gravity == ForgetGravity)
+    /* With background None the exposed pixels are undefined. Keep the
+     * overlap as a preview while still sending a full Expose for ForgetGravity. */
+    if (gravity == ForgetGravity && !window->background_none)
         *preserved = (struct wlr_box){0};
     /* Sample the most frequent existing color for undefined exposed pixels.
      * This avoids stretching glyphs or copying scrollbar pixels into margins. */
     uint32_t fallback = window->background_pixel;
-    if (window->background_none) {
+    if (window->background_none && (preserved->width != width || preserved->height != height)) {
         uint32_t colors[64];
         unsigned counts[64] = {0}, used = 0, best = 0;
         for (unsigned row = 0; row < 8; ++row) {
@@ -3685,6 +3693,8 @@ static bool resize_window_pixels(struct x11_window *window, uint16_t width, uint
         x12_pixels_unref(pixels);
         return false;
     }
+    window->awaiting_repaint = gravity == ForgetGravity && !window->background_none &&
+        window->mapped && window->content->buffer && (window_event_mask(window) & ExposureMask);
     return true;
 }
 
@@ -9323,6 +9333,27 @@ void x12_x11_request_bridge_move(struct x12_window *window, int x, int y)
     request_managed_geometry(proxy, CWX | CWY,
         event_coordinate(x - proxy->border_width), event_coordinate(y - proxy->border_width),
         proxy->width, proxy->height);
+}
+
+/* Move the dragged edges in the same WM request as the size change. */
+void x12_x11_resize_from_edges(struct x12_window *window, const struct wlr_box *initial,
+                               unsigned edges, int width, int height)
+{
+    struct x11_window *proxy = window->x11_proxy;
+    if (!proxy || width <= 0 || width > UINT16_MAX || height <= 0 || height > UINT16_MAX)
+        return;
+    uint16_t mask = CWWidth | CWHeight;
+    double x = (double)initial->x - proxy->border_width;
+    double y = (double)initial->y - proxy->border_width;
+    if (edges & WLR_EDGE_LEFT) {
+        x += initial->width - width;
+        mask |= CWX;
+    }
+    if (edges & WLR_EDGE_TOP) {
+        y += initial->height - height;
+        mask |= CWY;
+    }
+    request_managed_geometry(proxy, mask, event_coordinate(x), event_coordinate(y), width, height);
 }
 
 void x12_x11_resize_bridged_window(struct x12_window *window, int width, int height)

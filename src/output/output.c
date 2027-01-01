@@ -133,8 +133,7 @@ static void frame(struct wl_listener *listener, void *data)
     if (output->server->session && !output->server->session->active) {
         return;
     }
-    if (output->server->x11)
-        x12_x11_flush_pixels(output->server->x11);
+    bool deferred = output->server->x11 && x12_x11_flush_pixels(output->server->x11, true);
     if (output->server->screen_saver)
         x12_scene_stack(&output->server->screen_saver->node, NULL, X12_ABOVE);
     uint32_t previous = output->scene->output->commit_seq;
@@ -142,6 +141,7 @@ static void frame(struct wl_listener *listener, void *data)
         x12_presentation_frame(&output->timing, output->scene,
             output->sprite.visible ? output->server->cursor_surface : NULL,
             output->server->presentation_requests && previous != output->scene->output->commit_seq);
+    if (deferred) x12_output_schedule_frame(output->scene->output);
 }
 
 static void request_state(struct wl_listener *listener, void *data)
@@ -213,7 +213,7 @@ static bool read_capture(struct wlr_buffer *buffer, struct wlr_output *out,
 
 uint32_t *x12_output_capture(struct x12_server *server, struct wlr_box area)
 {
-    x12_x11_flush_pixels(server->x11);
+    x12_x11_flush_pixels(server->x11, false);
     uint32_t *pixels = calloc((size_t)area.width * area.height, sizeof(*pixels));
     if (!pixels)
         return NULL;
