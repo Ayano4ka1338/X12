@@ -111,6 +111,11 @@ layer_shell = custom_target('wlr-layer-shell-header',
   output: 'wlr-layer-shell-unstable-v1-protocol.h',
   command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
 
+layer_shell_client = custom_target('layer-shell-client-header',
+  input: 'protocols/wlr-layer-shell-unstable-v1.xml',
+  output: 'layer-shell-client.h',
+  command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+
 layer_shell_code = custom_target('wlr-layer-shell-code',
   input: 'protocols/wlr-layer-shell-unstable-v1.xml',
   output: 'wlr-layer-shell-unstable-v1-protocol.c',
@@ -177,7 +182,7 @@ executable('x12',
   relative_header, relative_code, constraints_code,
   'src/wayland/surface.c',
   'src/wayland/layer.c',
-  layer_shell, layer_shell_code,
+  layer_shell, layer_shell_client, layer_shell_code,
   'src/wayland/export.c',
   xdg_client_header, xdg_client_code,
   'src/wayland/decoration.c',

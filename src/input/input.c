@@ -605,7 +605,9 @@ static int repeat_x11_key(void *data)
 
 static struct x12_window *keyboard_target(struct x12_server *server)
 {
-    if (server->keyboard_grab) return server->keyboard_grab;
+    /* The nested seat delivers keys to exported surfaces. Applying the
+     * X11 grab before that would also capture unrelated Wayland clients. */
+    if (!server->nested_wayland && server->keyboard_grab) return server->keyboard_grab;
     if (server->focused) return server->focused;
     return server->nested_wayland || !server->x11 ? NULL : x12_x11_root_input(server->x11);
 }

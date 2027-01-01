@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "export.h"
+#include "layer-shell-client.h"
 #include "../core/pixels.h"
 #include "pointer-constraints-client.h"
 #include "../server/server.h"
@@ -50,6 +51,7 @@ struct x12_export {
     struct wl_compositor *compositor;
     struct wl_shm *shm;
     struct xdg_wm_base *shell;
+    struct zwlr_layer_shell_v1 *layers;
     struct zxdg_decoration_manager_v1 *decoration_manager;
     struct wl_seat *seat;
     struct x12_server *local;
@@ -80,6 +82,9 @@ struct export_view {
     struct wl_surface *surface;
     struct wl_callback *frame_callback;
     struct wl_event_source *draw_idle;
+    struct zwlr_layer_surface_v1 *layer;
+    bool layer_keyboard;
+    int layer_x, layer_y;
     struct xdg_surface *xdg;
     struct xdg_toplevel *toplevel;
     struct xdg_popup *popup;
@@ -149,13 +154,17 @@ static void frame_done(void *data, struct wl_callback *callback, uint32_t time)
 
 static const struct wl_callback_listener frame_listener = {.done = frame_done};
 
-static void surface_configure(void *data, struct xdg_surface *surface, uint32_t serial)
+static void queue_configure(struct export_view *view, uint32_t serial)
 {
-    struct export_view *view = data;
-    (void)surface;
     view->configure_serial = serial;
     view->configure_pending = true;
     x12_export_schedule(view->bridge);
+}
+
+static void surface_configure(void *data, struct xdg_surface *surface, uint32_t serial)
+{
+    (void)surface;
+    queue_configure(data, serial);
 }
 static const struct xdg_surface_listener surface_listener = {.configure = surface_configure};
 
@@ -524,6 +533,9 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     else if (!strcmp(interface, "xdg_wm_base")) {
         bridge->shell = wl_registry_bind(registry, name, &xdg_wm_base_interface, 1);
         xdg_wm_base_add_listener(bridge->shell, &shell_listener, bridge);
+    } else if (!strcmp(interface, zwlr_layer_shell_v1_interface.name) && !bridge->layers) {
+        bridge->layers = wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface,
+                                          version < 4 ? version : 4);
     } else if (!strcmp(interface, zxdg_decoration_manager_v1_interface.name) &&
                !bridge->decoration_manager) {
         bridge->decoration_manager = wl_registry_bind(registry, name,
@@ -548,7 +560,11 @@ static void view_destroy(struct export_view *view)
     struct x12_export *bridge = view->bridge;
     if (bridge->confined_view == view) x12_export_confine(bridge, 0);
     if (bridge->pointer_view == view) bridge->pointer_view = NULL;
-    if (bridge->keyboard_view == view) { bridge->keyboard_view = NULL; x12_x11_export_focus(bridge->x11, 0); }
+    if (bridge->keyboard_view == view) {
+        bridge->keyboard_view = NULL;
+        wl_event_source_timer_update(bridge->repeat_timer, 0);
+        x12_x11_export_focus(bridge->x11, 0);
+    }
     struct export_buffer *buffer, *next;
     wl_list_for_each_safe(buffer, next, &view->buffers, link) {
         if (buffer->busy) {
@@ -567,9 +583,10 @@ static void view_destroy(struct export_view *view)
         wl_callback_destroy(view->frame_callback);
     if (view->popup)
         xdg_popup_destroy(view->popup);
-    else
+    if (view->toplevel)
         xdg_toplevel_destroy(view->toplevel);
-    xdg_surface_destroy(view->xdg);
+    if (view->xdg) xdg_surface_destroy(view->xdg);
+    if (view->layer) zwlr_layer_surface_v1_destroy(view->layer);
     wl_surface_destroy(view->surface);
     wl_list_remove(&view->link); free(view->title); free(view->app_id); free(view);
 }
@@ -675,6 +692,15 @@ struct x12_pixels *x12_export_acquire_page(struct x12_export *bridge, uint32_t i
     return NULL;
 }
 
+static void ack_configure(struct export_view *view)
+{
+    view->configure_ack_pending = false;
+    if (view->layer)
+        zwlr_layer_surface_v1_ack_configure(view->layer, view->configure_serial);
+    else
+        xdg_surface_ack_configure(view->xdg, view->configure_serial);
+}
+
 static void draw_view(void *data)
 {
     struct export_view *view = data;
@@ -688,8 +714,7 @@ static void draw_view(void *data)
     bool unchanged = same_size && view->generation == generation;
     if (unchanged) {
         if (view->configure_ack_pending) {
-            xdg_surface_ack_configure(view->xdg, view->configure_serial);
-            view->configure_ack_pending = false;
+            ack_configure(view);
             wl_surface_commit(view->surface);
             update_session(bridge, false);
         }
@@ -717,10 +742,8 @@ static void draw_view(void *data)
             return;
     }
     buffer->busy = true;
-    if (view->configure_ack_pending) {
-        xdg_surface_ack_configure(view->xdg, view->configure_serial);
-        view->configure_ack_pending = false;
-    }
+    if (view->configure_ack_pending)
+        ack_configure(view);
     if (!view->frame_callback) {
         view->frame_callback = wl_surface_frame(view->surface);
         if (view->frame_callback)
@@ -729,7 +752,7 @@ static void draw_view(void *data)
     wl_surface_attach(view->surface, buffer->buffer, 0, 0);
     wl_surface_damage(view->surface, 0, 0, width, height);
     wl_surface_commit(view->surface);
-    if (!view->drawn && !view->popup)
+    if (!view->drawn && view->toplevel)
         x12_export_schedule(bridge);
     view->drawn = true;
     view->generation = generation;
@@ -768,30 +791,105 @@ bool x12_export_frame(struct x12_export *bridge, uint32_t id, int width, int hei
     return false;
 }
 
+static void layer_configure(void *data, struct zwlr_layer_surface_v1 *layer,
+                            uint32_t serial, uint32_t width, uint32_t height)
+{
+    (void)layer; (void)width; (void)height;
+    queue_configure(data, serial);
+}
+
+static void layer_closed(void *data, struct zwlr_layer_surface_v1 *layer)
+{
+    (void)layer;
+    struct export_view *view = data;
+    x12_x11_export_dismiss(view->bridge->x11, view->id);
+}
+
+static const struct zwlr_layer_surface_v1_listener layer_listener = {
+    .configure = layer_configure, .closed = layer_closed,
+};
+
+static struct export_view *find_view(struct x12_export *bridge, uint32_t id)
+{
+    struct export_view *view;
+    wl_list_for_each(view, &bridge->views, link)
+        if (view->id == id) return view;
+    return NULL;
+}
+
+static struct export_view *create_view(struct x12_export *bridge, uint32_t id)
+{
+    struct export_view *view = calloc(1, sizeof(*view));
+    if (!view) return NULL;
+    view->bridge = bridge;
+    view->id = id;
+    wl_list_init(&view->buffers);
+    view->surface = wl_compositor_create_surface(bridge->compositor);
+    if (!view->surface) {
+        free(view);
+        return NULL;
+    }
+    wl_surface_set_user_data(view->surface, view);
+    wl_list_insert(&bridge->views, &view->link);
+    return view;
+}
+
+/* A standalone override-redirect window has root coordinates and no
+ * xdg_popup parent. Only the owner of an X keyboard grab requests focus. */
+void x12_export_overlay(struct x12_export *bridge, uint32_t id, int width, int height,
+                        uint64_t generation, int x, int y, bool keyboard)
+{
+    if (!bridge->layers) return;
+    struct export_view *view = find_view(bridge, id);
+    if (view && !view->layer) {
+        view_destroy(view);
+        view = NULL;
+    }
+    if (!view) {
+        view = create_view(bridge, id);
+        if (!view) return;
+        view->layer = zwlr_layer_shell_v1_get_layer_surface(bridge->layers, view->surface,
+            NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "x12-override-redirect");
+        if (!view->layer) { view_destroy(view); return; }
+        zwlr_layer_surface_v1_add_listener(view->layer, &layer_listener, view);
+        zwlr_layer_surface_v1_set_anchor(view->layer,
+            ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+        zwlr_layer_surface_v1_set_exclusive_zone(view->layer, -1);
+    }
+    if (view->pending_width != width || view->pending_height != height ||
+        view->layer_x != x || view->layer_y != y || view->layer_keyboard != keyboard) {
+        view->layer_x = x;
+        view->layer_y = y;
+        view->layer_keyboard = keyboard;
+        zwlr_layer_surface_v1_set_size(view->layer, width, height);
+        zwlr_layer_surface_v1_set_margin(view->layer, y, 0, 0, x);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(view->layer, keyboard ?
+            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE :
+            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        wl_surface_commit(view->surface);
+    }
+    view->seen = true;
+    view->pending_width = width;
+    view->pending_height = height;
+    view->pending_generation = generation;
+    schedule_draw(view);
+}
+
 void x12_export_window(struct x12_export *bridge, uint32_t id, int width, int height,
                        const char *title, const char *app_id, uint64_t generation,
                        uint32_t parent_id, int x, int y)
 {
-    struct export_view *view, *candidate;
-    view = NULL;
-    wl_list_for_each(candidate, &bridge->views, link) if (candidate->id == id) { view = candidate; break; }
-    struct export_view *parent = NULL;
-    if (parent_id) {
-        wl_list_for_each(candidate, &bridge->views, link) {
-            if (candidate->id == parent_id && candidate->drawn && candidate->seen) {
-                parent = candidate;
-                break;
-            }
-        }
-        if (!parent)
-            return;
+    struct export_view *view = find_view(bridge, id);
+    struct export_view *parent = parent_id ? find_view(bridge, parent_id) : NULL;
+    if (parent_id && (!parent || !parent->xdg || !parent->drawn || !parent->seen))
+        return;
+    if (view && (view->layer || view->popup_parent != parent)) {
+        view_destroy(view);
+        view = NULL;
     }
     if (!view) {
-        view = calloc(1, sizeof(*view)); if (!view) return;
-        view->bridge = bridge; view->id = id;
-        wl_list_init(&view->buffers);
-        view->surface = wl_compositor_create_surface(bridge->compositor);
-        wl_surface_set_user_data(view->surface, view);
+        view = create_view(bridge, id);
+        if (!view) return;
         view->xdg = xdg_wm_base_get_xdg_surface(bridge->shell, view->surface);
         xdg_surface_add_listener(view->xdg, &surface_listener, view);
         if (parent) {
@@ -822,7 +920,6 @@ void x12_export_window(struct x12_export *bridge, uint32_t id, int width, int he
                 }
             }
         }
-        wl_list_insert(&bridge->views, &view->link);
         wl_surface_commit(view->surface);
     }
     view->seen = true;
@@ -939,7 +1036,7 @@ static int update_session(struct x12_export *bridge, bool refresh)
             view->seen = false;
             if (!view->configure_pending)
                 continue;
-            bool resize = !view->popup && view->requested_width > 0 &&
+            bool resize = view->toplevel && view->requested_width > 0 &&
                 view->requested_height > 0 && (view->requested_width != view->width ||
                 view->requested_height != view->height);
             view->configure_pending = false;
@@ -1052,10 +1149,11 @@ void x12_export_destroy(struct x12_export *bridge)
     if (bridge->ipc_source) finish_ipc(bridge->ipc_fd, 0, bridge);
     if (bridge->timer) wl_event_source_remove(bridge->timer);
     if (bridge->socket_source) wl_event_source_remove(bridge->socket_source);
-    if (bridge->repeat_timer) wl_event_source_remove(bridge->repeat_timer);
+    bridge->socket_source = NULL;
     xkb_keymap_unref(bridge->keymap);
     struct export_view *view, *next;
     wl_list_for_each_safe(view, next, &bridge->views, link) view_destroy(view);
+    if (bridge->repeat_timer) wl_event_source_remove(bridge->repeat_timer);
     struct export_buffer *buffer, *next_buffer;
     wl_list_for_each_safe(buffer, next_buffer, &bridge->retired_buffers, link) destroy_buffer(buffer);
     if (bridge->keyboard) wl_keyboard_destroy(bridge->keyboard);
@@ -1066,6 +1164,12 @@ void x12_export_destroy(struct x12_export *bridge)
     if (bridge->seat) wl_seat_destroy(bridge->seat);
     if (bridge->decoration_manager)
         zxdg_decoration_manager_v1_destroy(bridge->decoration_manager);
+    if (bridge->layers) {
+        if (zwlr_layer_shell_v1_get_version(bridge->layers) >= ZWLR_LAYER_SHELL_V1_DESTROY_SINCE_VERSION)
+            zwlr_layer_shell_v1_destroy(bridge->layers);
+        else
+            wl_proxy_destroy((struct wl_proxy *)bridge->layers);
+    }
     if (bridge->shell) xdg_wm_base_destroy(bridge->shell);
     if (bridge->shm) wl_shm_destroy(bridge->shm);
     if (bridge->compositor) wl_compositor_destroy(bridge->compositor);

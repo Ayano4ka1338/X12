@@ -21,6 +21,8 @@ void x12_export_reset_input(struct x12_export *bridge);
 bool x12_export_frame(struct x12_export *bridge, uint32_t id, int width, int height, uint64_t generation);
 void x12_export_schedule(struct x12_export *bridge);
 void x12_export_destroy(struct x12_export *bridge);
+void x12_export_overlay(struct x12_export *bridge, uint32_t id, int width, int height,
+                        uint64_t generation, int x, int y, bool keyboard);
 void x12_export_window(struct x12_export *bridge, uint32_t id, int width, int height,
                        const char *title, const char *app_id, uint64_t generation,
                        uint32_t parent_id, int x, int y);

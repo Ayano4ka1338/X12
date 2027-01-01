@@ -467,6 +467,7 @@ static void release_keyboard_grab(struct x12_x11 *server)
         server->sync_pointer_owner = NULL;
         clear_frozen_pointer_events(server);
     }
+    if (server->keyboard_grab_owner) x12_export_schedule(server->export);
     server->keyboard_grab_owner = NULL;
     server->keyboard_grab_window = 0;
     server->xi_keyboard_events = 0;
@@ -6418,6 +6419,7 @@ static void keyboard_grab_request(struct x11_client *client, uint8_t opcode, con
         status = GrabFrozen;
     else {
         server->keyboard_grab_owner = client;
+        x12_export_schedule(server->export);
         server->keyboard_grab_time = time;
         server->keyboard_grab_window = id;
         server->xi_keyboard_events = 0;
@@ -9895,8 +9897,13 @@ void x12_x11_export_refresh(struct x12_x11 *server, struct x12_export *bridge)
                 }
             }
         }
-        if (!parent)
+        if (!parent) {
+            set_window_exported(window, true);
+            x12_export_overlay(bridge, window->id, window->width, window->height,
+                window->export_generation, window->x + window->border_width,
+                window->y + window->border_width, server->keyboard_grab_owner == window->owner);
             continue;
+        }
         window->export_popup_parent = parent->id;
         set_window_exported(window, true);
         x12_export_window(bridge, window->id, window->width, window->height,
@@ -9997,6 +10004,9 @@ void x12_x11_export_resize(struct x12_x11 *server, uint32_t id, int width, int h
 
 void x12_x11_export_focus(struct x12_x11 *server, uint32_t id)
 {
+    /* Sway may send the activating key's release to another surface. */
+    if (!id && server->keyboard_passive_grab)
+        release_keyboard_grab(server);
     if (server->export_focus == id) return;
     struct x11_window *old = find_window(server, server->export_focus), *next = find_window(server, id);
     if (old) window_activate(&old->view, false);
