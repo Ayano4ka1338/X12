@@ -1395,7 +1395,7 @@ static void release_pointer_grab(struct x11_window *window)
     }
     if (x11->export_pointer_grab == window) {
         x11->export_pointer_grab = NULL;
-        if (window->active_grab.confine) x12_export_schedule(x11->export);
+        x12_export_schedule(x11->export);
     }
     window->drag_target = None;
     window->active_grab = (struct x11_button_grab){0};
@@ -2612,8 +2612,10 @@ static void change_window_attributes(struct x11_client *client, size_t size)
     }
     if (window) {
         window->view.cursor_name = cursor_name;
-        if (mask & CWCursor)
+        if (mask & CWCursor) {
             x12_update_cursor(client->server->compositor);
+            x12_export_schedule(client->server->export);
+        }
         window->border_pixel = border_pixel;
         if (edge) {
             wlr_scene_buffer_set_buffer(window->border, &edge->buffer);
@@ -5715,6 +5717,11 @@ static struct x11_window *export_capture(struct x12_x11 *server)
     return name && !strcmp(name, "none") ? grab : NULL;
 }
 
+bool x12_x11_export_captured(struct x12_x11 *server)
+{
+    return export_capture(server) != NULL;
+}
+
 static void move_export_capture(struct x11_window *grab, uint32_t time, double x, double y)
 {
     int ox = 0, oy = 0;
@@ -6030,6 +6037,37 @@ static void button_grab_request(struct x11_client *client, uint8_t opcode)
     if (error) request_error(client, opcode, error, error == BadAccess ? id : 0);
 }
 
+/* Apply EWMH fullscreen changes only when X12 manages the nested
+ * desktop. Other state atoms remain owned by the client. */
+static void export_state_request(struct x11_client *sender, const uint8_t *event)
+{
+    struct x12_x11 *server = sender->server;
+    struct x11_window *window = find_window(server, get32(sender, event + 4));
+    uint32_t action = get32(sender, event + 12);
+    uint32_t fullscreen = server_atom(server, "_NET_WM_STATE_FULLSCREEN");
+    if (!window || window->parent || action > 2 ||
+        (get32(sender, event + 16) != fullscreen && get32(sender, event + 20) != fullscreen))
+        return;
+    uint32_t atom = server_atom(server, "_NET_WM_STATE");
+    struct x11_property *state = x11_property_find(&window->properties, atom);
+    if (state && (state->format != 32 || state->type != XA_ATOM)) return;
+    size_t count = state ? state->size / 4 : 0;
+    uint32_t *values = malloc((count + 1) * sizeof(*values));
+    if (!values) return;
+    size_t kept = 0;
+    for (size_t i = 0; i < count; ++i) {
+        memcpy(&values[kept], state->value + i * 4, 4);
+        if (values[kept] != fullscreen) ++kept;
+    }
+    bool present = kept != count;
+    bool enable = action == 2 ? !present : action == 1;
+    if (enable) values[kept++] = fullscreen;
+    if (enable != present && x11_property_change(&server->property_bytes, &window->properties,
+            atom, XA_ATOM, 32, PropModeReplace, (const uint8_t *)values, kept * 4) == Success)
+        property_notify(server, window, atom, PropertyNewValue);
+    free(values);
+}
+
 static void send_event_request(struct x11_client *sender)
 {
     const uint8_t *in = sender->input;
@@ -6041,6 +6079,9 @@ static void send_event_request(struct x11_client *sender)
         request_error(sender, X_SendEvent, BadValue, in[1] > 1 ? in[1] : type);
         return;
     }
+    if (id == X11_ROOT && type == ClientMessage && in[13] == 32 &&
+        x12_export_ready(server->export) && get32(sender, in + 20) == server_atom(server, "_NET_WM_STATE"))
+        export_state_request(sender, in + 12);
     if (id == X11_ROOT && type == SelectionNotify && get32(sender, in + 20) == X11_ROOT) {
         clip_reply(sender, in + 12);
         return;
@@ -8352,6 +8393,7 @@ static void xinput_request(struct x11_client *client, size_t size)
             break;
         }
         window->view.cursor_name = resource ? resource->name : NULL;
+        x12_export_schedule(client->server->export);
         x12_update_cursor(client->server->compositor);
         return;
     }
@@ -8643,6 +8685,7 @@ static void request(struct x11_client *client, size_t size)
             if (window && window->active_grab.client == client) {
                 window->active_grab.mask = get16(client, in + 12);
                 window->view.grab_cursor_name = cursor ? cursor->name : NULL;
+                x12_export_schedule(client->server->export);
                 x12_update_cursor(compositor);
             }
             return;
@@ -9589,6 +9632,15 @@ bool x12_x11_export_ready(const struct x12_x11 *server)
 bool x12_x11_export_session(struct x12_x11 *server, pid_t session_pid)
 {
     if (!server || server->export) return false;
+    /* Some X11 clients only set decoration hints if the window manager
+     * has already interned the atom. */
+    server_atom(server, "_MOTIF_WM_HINTS");
+    uint32_t supported[] = {server_atom(server, "_NET_WM_STATE"),
+                            server_atom(server, "_NET_WM_STATE_FULLSCREEN")};
+    if (x11_property_change(&server->property_bytes, &server->root_properties,
+            server_atom(server, "_NET_SUPPORTED"), XA_ATOM, 32, PropModeReplace,
+            (const uint8_t *)supported, sizeof(supported)) != Success)
+        return false;
     server->export = x12_export_create(server, server->loop, server->compositor, session_pid);
     return server->export != NULL;
 }
@@ -9966,6 +10018,47 @@ bool x12_x11_export_draw(struct x12_x11 *server, uint32_t id, uint32_t *data, in
     struct wlr_box clip = {0, 0, width, height};
     export_draw_window(window, data, width, 0, 0, &clip);
     return true;
+}
+
+static uint32_t hint_word(const struct x11_property *property, size_t index)
+{
+    uint32_t word = 0;
+    if (property && property->format == 32 && index < property->size / 4)
+        memcpy(&word, property->value + index * 4, 4);
+    return word;
+}
+
+struct x12_window_hints x12_x11_export_hints(struct x12_x11 *server, uint32_t id)
+{
+    struct x12_window_hints hints = {0};
+    struct x11_window *window = find_window(server, id);
+    if (!window) return hints;
+    x12_x11_export_min_size(server, id, &hints.min_width, &hints.min_height);
+    struct x11_property *size = export_property(window, "WM_NORMAL_HINTS");
+    if (size && size->type == XA_WM_SIZE_HINTS && (hint_word(size, 0) & (1u << 5))) {
+        uint32_t w = hint_word(size, 7), h = hint_word(size, 8);
+        if (w <= UINT16_MAX && (int)w >= hints.min_width) hints.max_width = w;
+        if (h <= UINT16_MAX && (int)h >= hints.min_height) hints.max_height = h;
+    }
+    struct x11_property *motif = export_property(window, "_MOTIF_WM_HINTS");
+    hints.undecorated = (motif && motif->size >= 12 && (hint_word(motif, 0) & 2) &&
+                         !hint_word(motif, 2)) || export_property(window, "_GTK_FRAME_EXTENTS");
+    uint32_t transient = hint_word(export_property(window, "WM_TRANSIENT_FOR"), 0);
+    if (transient && transient != X11_ROOT && transient != id) hints.parent = transient;
+    uint32_t type = hint_word(export_property(window, "_NET_WM_WINDOW_TYPE"), 0);
+    size_t length;
+    const char *name = type ? x11_atom_name(&server->atoms, type, &length) : NULL;
+    bool dialog = name && (!strcmp(name, "_NET_WM_WINDOW_TYPE_DIALOG") ||
+                           !strcmp(name, "_NET_WM_WINDOW_TYPE_UTILITY") ||
+                           !strcmp(name, "_NET_WM_WINDOW_TYPE_SPLASH"));
+    struct x11_property *state = export_property(window, "_NET_WM_STATE");
+    if (state && state->type == XA_ATOM && state->format == 32) {
+        uint32_t fullscreen = server_atom(server, "_NET_WM_STATE_FULLSCREEN");
+        for (size_t i = 0; i < state->size / 4; ++i)
+            if (hint_word(state, i) == fullscreen) { hints.fullscreen = true; break; }
+    }
+    hints.floating = dialog || transient || hints.undecorated;
+    return hints;
 }
 
 void x12_x11_export_min_size(struct x12_x11 *server, uint32_t id, int *width, int *height)

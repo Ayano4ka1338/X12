@@ -32,6 +32,13 @@ struct x12_pixels *x12_export_acquire_page(struct x12_export *bridge, uint32_t i
 const struct x12_pixels *x12_x11_export_page(struct x12_x11 *server, uint32_t id, int width, int height);
 bool x12_x11_export_draw(struct x12_x11 *x11, uint32_t id, uint32_t *data, int width, int height);
 void x12_x11_export_resize(struct x12_x11 *x11, uint32_t id, int width, int height);
+struct x12_window_hints {
+    int min_width, min_height, max_width, max_height;
+    uint32_t parent;
+    bool undecorated, floating, fullscreen;
+};
+struct x12_window_hints x12_x11_export_hints(struct x12_x11 *server, uint32_t id);
+bool x12_x11_export_captured(struct x12_x11 *server);
 void x12_x11_export_min_size(struct x12_x11 *x11, uint32_t id, int *width, int *height);
 void x12_x11_export_focus(struct x12_x11 *x11, uint32_t id);
 void x12_x11_export_dismiss(struct x12_x11 *x11, uint32_t id);

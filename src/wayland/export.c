@@ -2,6 +2,7 @@
 #include "export.h"
 #include "layer-shell-client.h"
 #include "../core/pixels.h"
+#include "../input/theme.h"
 #include "pointer-constraints-client.h"
 #include "../server/server.h"
 #include "../core/i3_ipc.h"
@@ -61,6 +62,10 @@ struct x12_export {
     struct zwlr_data_control_device_v1 *device;
     char marker[64];
     struct wl_pointer *pointer;
+    struct wl_surface *cursor_surface;
+    uint32_t enter_serial;
+    bool cursor_hidden;
+    int hotspot_x, hotspot_y;
     struct zwp_pointer_constraints_v1 *constraints;
     struct zwp_confined_pointer_v1 *confinement;
     struct export_view *confined_view;
@@ -92,7 +97,8 @@ struct export_view {
     int popup_x, popup_y;
     struct zxdg_toplevel_decoration_v1 *decoration;
     int width, height, requested_width, requested_height;
-    int min_width, min_height;
+    struct x12_window_hints hints;
+    struct export_view *transient_for;
     int pending_width, pending_height;
     char *title, *app_id;
     uint64_t generation, pending_generation;
@@ -259,21 +265,73 @@ void x12_export_move(struct x12_export *bridge, uint32_t id, uint32_t time, doub
     input(bridge, view, X12_POINTER_MOTION, time, 0, false);
 }
 
+/* Sway owns the visible pointer on the nested output. Restore a themed
+ * cursor using the same enter serial even if the pointer never moved. */
+static bool create_cursor(struct x12_export *bridge)
+{
+    struct x12_theme *theme = bridge->local->cursor.theme;
+    const struct x12_shape *shape = x12_theme_lookup(theme, "default");
+    if (!shape) shape = x12_theme_lookup(theme, "left_ptr");
+    if (!shape) shape = x12_theme_builtin(theme, "default");
+    if (!shape || !shape->count) return false;
+    const struct x12_cursor_frame *frame = &shape->frames[0];
+    int width = frame->image->buffer.width, height = frame->image->buffer.height;
+    size_t bytes = (size_t)width * height * 4;
+    int fd = memfd_create("x12-cursor", MFD_CLOEXEC);
+    if (fd < 0) return false;
+    struct wl_shm_pool *pool = NULL;
+    if (write(fd, frame->image->data, bytes) == (ssize_t)bytes)
+        pool = wl_shm_create_pool(bridge->shm, fd, bytes);
+    close(fd);
+    if (!pool) return false;
+    struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, width, height,
+                                                         width * 4, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    if (!buffer) return false;
+    bridge->cursor_surface = wl_compositor_create_surface(bridge->compositor);
+    if (bridge->cursor_surface) {
+        bridge->hotspot_x = frame->x;
+        bridge->hotspot_y = frame->y;
+        wl_surface_attach(bridge->cursor_surface, buffer, 0, 0);
+        wl_surface_damage(bridge->cursor_surface, 0, 0, width, height);
+        wl_surface_commit(bridge->cursor_surface);
+    }
+    wl_buffer_destroy(buffer);
+    return bridge->cursor_surface != NULL;
+}
+
+static void sync_cursor(struct x12_export *bridge, bool entered)
+{
+    if (!bridge->pointer || !bridge->pointer_view) return;
+    bool hidden = x12_x11_export_captured(bridge->x11);
+    if (!entered && bridge->cursor_hidden == hidden) return;
+    if (!bridge->cursor_surface && !create_cursor(bridge)) return;
+    wl_pointer_set_cursor(bridge->pointer, bridge->enter_serial,
+        hidden ? NULL : bridge->cursor_surface, bridge->hotspot_x, bridge->hotspot_y);
+    bridge->cursor_hidden = hidden;
+}
+
+/* A queued seat event can outlive a destroyed surface. libwayland
+ * then passes NULL. Never clear a newer focus for a stale leave. */
 static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial,
                           struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y)
 {
-    (void)pointer; (void)serial;
+    (void)pointer;
     struct x12_export *bridge = data;
+    if (!surface) return;
     memset(bridge->scroll, 0, sizeof(bridge->scroll));
     memset(bridge->axes, 0, sizeof(bridge->axes));
     bridge->pointer_view = wl_surface_get_user_data(surface);
+    bridge->enter_serial = serial;
     bridge->x = wl_fixed_to_double(x); bridge->y = wl_fixed_to_double(y);
     input(bridge, bridge->pointer_view, X12_POINTER_ENTER, 0, 0, false);
+    sync_cursor(bridge, true);
 }
 static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface)
 {
-    (void)pointer; (void)serial; (void)surface;
+    (void)pointer; (void)serial;
     struct x12_export *bridge = data;
+    if (!bridge->pointer_view || bridge->pointer_view->surface != surface) return;
     input(bridge, bridge->pointer_view, X12_POINTER_LEAVE, 0, 0, false);
     bridge->pointer_view = NULL;
     bridge->buttons = 0;
@@ -410,14 +468,16 @@ static void keyboard_enter(void *data, struct wl_keyboard *keyboard, uint32_t se
 {
     (void)keyboard; (void)serial; (void)keys;
     struct x12_export *bridge = data;
+    if (!surface) return;
     wl_event_source_timer_update(bridge->repeat_timer, 0);
     bridge->keyboard_view = wl_surface_get_user_data(surface);
     if (bridge->keyboard_view) x12_x11_export_focus(bridge->x11, bridge->keyboard_view->id);
 }
 static void keyboard_leave(void *data, struct wl_keyboard *keyboard, uint32_t serial, struct wl_surface *surface)
 {
-    (void)keyboard; (void)serial; (void)surface;
+    (void)keyboard; (void)serial;
     struct x12_export *bridge = data;
+    if (!bridge->keyboard_view || bridge->keyboard_view->surface != surface) return;
     wl_event_source_timer_update(bridge->repeat_timer, 0);
     bridge->keyboard_view = NULL;
     x12_x11_export_focus(bridge->x11, 0);
@@ -559,6 +619,9 @@ static void view_destroy(struct export_view *view)
 {
     struct x12_export *bridge = view->bridge;
     if (bridge->confined_view == view) x12_export_confine(bridge, 0);
+    struct export_view *child;
+    wl_list_for_each(child, &bridge->views, link)
+        if (child->transient_for == view) child->transient_for = NULL;
     if (bridge->pointer_view == view) bridge->pointer_view = NULL;
     if (bridge->keyboard_view == view) {
         bridge->keyboard_view = NULL;
@@ -915,26 +978,53 @@ void x12_export_window(struct x12_export *bridge, uint32_t id, int width, int he
                 if (view->decoration) {
                     zxdg_toplevel_decoration_v1_add_listener(view->decoration,
                         &decoration_listener, view);
-                    zxdg_toplevel_decoration_v1_set_mode(view->decoration,
-                        ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
                 }
             }
         }
-        wl_surface_commit(view->surface);
     }
+    bool commit = !view->pending_width;
     view->seen = true;
     if (view->toplevel) {
-        int min_width, min_height;
-        x12_x11_export_min_size(bridge->x11, id, &min_width, &min_height);
-        if (view->min_width != min_width || view->min_height != min_height) {
-            view->min_width = min_width;
-            view->min_height = min_height;
-            xdg_toplevel_set_min_size(view->toplevel, min_width, min_height);
-            wl_surface_commit(view->surface);
+        struct x12_window_hints hints = x12_x11_export_hints(bridge->x11, id);
+        struct export_view *owner = hints.parent ? find_view(bridge, hints.parent) : NULL;
+        if (owner && !owner->toplevel) owner = NULL;
+        for (struct export_view *v = owner; v; v = v->transient_for)
+            if (v == view) { owner = NULL; break; }
+        if (view->transient_for != owner) {
+            xdg_toplevel_set_parent(view->toplevel, owner ? owner->toplevel : NULL);
+            view->transient_for = owner;
+            commit = true;
         }
+        if (view->decoration && (!view->pending_width || hints.undecorated != view->hints.undecorated)) {
+            zxdg_toplevel_decoration_v1_set_mode(view->decoration, hints.undecorated ?
+                ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+            commit = true;
+        }
+        /* Establish the normal layout before entering fullscreen so
+         * Sway can restore the same floating window on exit. */
+        if (!view->drawn && hints.floating) hints.fullscreen = false;
+        if (hints.fullscreen != view->hints.fullscreen) {
+            if (hints.fullscreen) xdg_toplevel_set_fullscreen(view->toplevel, NULL);
+            else xdg_toplevel_unset_fullscreen(view->toplevel);
+            commit = true;
+        }
+        /* Preserve the application's initial geometry through mapping.
+         * Subsequent resizes use its actual ICCCM size limits. */
+        if (!view->drawn && hints.floating) {
+            hints.min_width = hints.max_width = width;
+            hints.min_height = hints.max_height = height;
+        }
+        if (view->hints.min_width != hints.min_width || view->hints.min_height != hints.min_height ||
+            view->hints.max_width != hints.max_width || view->hints.max_height != hints.max_height) {
+            xdg_toplevel_set_min_size(view->toplevel, hints.min_width, hints.min_height);
+            xdg_toplevel_set_max_size(view->toplevel, hints.max_width, hints.max_height);
+            commit = true;
+        }
+        view->hints = hints;
     }
     if (view->toplevel && (!view->title || strcmp(view->title, title))) { free(view->title); view->title = strdup(title); xdg_toplevel_set_title(view->toplevel, title); }
     if (view->toplevel && (!view->app_id || strcmp(view->app_id, app_id))) { free(view->app_id); view->app_id = strdup(app_id); xdg_toplevel_set_app_id(view->toplevel, app_id); }
+    if (commit) wl_surface_commit(view->surface);
     view->pending_width = width;
     view->pending_height = height;
     view->pending_generation = generation;
@@ -1048,6 +1138,7 @@ static int update_session(struct x12_export *bridge, bool refresh)
             }
         }
         x12_x11_export_refresh(bridge->x11, bridge);
+        sync_cursor(bridge, false);
         wl_list_for_each_safe(view, next, &bridge->views, link) {
             if (!view->seen)
                 view_destroy(view);
@@ -1158,6 +1249,7 @@ void x12_export_destroy(struct x12_export *bridge)
     wl_list_for_each_safe(buffer, next_buffer, &bridge->retired_buffers, link) destroy_buffer(buffer);
     if (bridge->keyboard) wl_keyboard_destroy(bridge->keyboard);
     if (bridge->constraints) zwp_pointer_constraints_v1_destroy(bridge->constraints);
+    if (bridge->cursor_surface) wl_surface_destroy(bridge->cursor_surface);
     if (bridge->pointer) wl_pointer_destroy(bridge->pointer);
     nested_finished(bridge, bridge->device);
     if (bridge->control) zwlr_data_control_manager_v1_destroy(bridge->control);
