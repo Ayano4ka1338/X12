@@ -448,7 +448,8 @@ static void submit(struct wl_resource *res, bool apply)
                                "missing output");
         return;
     }
-    struct x12_head_state *states = calloc(count, sizeof(*states));
+    struct x12_head_state single;
+    struct x12_head_state *states = count == 1 ? &single : calloc(count, sizeof(*states));
     if (!states && count) {
         wl_resource_post_no_memory(res);
         return;
@@ -457,7 +458,7 @@ static void submit(struct wl_resource *res, bool apply)
     size_t i = 0;
     wl_list_for_each(change, &config->changes, link) states[i++] = change->state;
     bool ok = x12_configure_outputs(server, states, count, apply);
-    free(states);
+    if (states != &single) free(states);
     if (ok) zwlr_output_configuration_v1_send_succeeded(res);
     else zwlr_output_configuration_v1_send_failed(res);
     if (apply && ok) x12_layout_update(&server->layout);

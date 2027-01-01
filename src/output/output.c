@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <wlr/interfaces/wlr_output.h>
 #include <wlr/backend/session.h>
+#include <wlr/backend/interface.h>
 #include "../output/parent.h"
 #include <wlr/types/wlr_output.h>
 #include "management.h"
@@ -477,6 +478,40 @@ static bool plan_head(const struct x12_head_state *head, struct wlr_output_state
     return true;
 }
 
+/* Keep coupled connectors together when the driver supports a group
+ * transaction. Otherwise test every connector before committing any. */
+static bool configure_heads(struct x12_server *server, struct wlr_backend_output_state *states,
+                            size_t count, bool apply)
+{
+    const struct wlr_backend_impl *driver = server->backend->impl;
+    if (driver->test) {
+        if (!driver->test(server->backend, states, count)) return false;
+    } else {
+        for (size_t i = 0; i < count; i++) {
+            struct wlr_output *out = states[i].output;
+            const struct wlr_output_state *state = &states[i].base;
+            /* plan_head has already validated the mode and scale. The
+             * memory output has no scanout buffer to allocate for a test. */
+            if (x12_is_virtual(out)) {
+                if (!out->impl->test(out, state)) return false;
+            } else if (!wlr_output_test_state(out, state)) return false;
+        }
+    }
+    if (!apply) return true;
+
+    server->layout.configuring = true;
+    bool ok = true;
+    if (driver->commit) {
+        ok = driver->commit(server->backend, states, count);
+    } else {
+        for (size_t i = 0; i < count && ok; i++)
+            if (states[i].base.committed)
+                ok = wlr_output_commit_state(states[i].output, &states[i].base);
+    }
+    server->layout.configuring = false;
+    return ok;
+}
+
 bool x12_configure_outputs(struct x12_server *server, const struct x12_head_state *heads,
                            size_t count, bool apply)
 {
@@ -503,24 +538,23 @@ bool x12_configure_outputs(struct x12_server *server, const struct x12_head_stat
         }
     }
 
-    struct wlr_backend_output_state *states = calloc(count, sizeof(*states));
+    struct wlr_backend_output_state single = {0};
+    struct wlr_backend_output_state *states = count == 1 ? &single : calloc(count, sizeof(*states));
     if (!states) return false;
     bool ok = true;
+    bool changed = false;
     size_t prepared = 0;
     while (prepared < count && ok) {
         size_t i = prepared++;
         states[i].output = heads[i].output;
         x12_output_state_init(&states[i].base);
         ok = plan_head(&heads[i], &states[i].base);
+        changed |= states[i].base.committed != 0;
     }
-    if (ok) ok = wlr_backend_test(server->backend, states, count);
-    if (ok && apply) {
-        server->layout.configuring = true;
-        ok = wlr_backend_commit(server->backend, states, count);
-        server->layout.configuring = false;
-    }
+    /* Position-only updates belong to the layout, not the frame clock. */
+    if (ok && changed) ok = configure_heads(server, states, count, apply);
     for (size_t i = 0; i < prepared; i++) x12_output_state_finish(&states[i].base);
-    free(states);
+    if (states != &single) free(states);
     if (ok && apply) {
         for (size_t i = 0; i < count; i++) {
             const struct x12_head_state *s = &heads[i];
