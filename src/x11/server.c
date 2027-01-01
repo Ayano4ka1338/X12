@@ -66,6 +66,7 @@ enum {
     X11_SHM = 133,
     X11_XINPUT = 134,
     X11_RENDER = 136,
+    X11_BIG_REQUESTS = 137,
     X11_RENDER_ERROR = 175,
     X11_XKB = 135,
     /* GLX registers all 17 event slots starting at X11_GLX_EVENT. */
@@ -85,6 +86,7 @@ enum {
     X11_COLORMAP = 0x101,
     X11_VISUAL = 0x102,
     X11_MAX_REQUEST = 65535 * 4,
+    X11_MAX_BIG_REQUEST = 2 * 1024 * 1024,
     X11_MAX_CLIENTS = 128,
     X11_MAX_GCS = 64,
     X11_MAX_FONTS = 32,
@@ -317,8 +319,10 @@ struct x11_client {
     struct x11_font_resource fonts[X11_MAX_FONTS];
     struct x11_cursor_resource *cursors;
     size_t cursor_capacity;
-    size_t input_size, output_size, output_sent;
-    uint8_t input[X11_MAX_REQUEST];
+    bool big_requests;
+    size_t input_size, input_capacity;
+    uint8_t *input;
+    size_t output_size, output_sent;
     uint8_t initial_output[32 + 3 * 1024 * 1024];
     uint8_t *output;
     size_t output_capacity;
@@ -890,6 +894,7 @@ static void client_destroy(struct x11_client *client)
     close(client->fd);
     reset_output(client);
     free(client->cursors);
+    free(client->input);
     free(client);
 }
 
@@ -3867,6 +3872,27 @@ static uint32_t draw_pixel(const struct x11_gc *gc, uint32_t source, uint32_t ta
     return (value & gc->plane_mask) | (target & ~gc->plane_mask);
 }
 
+/* Keep the unused byte clear for subsequent raster operations. Fixed-size
+ * blocks let the compiler vectorize unaligned wire data without reading
+ * beyond the end of a clipped row. */
+static void copy_z24(uint32_t *restrict dst, const uint8_t *restrict src, size_t count)
+{
+    while (count >= 4) {
+        uint32_t pixels[4];
+        memcpy(pixels, src, sizeof(pixels));
+        for (size_t i = 0; i < 4; ++i)
+            dst[i] = le32toh(pixels[i]) & 0xffffffu;
+        src += sizeof(pixels);
+        dst += 4;
+        count -= 4;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t pixel;
+        memcpy(&pixel, src + i * 4, sizeof(pixel));
+        dst[i] = le32toh(pixel) & 0xffffffu;
+    }
+}
+
 static void put_image(struct x11_client *client, size_t size, struct x11_segment *segment)
 {
     const uint8_t *in = client->input;
@@ -3959,8 +3985,7 @@ static void put_image(struct x11_client *client, size_t size, struct x11_segment
         return;
     }
     if (copy_rgb) {
-        /* Overlap is harmless for GXcopy. Mask the unused byte of XRGB
-         * so subsequent raster operations still see a 24-bit drawable. */
+        /* Overlapping clip rectangles are harmless for GXcopy. */
         for (unsigned i = 0; i < (simple ? 1u : gc->clip_count); ++i) {
             struct wlr_box part = rect;
             if (!simple) {
@@ -3969,14 +3994,13 @@ static void put_image(struct x11_client *client, size_t size, struct x11_segment
                 clip.y += gc->clip_y;
                 if (!x12_box_intersection(&part, &rect, &clip)) continue;
             }
-            for (int row = part.y; row < part.y + part.height; ++row) {
-                const uint8_t *restrict src = data + stride * (row - y) + (size_t)(part.x - x) * 4;
-                uint32_t *restrict dst = target + (size_t)row * dest_width + part.x;
-                for (int col = 0; col < part.width; ++col) {
-                    uint32_t pixel;
-                    memcpy(&pixel, src + (size_t)col * 4, sizeof(pixel));
-                    dst[col] = le32toh(pixel) & 0xffffffu;
-                }
+            const uint8_t *src = data + stride * (part.y - y) + (size_t)(part.x - x) * 4;
+            uint32_t *dst = target + (size_t)part.y * dest_width + part.x;
+            if (part.width == (int)dest_width && stride == (size_t)part.width * 4) {
+                copy_z24(dst, src, (size_t)part.width * part.height);
+            } else {
+                for (int row = 0; row < part.height; ++row)
+                    copy_z24(dst + (size_t)row * dest_width, src + stride * row, part.width);
             }
         }
     } else {
@@ -5378,6 +5402,8 @@ static void property_request(struct x11_client *client, uint8_t opcode, size_t s
     if (length > limit)
         length = limit;
     size_t remaining = property->size - offset - length;
+    _Static_assert(X11_MAX_PROPERTY_BYTES <= sizeof(client->initial_output) - 32,
+                   "property replies must fit the output buffer");
     uint8_t *out = packet(client, 1);
     out[1] = property->format;
     put32(client, out + 4, padded(length) / 4);
@@ -5414,7 +5440,7 @@ static void color_request(struct x11_client *client, uint8_t opcode, size_t size
         return;  /* The default TrueColor visual has immutable color cells. */
     if (opcode == X_QueryColors) {
         size_t count = (size - 8) / 4;
-        if (count > (client->output_capacity - 32) / 8) {
+        if (count > UINT16_MAX || count > (client->output_capacity - 32) / 8) {
             request_error(client, opcode, BadAlloc, 0);
             return;
         }
@@ -8637,13 +8663,22 @@ static void request(struct x11_client *client, size_t size)
             return;
         }
         break;
+    case X11_BIG_REQUESTS:
+        if (in[1] != 0) {
+            request_error(client, opcode, BadRequest, 0);
+            return;
+        }
+        if (size != 4) break;
+        client->big_requests = true;
+        put32(client, packet(client, 1) + 8, X11_MAX_BIG_REQUEST / 4);
+        return;
     case X_ListExtensions:
         if (size == 4) {
             uint8_t *out = packet(client, 1);
             bool sync = client->server->sync_enabled;
-            static const char names[] = "\006RENDER\011XKEYBOARD\017XInputExtension\007MIT-SHM\012X-Resource\007Present\003GLX\005RANDR\004SYNC";
+            static const char names[] = "\006RENDER\011XKEYBOARD\017XInputExtension\007MIT-SHM\012X-Resource\007Present\003GLX\005RANDR\014BIG-REQUESTS\004SYNC";
             size_t bytes = sizeof(names) - 1 - (sync ? 0 : 5);
-            out[1] = sync ? 9 : 8;
+            out[1] = sync ? 10 : 9;
             put32(client, out + 4, padded(bytes) / 4);
             memset(out + 32, 0, padded(bytes));
             memcpy(out + 32, names, bytes);
@@ -8654,7 +8689,10 @@ static void request(struct x11_client *client, size_t size)
     case X_QueryExtension:
         if (size >= 8 && size == 8 + padded(get16(client, in + 4))) {
             uint8_t *out = packet(client, 1);
-            if (get16(client, in + 4) == 6 && !memcmp(in + 8, "RENDER", 6)) {
+            if (get16(client, in + 4) == 12 && !memcmp(in + 8, "BIG-REQUESTS", 12)) {
+                out[8] = 1;
+                out[9] = X11_BIG_REQUESTS;
+            } else if (get16(client, in + 4) == 6 && !memcmp(in + 8, "RENDER", 6)) {
                 out[8] = 1;
                 out[9] = X11_RENDER;
                 out[11] = X11_RENDER_ERROR;
@@ -9052,6 +9090,14 @@ static void request(struct x11_client *client, size_t size)
 /* Read one message at a time so pipelining cannot grow the reply queue. */
 static int read_until(struct x11_client *client, size_t size)
 {
+    if (size > client->input_capacity) {
+        size_t capacity = client->input_capacity ? client->input_capacity : 4096;
+        while (capacity < size) capacity *= 2;
+        uint8_t *input = realloc(client->input, capacity);
+        if (!input) return -1;
+        client->input = input;
+        client->input_capacity = capacity;
+    }
     while (client->input_size < size) {
         ssize_t count = recv(client->fd, client->input + client->input_size,
                              size - client->input_size, 0);
@@ -9070,19 +9116,28 @@ static int read_until(struct x11_client *client, size_t size)
 
 static int read_message(struct x11_client *client)
 {
-    const uint8_t *in = client->input;
     int result = read_until(client, client->established ? 4 : 12);
-    if (result <= 0)
-        return result;
-
+    if (result <= 0) return result;
+    const uint8_t *in = client->input;
+    bool extended = false;
     size_t size;
     if (client->established) {
         size = (size_t)get16(client, in + 2) * 4;
-        if (size == 0) {
-            client->sequence++;
-            request_error(client, in[0], BadLength, 0);
-            client->closing = true;
-            return 1;
+        if (!size) {
+            uint32_t words = 0;
+            if (client->big_requests) {
+                result = read_until(client, 8);
+                if (result <= 0) return result;
+                words = get32(client, client->input + 4);
+            }
+            if (words < 2 || words > X11_MAX_BIG_REQUEST / 4) {
+                client->sequence++;
+                request_error(client, client->input[0], BadLength, 0);
+                client->closing = true;
+                return 1;
+            }
+            extended = true;
+            size = (size_t)words * 4;
         }
     } else {
         if (in[0] != 'B' && in[0] != 'l')
@@ -9094,7 +9149,15 @@ static int read_message(struct x11_client *client)
     if (result <= 0)
         return result;
 
-    if (client->established) {
+    in = client->input;
+    if (extended) {
+        /* Hide the extra length word from the core and extension decoders
+         * without moving the payload. They use the decoded byte count. */
+        memcpy(client->input + 4, client->input, 4);
+        client->input += 4;
+        request(client, size - 4);
+        client->input -= 4;
+    } else if (client->established) {
         request(client, size);
     } else if (get16(client, in + 2) == 11 && get16(client, in + 4) == 0) {
         client->established = true;

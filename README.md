@@ -233,9 +233,10 @@ and glxgears, and `libglx-mesa0` and `libgl1-mesa-dri` for Mesa.
 X12 implements direct GLX with single- and double-buffered 24-bit
 TrueColor visuals and offscreen pbuffers. On NVIDIA, the GLVND vendor
 list also includes Mesa so clients in a sandbox can use an available
-driver. Pixels travel through core X11 or MIT-SHM image requests, which can
-limit frame rates. X12 assembles consecutive full-width PutImage strips in
-reusable buffers. On virtual outputs, an opaque X12 buffer covering the
+driver. Pixels travel through core X11 or MIT-SHM image requests. Clients
+can enable BIG-REQUESTS to send up to 2 MiB per request, reducing the
+number of PutImage strips needed for a frame. X12 assembles consecutive
+full-width strips in reusable buffers. On virtual outputs, an opaque X12 buffer covering the
 screen at native size can bypass composition when no cursor or overlay
 covers it. The NVIDIA presenter can read that buffer directly for upload.
 GPU readback and transfer through the X11 socket still cost time.
