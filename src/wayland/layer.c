@@ -1,3 +1,4 @@
+#include "surface.h"
 #include "../core/window.h"
 #include "../output/scene.h"
 #include <limits.h>
@@ -217,12 +218,12 @@ static void layer_commit(struct wlr_surface *surface)
         return;
     bool was_mapped = layer->window.tree->node.enabled;
     if (layer->reset_on_unmap || (!surface->buffer && surface->mapped)) {
-        wlr_surface_unmap(surface);
+        x12_surface_set_mapped(surface, false);
         layer->reset_on_unmap = false;
         return;
     }
     if (surface->buffer && layer->configured)
-        wlr_surface_map(surface);
+        x12_surface_set_mapped(surface, true);
     int width = surface->mapped ? surface->current.width : 0;
     int height = surface->mapped ? surface->current.height : 0;
     bool arrange = !layer->initialized || surface->mapped != was_mapped ||
@@ -306,7 +307,7 @@ static void layer_output_destroy(struct wl_listener *listener, void *data)
     struct x12_layer *layer = wl_container_of(listener, layer, output_destroy);
     layer->output = NULL;
     zwlr_layer_surface_v1_send_closed(layer->resource);
-    wlr_surface_unmap(layer->window.surface);
+    x12_surface_set_mapped(layer->window.surface, false);
     detach_layer(layer);
 }
 
@@ -477,7 +478,7 @@ static void get_layer_surface(struct wl_client *client, struct wl_resource *shel
 {
     (void)namespace;
     struct x12_server *server = wl_resource_get_user_data(shell);
-    struct wlr_surface *surface = wlr_surface_from_resource(surface_resource);
+    struct wlr_surface *surface = wl_resource_get_user_data(surface_resource);
     if (level > ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY) {
         wl_resource_post_error(shell, ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER, "invalid layer");
         return;

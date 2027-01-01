@@ -80,7 +80,7 @@ static void icon_committed(struct wl_listener *listener, void *data)
     struct wlr_surface *surface = data;
     drag->dx += surface->current.dx;
     drag->dy += surface->current.dy;
-    if (surface->buffer) wlr_surface_map(surface);
+    if (surface->buffer) x12_surface_set_mapped(surface, true);
     position_icon(drag);
 }
 
@@ -338,10 +338,10 @@ static void start_drag(struct wl_client *client, struct wl_resource *resource,
         wl_resource_post_error(resource, WL_DATA_DEVICE_ERROR_USED_SOURCE, "source already used");
         return;
     }
-    struct wlr_surface *surface = wlr_surface_from_resource(origin);
+    struct wlr_surface *surface = wl_resource_get_user_data(origin);
     if (server->drag || !pointer->grab_button || pointer->focused_surface != surface ||
         pointer->grab_serial != serial || !surface->mapped) return;
-    struct wlr_surface *image = icon ? wlr_surface_from_resource(icon) : NULL;
+    struct wlr_surface *image = icon ? wl_resource_get_user_data(icon) : NULL;
     if (image && !wlr_surface_set_role(image, &role, resource, WL_DATA_DEVICE_ERROR_ROLE)) return;
     struct x12_drag *drag = calloc(1, sizeof(*drag));
     if (!drag) {
@@ -371,7 +371,7 @@ static void start_drag(struct wl_client *client, struct wl_resource *resource,
         drag->icon_commit.notify = icon_committed;
         wl_signal_add(&tree->node.events.destroy, &drag->icon_destroy);
         wl_signal_add(&image->events.commit, &drag->icon_commit);
-        if (image->buffer) wlr_surface_map(image);
+        if (image->buffer) x12_surface_set_mapped(image, true);
     }
     x12_seat_pointer_focus(server->seat, NULL, 0, 0);
     x12_pointer_motion(server, pointer->grab_time);

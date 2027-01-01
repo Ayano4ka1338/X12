@@ -13,6 +13,8 @@ struct x12_sprite {
     struct wlr_scene_output *scene;
     struct x12_server *server;
     struct wlr_output_cursor *backend;
+    struct wlr_output *entered;
+    struct wl_listener output_bind;
     struct x12_pixels *image;
     int x, y;
     bool visible;

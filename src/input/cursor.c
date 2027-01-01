@@ -168,13 +168,52 @@ static void output_image(struct x12_sprite *sprite)
     if (scaled) x12_pixels_unref(scaled);
 }
 
-void x12_sprite_finish(struct x12_sprite *sprite)
+/* A cursor isn't a scene node. Track its output membership independently
+ * of the renderer so a backend switch doesn't cause a leave/enter pair. */
+static void cursor_output_bound(struct wl_listener *listener, void *data)
+{
+    struct x12_sprite *sprite = wl_container_of(listener, sprite, output_bind);
+    struct wlr_output_event_bind *event = data;
+    struct wl_resource *surface = sprite->server->cursor_surface->resource;
+    if (wl_resource_get_client(event->resource) == wl_resource_get_client(surface))
+        wl_surface_send_enter(surface, event->resource);
+}
+
+static void cursor_output(struct x12_sprite *sprite, struct wlr_output *output)
+{
+    if (sprite->entered == output) return;
+    struct wl_resource *surface = sprite->server->cursor_surface->resource;
+    struct wl_client *client = wl_resource_get_client(surface);
+    struct wl_resource *resource;
+    if (sprite->entered) {
+        wl_list_remove(&sprite->output_bind.link);
+        wl_resource_for_each(resource, &sprite->entered->resources)
+            if (wl_resource_get_client(resource) == client)
+                wl_surface_send_leave(surface, resource);
+    }
+    sprite->entered = output;
+    if (output) {
+        sprite->output_bind.notify = cursor_output_bound;
+        wl_signal_add(&output->events.bind, &sprite->output_bind);
+        wl_resource_for_each(resource, &output->resources)
+            if (wl_resource_get_client(resource) == client)
+                wl_surface_send_enter(surface, resource);
+    }
+}
+
+static void release_image(struct x12_sprite *sprite)
 {
     if (sprite->backend) wlr_output_cursor_destroy(sprite->backend);
     if (sprite->image) x12_pixels_unref(sprite->image);
     sprite->backend = NULL;
     sprite->image = NULL;
     sprite->visible = false;
+}
+
+void x12_sprite_finish(struct x12_sprite *sprite)
+{
+    cursor_output(sprite, NULL);
+    release_image(sprite);
 }
 
 static void damage_sprite(struct x12_sprite *sprite)
@@ -232,9 +271,11 @@ bool x12_sprite_renderer(struct x12_sprite *sprite, bool native)
         backend = wlr_output_cursor_create(sprite->scene->output);
         if (!backend) return false;
     }
-    x12_sprite_finish(sprite);
+    release_image(sprite);
     sprite->backend = backend;
     sync_sprite(sprite, true);
+    if (sprite->server->cursor_surface)
+        cursor_output(sprite, sprite->visible ? sprite->scene->output : NULL);
     return true;
 }
 
@@ -244,17 +285,11 @@ static void sync_outputs(struct x12_server *server, bool update_image)
     struct x12_monitor *entry;
     wl_list_for_each(entry, &server->layout.outputs, link) {
         struct x12_sprite *sprite = x12_output_sprite(entry->output);
-        bool visible = sprite->visible;
         sync_sprite(sprite, update_image);
-        if (surface) {
-            if (sprite->visible) {
-                if (!visible || update_image) wlr_surface_send_enter(surface, entry->output);
-                if (update_image && !wl_list_empty(&surface->current.frame_callback_list))
-                    x12_output_schedule_frame(entry->output);
-            } else if (visible) {
-                wlr_surface_send_leave(surface, entry->output);
-            }
-        }
+        if (!surface) continue;
+        cursor_output(sprite, sprite->visible ? entry->output : NULL);
+        if (sprite->visible && update_image && !wl_list_empty(&surface->current.frame_callback_list))
+            x12_output_schedule_frame(entry->output);
     }
 }
 
@@ -351,7 +386,7 @@ static void detach(struct x12_server *server)
     if (server->cursor_surface) {
         struct x12_monitor *entry;
         wl_list_for_each(entry, &server->layout.outputs, link)
-            wlr_surface_send_leave(server->cursor_surface, entry->output);
+            cursor_output(x12_output_sprite(entry->output), NULL);
         wl_list_remove(&c->commit.link);
         wl_list_remove(&c->destroy.link);
         server->cursor_surface = NULL;

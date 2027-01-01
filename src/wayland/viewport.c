@@ -138,7 +138,7 @@ static void get_viewport(struct wl_client *client, struct wl_resource *manager, 
     static const struct wp_viewport_interface impl = {
         .destroy = release, .set_source = set_source, .set_destination = set_destination,
     };
-    struct wlr_surface *surface = wlr_surface_from_resource(target);
+    struct wlr_surface *surface = wl_resource_get_user_data(target);
     if (wl_signal_get(&surface->events.client_commit, validate)) {
         wl_resource_post_error(manager, WP_VIEWPORTER_ERROR_VIEWPORT_EXISTS,
                                "surface already has a viewport");

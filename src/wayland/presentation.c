@@ -82,7 +82,7 @@ static void request_feedback(struct wl_client *client, struct wl_resource *manag
         .state_size = sizeof(struct wl_list), .init_state = init_state,
         .finish_state = finish_state, .move_state = move_state,
     };
-    struct wlr_surface *surface = wlr_surface_from_resource(target);
+    struct wlr_surface *surface = wl_resource_get_user_data(target);
     struct surface_timing *t = lookup(surface);
     if (!t) {
         t = calloc(1, sizeof(*t));

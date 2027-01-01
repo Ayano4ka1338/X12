@@ -306,9 +306,9 @@ static void destroy(struct wl_listener *listener, void *data)
     struct wlr_output *wlr_output = data;
     struct x12_output *output = wl_container_of(listener, output, destroy);
     x12_presentation_finish(&output->timing);
+    x12_sprite_finish(&output->sprite);
     x12_layout_detach(&output->monitor);
     wl_list_remove(&output->copies.clean);
-    x12_sprite_finish(&output->sprite);
     finish_virtual_modes(output, wlr_output);
     wlr_output->data = NULL;
     wl_list_remove(&output->session_active.link);

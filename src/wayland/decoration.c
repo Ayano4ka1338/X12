@@ -196,7 +196,7 @@ static void legacy_create(struct wl_client *client, struct wl_resource *manager,
     static const struct org_kde_kwin_server_decoration_interface impl = {
         .release = release, .request_mode = legacy_mode,
     };
-    struct wlr_surface *surface = wlr_surface_from_resource(target);
+    struct wlr_surface *surface = wl_resource_get_user_data(target);
     struct decoration *d = calloc(1, sizeof(*d));
     if (d) d->resource = wl_resource_create(client, &org_kde_kwin_server_decoration_interface, 1, id);
     if (!d || !d->resource) {

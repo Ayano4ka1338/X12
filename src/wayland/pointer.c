@@ -281,7 +281,7 @@ static void constrain(struct wl_client *client, struct wl_resource *manager, uin
         .finish_state = finish_state, .move_state = move_state,
     };
     struct x12_server *server = wl_resource_get_user_data(manager);
-    struct wlr_surface *target = wlr_surface_from_resource(surface);
+    struct wlr_surface *target = wl_resource_get_user_data(surface);
     if (lookup(server, target)) {
         wl_resource_post_error(manager, ZWP_POINTER_CONSTRAINTS_V1_ERROR_ALREADY_CONSTRAINED,
                                "surface already has a pointer constraint");

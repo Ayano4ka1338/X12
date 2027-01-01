@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "surface.h"
 #include "selection.h"
 #include "../input/seat.h"
 #include "../server/server.h"

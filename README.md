@@ -276,6 +276,9 @@ its masks and hotspots. X12 draws built-in shapes for missing cursors.
 Applications can supply Wayland cursor surfaces. X12 samples shared-memory
 cursors directly into the sprite, including cropping, rotation and scaling.
 GPU-only images and released sources can still use texture readback.
+X12 tracks cursor visibility per output. A client binding an output after
+its cursor becomes visible receives an enter event on the new binding.
+Updating the cursor image alone leaves existing bindings unchanged.
 
 Native X11 pointer grabs can confine the cursor to the visible bounds of
 a window. Empty bitmap cursor masks hide the pointer during capture.
@@ -427,6 +430,10 @@ directly between clients without staging a second copy in the bridge.
 Qt services activated by the private D-Bus outside a nested desktop prefer X11
 when both displays exist, because they lack a Wayland input serial. An explicit
 `QT_QPA_PLATFORM` takes precedence. Desktop applications retain their own backend.
+
+X12 manages visibility of layer surfaces, drag icons and their committed
+subsurfaces. It maps children before announcing the parent and hides the
+parent before its children.
 
 Native Wayland clients can drag data between surfaces with the mouse.
 X12 negotiates the MIME type and action, draws the drag icon outside the
