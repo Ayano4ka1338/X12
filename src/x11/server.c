@@ -247,7 +247,7 @@ struct x11_pixmap {
     unsigned references;
     uint32_t id;
     uint16_t width, height;
-    uint8_t depth;
+    uint8_t depth, retained;
     struct x12_pixels *pixels;
 };
 
@@ -291,6 +291,7 @@ struct x11_client {
     unsigned slot;
     pid_t pid;
     bool established, big_endian, closing;
+    uint8_t close_down_mode;
     uint16_t sequence;
     struct render_resource *render;
     size_t render_bytes;
@@ -851,16 +852,25 @@ static void client_destroy(struct x11_client *client)
         pixmap_unref(client->graphics_contexts[i].tile);
         pixmap_unref(client->graphics_contexts[i].clip_mask);
     }
+    /* Keep retained pixmap IDs addressable after the producer exits.
+     * Reserve its resource base until the group is explicitly released. */
+    bool retained = false;
     struct x11_pixmap *pixmap, *next;
     wl_list_for_each_safe(pixmap, next, &client->server->pixmaps, link) {
-        if (pixmap->owner == client)
+        if (pixmap->owner != client) continue;
+        pixmap->owner = NULL;
+        if (client->close_down_mode == DestroyAll) {
             pixmap_release_id(pixmap);
+        } else {
+            pixmap->retained = client->close_down_mode;
+            retained = true;
+        }
     }
 
     for (unsigned i = 0; i < X11_MAX_SEGMENTS; ++i)
         if (client->segments[i].id)
             shmdt(client->segments[i].data);
-    client->server->slots[client->slot] = false;
+    client->server->slots[client->slot] = retained;
     client->server->client_count--;
     wl_list_remove(&client->link);
     if (client->source)
@@ -2354,7 +2364,7 @@ static void expose_region(struct x11_window *window, pixman_region32_t *damage)
     const pixman_box32_t *rects = pixman_region32_rectangles(damage, &count);
     struct x11_client *client;
     wl_list_for_each(client, &window->owner->server->clients, link) {
-        if (!(window->events[client->slot] & ExposureMask))
+        if (!((window->id == X11_ROOT ? client->root_events : window->events[client->slot]) & ExposureMask))
             continue;
         for (int i = 0; i < count; ++i) {
             uint8_t *out = queue_event(client, Expose);
@@ -2426,8 +2436,8 @@ static void change_window_attributes(struct x11_client *client, size_t size)
         request_error(client, X_ChangeWindowAttributes, BadWindow, id);
         return;
     }
-    uint32_t supported = CWEventMask | CWCursor | CWBackPixmap |
-                         (window ? CWBackPixel | CWBorderPixel | CWOverrideRedirect | CWBitGravity | CWWinGravity | CWDontPropagate : 0);
+    uint32_t supported = CWEventMask | CWCursor | CWBackPixmap | CWBackPixel |
+                         (window ? CWBorderPixel | CWOverrideRedirect | CWBitGravity | CWWinGravity | CWDontPropagate : 0);
     if (mask & ~supported) {
         request_error(client, X_ChangeWindowAttributes, BadImplementation, mask & ~supported);
         return;
@@ -2449,7 +2459,8 @@ static void change_window_attributes(struct x11_client *client, size_t size)
     if (mask & CWBackPixmap) {
         uint32_t pixmap = get32(client, in + offset);
         offset += 4;
-        if ((!window || window->input_only) && pixmap != None) {
+        if ((window && window->input_only && pixmap != None) ||
+            (!window && pixmap == ParentRelative)) {
             request_error(client, X_ChangeWindowAttributes, BadMatch, pixmap);
             return;
         }
@@ -2575,20 +2586,20 @@ static void change_window_attributes(struct x11_client *client, size_t size)
         window->win_gravity = gravity;
         window->dont_propagate = dont_propagate;
         window->view.focusable = !override && !window->input_only;
-        if (mask & (CWBackPixel | CWBackPixmap)) {
-            export_damage(window);
-            window->background_pixel = background;
-            window->background_none = background_none;
-            if (tile != window->background_tile) {
-                if (tile)
-                    tile->references++;
-                pixmap_unref(window->background_tile);
-                window->background_tile = tile;
-            }
-            if (repaint_background) {
-                wlr_scene_buffer_set_buffer(window->background, face ? &face->buffer : NULL);
-                if (face) x12_pixels_unref(face);
-            }
+    }
+    if (mask & (CWBackPixel | CWBackPixmap)) {
+        struct x11_window *drawable = window ? window : client->server->root_grab_window;
+        if (window) export_damage(window);
+        drawable->background_pixel = background;
+        drawable->background_none = background_none;
+        if (tile != drawable->background_tile) {
+            if (tile) tile->references++;
+            pixmap_unref(drawable->background_tile);
+            drawable->background_tile = tile;
+        }
+        if (repaint_background) {
+            wlr_scene_buffer_set_buffer(window->background, face ? &face->buffer : NULL);
+            if (face) x12_pixels_unref(face);
         }
     }
 }
@@ -4474,13 +4485,62 @@ exposures:
     pixman_region32_fini(&missing);
 }
 
+/* Root pixels sit below the desktop layers. Pointer events on empty
+ * space still use the normal X11 root input path. */
+static bool root_accepts_input(struct wlr_scene_buffer *buffer, double *x, double *y)
+{
+    (void)buffer;
+    (void)x;
+    (void)y;
+    return false;
+}
+
+static bool paint_root(struct x12_x11 *server, struct wlr_box area)
+{
+    struct x11_window *root = server->root_grab_window;
+    struct x11_pixmap *tile = root->background_tile;
+    if (root->background_none || x12_box_empty(&area)) return true;
+    bool full = area.width == server->width && area.height == server->height;
+    struct x12_pixels *image;
+    if (full && tile && tile->width == server->width && tile->height == server->height) {
+        /* Pixmap writes use copy-on-write while the scene holds the image. */
+        image = x12_pixels_ref(tile->pixels);
+    } else {
+        if ((size_t)server->width * server->height > X11_MAX_BACKING_PIXELS) return false;
+        image = x12_pixels_create(server->width, server->height);
+        if (!image) return false;
+        const struct x12_pixels *old = root->pixels;
+        if (!full && old && old->buffer.width == server->width && old->buffer.height == server->height)
+            memcpy(image->data, old->data, (size_t)server->width * server->height * 4);
+        for (int y = area.y; y < area.y + area.height; y++)
+            fill_window_background(root, image->data + (size_t)y * server->width,
+                                   y, area.x, area.x + area.width);
+    }
+    if (!root->content) {
+        root->content = wlr_scene_buffer_create(server->compositor->layers[0], &image->buffer);
+        if (!root->content) {
+            x12_pixels_unref(image);
+            return false;
+        }
+        root->content->point_accepts_input = root_accepts_input;
+        struct wlr_box bounds;
+        x12_layout_box(&server->compositor->layout, NULL, &bounds);
+        wlr_scene_node_set_position(&root->content->node, bounds.x, bounds.y);
+        x12_scene_stack(&root->content->node, NULL, X12_BELOW);
+    } else {
+        wlr_scene_buffer_set_buffer(root->content, &image->buffer);
+    }
+    if (root->pixels) x12_pixels_unref(root->pixels);
+    root->pixels = image;
+    return true;
+}
+
 static void clear_area(struct x11_client *client)
 {
     const uint8_t *in = client->input;
     uint32_t id = get32(client, in + 4);
-    if (id == X11_ROOT)
-        return;
-    struct x11_window *window = find_window(client->server, id);
+    struct x11_window *window = id == X11_ROOT ? client->server->root_grab_window :
+        find_window(client->server, id);
     if (!window) {
         request_error(client, X_ClearArea, BadWindow, id);
         return;
@@ -4498,7 +4558,12 @@ static void clear_area(struct x11_client *client)
     if (width <= 0 || height <= 0)
         return;
     struct wlr_box rect = clipped_rectangle(window, x, y, width, height);
-    if (!window->input_only && !window->background_none &&
+    if (id == X11_ROOT) {
+        if (!paint_root(client->server, rect)) {
+            request_error(client, X_ClearArea, BadAlloc, id);
+            return;
+        }
+    } else if (!window->input_only && !window->background_none &&
         (window->pixels || window->background_tile) && rect.width && rect.height) {
         struct x12_pixels *pixels = writable_window(window, true);
         if (!pixels) {
@@ -6145,6 +6210,8 @@ static void layout_changed(struct wl_listener *listener, void *data)
     struct x11_window *window;
     wl_list_for_each(window, &server->windows, link)
         if (window->mapped && window->override_redirect) place_menu(window);
+    if (server->root_grab_window && server->root_grab_window->content)
+        wlr_scene_node_set_position(&server->root_grab_window->content->node, box.x, box.y);
     bool resized = box.width != server->width || box.height != server->height;
     if (box.width <= 0 || box.height <= 0 || box.width > UINT16_MAX ||
         box.height > UINT16_MAX || (!resized && refresh == server->refresh))
@@ -6155,6 +6222,12 @@ static void layout_changed(struct wl_listener *listener, void *data)
     server->refresh = refresh;
     server->width = box.width;
     server->height = box.height;
+    if (resized && server->root_grab_window) {
+        server->root_grab_window->width = box.width;
+        server->root_grab_window->height = box.height;
+        if (server->root_grab_window->content)
+            paint_root(server, (struct wlr_box){0, 0, box.width, box.height});
+    }
     /* Preserve 96 DPI across changes to the logical output size. */
     server->mm_width = (box.width * 254 + 480) / 960;
     server->mm_height = (box.height * 254 + 480) / 960;
@@ -8233,6 +8306,33 @@ static void request(struct x11_client *client, size_t size)
             return;
         }
         break;
+    case X_SetCloseDownMode:
+        if (size != 4) break;
+        if (in[1] > RetainTemporary)
+            request_error(client, opcode, BadValue, in[1]);
+        else
+            client->close_down_mode = in[1];
+        return;
+    case X_KillClient: {
+        if (size != 8) break;
+        uint32_t id = get32(client, in + 4);
+        if (id != AllTemporary) {
+            struct x11_pixmap *target = find_pixmap(client->server, id);
+            if (!target || !target->retained) {
+                request_error(client, opcode, BadValue, id);
+                return;
+            }
+        }
+        struct x11_pixmap *item, *next;
+        wl_list_for_each_safe(item, next, &client->server->pixmaps, link) {
+            if (!item->retained) continue;
+            if (id == AllTemporary ? item->retained != RetainTemporary :
+                (item->id >> 20) != (id >> 20)) continue;
+            client->server->slots[(item->id >> 20) - 1] = false;
+            pixmap_release_id(item);
+        }
+        return;
+    }
     case X_NoOperation:
         return;
     case X_ForceScreenSaver:
@@ -9026,8 +9126,13 @@ static int listener_ready(int fd, uint32_t mask, void *data)
         client->pid = peer.pid;
         wl_list_init(&client->event_link);
         reset_output(client);
-        while (server->slots[client->slot])
+        while (client->slot < X11_MAX_CLIENTS && server->slots[client->slot])
             client->slot++;
+        if (client->slot == X11_MAX_CLIENTS) {
+            close(client_fd);
+            free(client);
+            continue;
+        }
         client->source = wl_event_loop_add_fd(server->loop, client_fd,
             client_requests_allowed(client) ? WL_EVENT_READABLE : 0, client_ready, client);
         if (!client->source) {
@@ -9075,6 +9180,9 @@ struct x12_x11 *x12_x11_create(struct x12_server *compositor)
     if (!server->root_grab_window)
         goto fail;
     server->root_grab_window->id = X11_ROOT;
+    server->root_grab_window->width = server->width;
+    server->root_grab_window->height = server->height;
+    server->root_grab_window->background_none = true;
     server->root_grab_window->owner = server->bridge_owner;
     server->root_grab_window->view.server = compositor;
     server->root_grab_window->view.tree = compositor->windows;
@@ -9384,6 +9492,10 @@ void x12_x11_destroy(struct x12_x11 *server)
         struct x11_window *window = wl_container_of(server->windows.next, window, link);
         window_destroy(window);
     }
+    while (!wl_list_empty(&server->pixmaps)) {
+        struct x11_pixmap *pixmap = wl_container_of(server->pixmaps.next, pixmap, link);
+        pixmap_release_id(pixmap);
+    }
     wl_list_remove(&server->layout_change.link);
     if (server->visibility_idle)
         wl_event_source_remove(server->visibility_idle);
@@ -9402,7 +9514,13 @@ void x12_x11_destroy(struct x12_x11 *server)
     if (server->display >= 0)
         unlink(server->address.sun_path);
     free(server->key_grabs);
-    free(server->root_grab_window);
+    if (server->root_grab_window) {
+        struct x11_window *root = server->root_grab_window;
+        if (root->content) wlr_scene_node_destroy(&root->content->node);
+        if (root->pixels) x12_pixels_unref(root->pixels);
+        pixmap_unref(root->background_tile);
+        free(root);
+    }
     free(server->bridge_owner);
     free(server);
 }
