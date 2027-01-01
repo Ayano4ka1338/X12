@@ -3754,7 +3754,7 @@ static bool resize_window_pixels(struct x11_window *window, uint16_t width, uint
             for (unsigned col = 0; col < 8; ++col) {
                 int sample_y = (int)((2 * row + 1) * old_height / 16);
                 int sample_x = (int)((2 * col + 1) * old_width / 16);
-                uint32_t color = old->data[(size_t)sample_y * old_width + sample_x];
+                uint32_t color = old->data[(size_t)sample_y * old_width + sample_x] & 0xffffffu;
                 unsigned index = 0;
                 while (index < used && colors[index] != color)
                     ++index;
@@ -3886,24 +3886,18 @@ static uint32_t draw_pixel(const struct x11_gc *gc, uint32_t source, uint32_t ta
     return (value & gc->plane_mask) | (target & ~gc->plane_mask);
 }
 
-/* Keep the unused byte clear for subsequent raster operations. Fixed-size
- * blocks let the compiler vectorize unaligned wire data without reading
- * beyond the end of a clipped row. */
+/* Depth 24 uses XRGB storage. The upper byte is padding, including in
+ * direct socket uploads. GetImage applies the drawable and plane masks. */
 static void copy_z24(uint32_t *dst, const uint8_t *src, size_t count)
 {
-    while (count >= 4) {
-        uint32_t pixels[4];
-        memcpy(pixels, src, sizeof(pixels));
-        for (size_t i = 0; i < 4; ++i)
-            dst[i] = le32toh(pixels[i]) & 0xffffffu;
-        src += sizeof(pixels);
-        dst += 4;
-        count -= 4;
+    if (le32toh(1) == 1) {
+        memcpy(dst, src, count * sizeof(*dst));
+        return;
     }
     for (size_t i = 0; i < count; ++i) {
         uint32_t pixel;
         memcpy(&pixel, src + i * 4, sizeof(pixel));
-        dst[i] = le32toh(pixel) & 0xffffffu;
+        dst[i] = le32toh(pixel);
     }
 }
 
@@ -9170,14 +9164,7 @@ static int read_until(struct x11_client *client, size_t size)
             client->input + client->input_size;
         ssize_t count = recv(client->fd, dst, limit - client->input_size, 0);
         if (count > 0) {
-            size_t start = client->input_size;
             client->input_size += (size_t)count;
-            if (client->incoming) {
-                /* Normalize complete pixels while the received data is hot. */
-                uint32_t *pixels = client->incoming->data;
-                size_t first = (start - X11_BIG_IMAGE_HEADER) / 4, end = (client->input_size - X11_BIG_IMAGE_HEADER) / 4;
-                copy_z24(pixels + first, (const uint8_t *)(pixels + first), end - first);
-            }
         } else if (count == 0) {
             return -1;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {

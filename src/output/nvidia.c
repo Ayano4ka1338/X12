@@ -14,7 +14,7 @@ struct x12_upload {
 
 struct display_image {
     VkSemaphore uploaded;
-    pixman_box32_t dirty;
+    pixman_region32_t dirty;
     bool initialized;
 };
 
@@ -60,9 +60,12 @@ void x12_nvidia_close(struct x12_nvidia *nv)
         VkDevice d = nv->device;
         vkDeviceWaitIdle(d);
         vkDestroySemaphore(d, nv->acquired, NULL);
-        if (nv->state)
-            for (uint32_t i = 0; i < nv->count; i++)
+        if (nv->state) {
+            for (uint32_t i = 0; i < nv->count; i++) {
+                pixman_region32_fini(&nv->state[i].dirty);
                 vkDestroySemaphore(d, nv->state[i].uploaded, NULL);
+            }
+        }
         vkDestroyFence(d, nv->ready, NULL);
         vkDestroyCommandPool(d, nv->pool, NULL);
         if (nv->mapped)
@@ -352,6 +355,8 @@ static bool prepare_images(struct x12_nvidia *nv)
      * Reacquiring that same image makes its semaphore safe to reuse. */
     nv->state = calloc(nv->count, sizeof(*nv->state));
     if (!nv->state) return false;
+    for (uint32_t i = 0; i < nv->count; ++i)
+        pixman_region32_init(&nv->state[i].dirty);
     VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     TRY(vkCreateSemaphore(nv->device, &info, NULL, &nv->acquired));
     for (uint32_t i = 0; i < nv->count; i++)
@@ -553,40 +558,46 @@ static VkBuffer upload_source(struct x12_nvidia *nv, const void *pixels, size_t 
     return nv->staging;
 }
 
-/* Each swapchain image may miss a different set of frames. Keep one
- * bounding box per image, including changes received during timeouts. */
+/* Keep disjoint changes separate across missed frames. Bound both the
+ * history of a rarely acquired image and the size of one Vulkan command. */
+enum { MAX_UPLOAD_RECTS = 32 };
+
 static void damage_images(struct x12_nvidia *nv, const pixman_region32_t *damage)
 {
     if (!damage || !pixman_region32_not_empty(damage)) return;
-    const pixman_box32_t *box = pixman_region32_extents(damage);
     for (uint32_t i = 0; i < nv->count; ++i) {
-        pixman_box32_t *area = &nv->state[i].dirty;
-        if (!area->x2) {
-            *area = *box;
-            continue;
+        if (!nv->state[i].initialized) continue;
+        pixman_region32_t *area = &nv->state[i].dirty;
+        if (!pixman_region32_union(area, area, damage)) {
+            pixman_region32_reset(area, &(pixman_box32_t){0, 0, nv->extent.width, nv->extent.height});
+        } else if (pixman_region32_n_rects(area) > MAX_UPLOAD_RECTS) {
+            pixman_box32_t bounds = *pixman_region32_extents(area);
+            pixman_region32_reset(area, &bounds);
         }
-        if (box->x1 < area->x1) area->x1 = box->x1;
-        if (box->y1 < area->y1) area->y1 = box->y1;
-        if (box->x2 > area->x2) area->x2 = box->x2;
-        if (box->y2 > area->y2) area->y2 = box->y2;
     }
 }
 
 static void copy_image(struct x12_nvidia *nv, uint32_t index, VkBuffer source)
 {
     struct display_image *state = &nv->state[index];
-    pixman_box32_t box = state->initialized ? state->dirty :
-        (pixman_box32_t){0, 0, nv->extent.width, nv->extent.height};
-    if (!box.x2) return;
-    VkBufferImageCopy copy = {
-        .bufferOffset = ((VkDeviceSize)box.y1 * nv->extent.width + box.x1) * 4,
-        .bufferRowLength = nv->extent.width,
-        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-        .imageOffset = {box.x1, box.y1, 0},
-        .imageExtent = {box.x2 - box.x1, box.y2 - box.y1, 1},
-    };
+    pixman_box32_t full = {0, 0, nv->extent.width, nv->extent.height};
+    int count = 1;
+    const pixman_box32_t *boxes = state->initialized ?
+        pixman_region32_rectangles(&state->dirty, &count) : &full;
+    if (!count) return;
+    VkBufferImageCopy copies[MAX_UPLOAD_RECTS];
+    for (int i = 0; i < count; ++i) {
+        pixman_box32_t box = boxes[i];
+        copies[i] = (VkBufferImageCopy){
+            .bufferOffset = ((VkDeviceSize)box.y1 * nv->extent.width + box.x1) * 4,
+            .bufferRowLength = nv->extent.width,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .imageOffset = {box.x1, box.y1, 0},
+            .imageExtent = {box.x2 - box.x1, box.y2 - box.y1, 1},
+        };
+    }
     vkCmdCopyBufferToImage(nv->cmd, source, nv->images[index],
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, copies);
 }
 
 enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
@@ -640,7 +651,7 @@ enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pi
     TRY(vkQueueSubmit(nv->queue, 1, &submit, nv->ready));
     nv->in_flight = true;
     nv->state[index].initialized = true;
-    nv->state[index].dirty = (pixman_box32_t){0};
+    pixman_region32_clear(&nv->state[index].dirty);
     VkPresentInfoKHR present = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .waitSemaphoreCount = 1, .pWaitSemaphores = &nv->state[index].uploaded,
