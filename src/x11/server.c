@@ -32,6 +32,12 @@
 #include <GL/glxproto.h>
 #include <GL/glxtokens.h>
 #include <drm_fourcc.h>
+#include <xf86drm.h>
+#include <X11/extensions/dri3proto.h>
+#include <linux/dma-buf.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <endian.h>
 #include <errno.h>
 #include <fnmatch.h>
@@ -68,6 +74,7 @@ enum {
     X11_XINPUT = 134,
     X11_RENDER = 136,
     X11_BIG_REQUESTS = 137,
+    X11_DRI3 = 138,
     X11_RENDER_ERROR = 175,
     X11_XKB = 135,
     /* GLX registers all 17 event slots starting at X11_GLX_EVENT. */
@@ -150,6 +157,8 @@ struct x12_x11 {
     struct wl_listener layout_change;
     uint16_t width, height, mm_width, mm_height;
     uint32_t config_time, refresh;
+    char render_node[128];
+    uint64_t msc_base, msc_epoch;
     struct wl_event_source *listener, *abstract_listener, *visibility_idle;
     struct wl_list clients, windows, roots, root_properties, pixmaps, pending_pixels, event_clients;
     struct x11_atoms atoms;
@@ -253,6 +262,7 @@ struct x11_pixmap {
     uint32_t id;
     uint16_t width, height;
     uint8_t depth, retained;
+    int dma_fd;
     struct x12_pixels *pixels;
 };
 
@@ -293,6 +303,13 @@ struct x11_client {
     struct wl_event_source *source;
     struct wl_list link, event_link;
     uint32_t interest;
+    int received_fd, reply_fd;
+    struct {
+        struct wl_event_source *source;
+        struct x11_pixmap *pixmap;
+        uint32_t window, serial;
+        uint64_t target;
+    } presentation;
     int fd;
     unsigned slot;
     pid_t pid;
@@ -367,6 +384,7 @@ static void structure_event(struct x11_window *window, uint8_t type);
 static void release_pointer_grab(struct x11_window *window);
 static uint64_t monotonic_ms(void);
 static void pixmap_unref(struct x11_pixmap *pixmap);
+static void cancel_presentation(struct x11_client *client);
 static struct render_resource *render_find(struct x11_client *, uint32_t);
 static void render_cleanup(struct x11_client *, uint32_t);
 static void initialize_window_background(struct x11_window *window);
@@ -701,6 +719,7 @@ static void pixmap_unref(struct x11_pixmap *pixmap)
         return;
     pixmap->server->backing_pixels -= (size_t)pixmap->width * pixmap->height;
     pixmap->server->pixmap_count--;
+    if (pixmap->dma_fd >= 0) close(pixmap->dma_fd);
     x12_pixels_unref(pixmap->pixels);
     free(pixmap);
 }
@@ -775,7 +794,7 @@ static void sync_client_destroy(struct x11_client *client);
 
 static bool client_requests_allowed(const struct x11_client *client)
 {
-    return !client->sync_wait_count &&
+    return !client->sync_wait_count && !client->presentation.source &&
         (!client->server->server_grab_owner || client->server->server_grab_owner == client);
 }
 
@@ -838,6 +857,7 @@ static void discard_incoming(struct x11_client *client)
 static void client_destroy(struct x11_client *client)
 {
     client->closing = true;
+    cancel_presentation(client);
     clip_disconnect(client->server, client, 0);
     if (client->server->outline.owner == client)
         clear_outline(client->server);
@@ -913,6 +933,8 @@ static void client_destroy(struct x11_client *client)
     if (client->source)
         wl_event_source_remove(client->source);
     close(client->fd);
+    if (client->received_fd >= 0) close(client->received_fd);
+    if (client->reply_fd >= 0) close(client->reply_fd);
     reset_output(client);
     free(client->cursors);
     discard_incoming(client);
@@ -2238,6 +2260,8 @@ static void refresh_window_visibility(void *data)
 
 static void present_structure(struct x11_client *client, struct x11_window *window, uint8_t type)
 {
+    if (type == DestroyNotify && client->presentation.window == window->id)
+        cancel_presentation(client);
     if (type != ConfigureNotify && type != DestroyNotify)
         return;
     for (size_t i = 0; i < sizeof(client->present) / sizeof(client->present[0]); i++) {
@@ -3215,7 +3239,7 @@ static void configure_window(struct x11_client *client, size_t size)
 }
 
 static struct x11_pixmap *allocate_pixmap(struct x11_client *client, uint32_t id,
-                                          uint16_t width, uint16_t height, uint8_t depth)
+                                          uint16_t width, uint16_t height, uint8_t depth, int fd)
 {
     size_t count = (size_t)width * height;
     struct x12_x11 *server = client->server;
@@ -3229,7 +3253,8 @@ static struct x11_pixmap *allocate_pixmap(struct x11_client *client, uint32_t id
     struct x11_pixmap *pixmap = calloc(1, sizeof(*pixmap));
     if (!pixmap)
         return NULL;
-    pixmap->pixels = x12_pixels_create(width, height);
+    pixmap->dma_fd = fd;
+    pixmap->pixels = fd < 0 ? x12_pixels_create(width, height) : x12_pixels_map(width, height, fd);
     if (!pixmap->pixels) {
         free(pixmap);
         return NULL;
@@ -3271,7 +3296,7 @@ static void pixmap_request(struct x11_client *client, uint8_t opcode)
         request_error(client, opcode, BadDrawable, drawable);
     } else if (!width || !height || (depth != 1 && depth != 8 && depth != 24 && depth != 32)) {
         request_error(client, opcode, BadValue, !width || !height ? 0 : depth);
-    } else if (!allocate_pixmap(client, id, width, height, depth)) {
+    } else if (!allocate_pixmap(client, id, width, height, depth, -1)) {
         request_error(client, opcode, BadAlloc, 0);
     }
 }
@@ -3923,6 +3948,67 @@ static bool direct_export(const struct x11_window *window)
     return true;
 }
 
+/* A full replacement, whether streamed or imported, can reuse a page
+ * whose previous display transfer has completed. */
+static struct x12_pixels *acquire_image_page(struct x11_window *window)
+{
+    struct x12_x11 *server = window->owner->server;
+    struct x12_pixels *page = NULL;
+    unsigned w = window->width, h = window->height;
+    if (window->pixels_pending) flush_window_pixels(window);
+    bool shared = direct_export(window);
+    if (window->previous && !x12_pixels_writable(window->previous)) {
+        if (shared)
+            drop_previous(window); /* Return the drawable reference to the export pool. */
+        else
+            x12_fbdev_recycle(server->compositor->direct);
+    }
+    size_t count = (size_t)w * h;
+    bool available = count <= X11_MAX_BACKING_PIXELS - server->backing_pixels;
+    if (shared && available)
+        page = x12_export_acquire_page(server->export, window->id, w, h);
+    if (!page && window->previous && x12_pixels_writable(window->previous)) {
+        page = window->previous;
+        window->previous = NULL;
+        return page;
+    }
+    if (!page && window->spare && x12_pixels_writable(window->spare)) {
+        page = window->spare;
+        window->spare = NULL;
+        return page;
+    }
+    if (!page && available)
+        page = x12_pixels_create(w, h);
+    if (page) server->backing_pixels += count;
+    return page;
+}
+
+static void publish_image_page(struct x11_window *window, struct x12_pixels *page)
+{
+    unsigned width = window->width, height = window->height;
+    struct wlr_box rect = {0, 0, width, height};
+    /* A display transfer can outlive the next upload. Keep one such
+     * page in the backing budget so its Vulkan import can be reused. */
+    if (window->previous && !window->spare && !window->exported &&
+        window->previous->private_mapping && window->owner->server->compositor->direct) {
+        window->spare = window->previous;
+        window->previous = NULL;
+    }
+    drop_page(window, &window->previous);
+    window->upload_rows = window->observed_rows = 0;
+    window->previous = window->pixels;
+    window->pixels = page;
+    window->pixels_pending = true;
+    if (direct_export(window) && x12_export_frame(window->owner->server->export, window->id,
+            width, height, window->export_generation + 1)) {
+        window->export_generation++;
+        window->awaiting_repaint = false;
+        window->damage = rect;
+        return;
+    }
+    publish_region(window, window->pixels, rect);
+}
+
 /* Reserve an idle page for a whole-window ZPixmap. No window or GC
  * pointer survives a short read. put_image validates the current drawable
  * and clipping again once the request is complete. */
@@ -3942,31 +4028,7 @@ static void begin_image(struct x11_client *client, size_t size)
     if (!gc || gc->clip_enabled || gc->function != GXcopy ||
         (gc->plane_mask & 0xffffffu) != 0xffffffu) return;
 
-    if (window->pixels_pending) flush_window_pixels(window);
-    bool shared = direct_export(window);
-    if (window->previous && !x12_pixels_writable(window->previous)) {
-        if (shared)
-            drop_previous(window); /* Return the drawable reference to the export pool. */
-        else
-            x12_fbdev_recycle(client->server->compositor->direct);
-    }
-    size_t count = (size_t)w * h;
-    bool available = count <= X11_MAX_BACKING_PIXELS - client->server->backing_pixels;
-    if (shared && available)
-        client->incoming = x12_export_acquire_page(client->server->export, window->id, w, h);
-    if (!client->incoming && window->previous && x12_pixels_writable(window->previous)) {
-        client->incoming = window->previous;
-        window->previous = NULL;
-        return;
-    }
-    if (!client->incoming && window->spare && x12_pixels_writable(window->spare)) {
-        client->incoming = window->spare;
-        window->spare = NULL;
-        return;
-    }
-    if (!client->incoming && available)
-        client->incoming = x12_pixels_create(w, h);
-    if (client->incoming) client->server->backing_pixels += count;
+    client->incoming = acquire_image_page(window);
 }
 
 static void put_image(struct x11_client *client, size_t size, struct x11_segment *segment)
@@ -4045,27 +4107,8 @@ static void put_image(struct x11_client *client, size_t size, struct x11_segment
                      rect.height == bounds.height;
     if (client->incoming && window && window->pixels && overwrite &&
         width == dest_width && height == window->height) {
-        /* A display transfer can outlive the next upload. Keep one such
-         * page in the backing budget so its Vulkan import can be reused. */
-        if (window->previous && !window->spare && !window->exported &&
-            window->previous->private_mapping && client->server->compositor->direct) {
-            window->spare = window->previous;
-            window->previous = NULL;
-        }
-        drop_page(window, &window->previous);
-        window->upload_rows = window->observed_rows = 0;
-        window->previous = window->pixels;
-        window->pixels = client->incoming;
+        publish_image_page(window, client->incoming);
         client->incoming = NULL;
-        window->pixels_pending = true;
-        if (direct_export(window) && x12_export_frame(client->server->export, window->id,
-                width, height, window->export_generation + 1)) {
-            window->export_generation++;
-            window->awaiting_repaint = false;
-            window->damage = rect;
-            return;
-        }
-        publish_region(window, window->pixels, rect);
         return;
     }
     struct x12_pixels *pixels = NULL;
@@ -4592,7 +4635,8 @@ static void copy_area(struct x11_client *client, uint8_t opcode)
                     rect.height == dst.height;
         /* A full pixmap blit is a snapshot. Share storage until either
          * drawable is written, including writes before the next frame. */
-        if (full && src.pixmap && src.width == dst.width && src.height == dst.height) {
+        if (full && src.pixmap && src.pixmap->dma_fd < 0 &&
+            src.width == dst.width && src.height == dst.height) {
             struct x12_pixels *shared = src.pixmap->pixels;
             if (shared != dst.window->pixels) {
                 if (!dst.window->pixels && (size_t)dst.width * dst.height >
@@ -6492,6 +6536,15 @@ static void randr_modes(struct x12_x11 *server, struct x12_modes *modes)
         x12_mode_add(modes, (struct x12_mode){server->width, server->height, 60000});
 }
 
+/* Keep the media stream counter continuous across refresh rate changes.
+ * UST is in microseconds, RandR rates in millihertz. */
+static uint64_t present_msc(struct x12_x11 *server, uint64_t ust)
+{
+    uint64_t elapsed = ust - server->msc_epoch;
+    return server->msc_base + elapsed / 1000000000 * server->refresh +
+        (elapsed % 1000000000) * server->refresh / 1000000000;
+}
+
 static void layout_changed(struct wl_listener *listener, void *data)
 {
     (void)data;
@@ -6513,6 +6566,9 @@ static void layout_changed(struct wl_listener *listener, void *data)
 
     if (resized)
         clear_outline(server);
+    uint64_t ust = monotonic_ns() / 1000;
+    server->msc_base = present_msc(server, ust);
+    server->msc_epoch = ust;
     server->refresh = refresh;
     server->width = box.width;
     server->height = box.height;
@@ -7259,18 +7315,29 @@ static void sync_request(struct x11_client *client, size_t size)
     sync_error(client, BadLength, 0);
 }
 
-// Direct drivers subscribe to geometry changes even without PresentPixmap.
+#include "dri3.inc"
+
 static void present_request(struct x11_client *client, size_t size)
 {
     const uint8_t *in = client->input;
     switch (in[1]) {
-    case X_PresentQueryVersion:
+    case X_PresentQueryVersion: {
         if (size != 12) break;
-        put32(client, packet(client, 1) + 8, 1);
+        uint8_t *out = packet(client, 1);
+        put32(client, out + 8, 1);
+        if (client->server->render_node[0]) put32(client, out + 12, 2);
+        return;
+    }
+    case X_PresentPixmap:
+        if (client->server->render_node[0]) {
+            present_pixmap(client, size);
+            return;
+        }
+        request_error(client, X11_PRESENT, BadRequest, 0);
         return;
     case X_PresentQueryCapabilities:
         if (size != 8) break;
-        packet(client, 1);
+        put32(client, packet(client, 1) + 8, client->server->render_node[0] ? PresentCapabilityAsync : 0);
         return;
     case X_PresentSelectInput: {
         if (size != 16) break;
@@ -7500,7 +7567,7 @@ static void glx_request(struct x11_client *client, size_t size)
             if (width && height > available / width) height = available / width;
         }
         if (!slot || !width || width > X11_MAX_PBUFFER_SIDE || height > X11_MAX_PBUFFER_SIDE ||
-            !(pb.pbuffer = allocate_pixmap(client, pb.id, width, height, 24))) {
+            !(pb.pbuffer = allocate_pixmap(client, pb.id, width, height, 24, -1))) {
             glx_error(client, BadAlloc, pb.id);
             return;
         }
@@ -8535,6 +8602,12 @@ static void request(struct x11_client *client, size_t size)
     case X11_XRES:
         xres_request(client, size);
         return;
+    case X11_DRI3:
+        if (client->server->render_node[0]) {
+            dri3_request(client, size);
+            return;
+        }
+        break;
     case X11_PRESENT:
         present_request(client, size);
         return;
@@ -8871,9 +8944,14 @@ static void request(struct x11_client *client, size_t size)
             static const char names[] = "\006RENDER\011XKEYBOARD\017XInputExtension\007MIT-SHM\012X-Resource\007Present\003GLX\005RANDR\014BIG-REQUESTS\004SYNC";
             size_t bytes = sizeof(names) - 1 - (sync ? 0 : 5);
             out[1] = sync ? 10 : 9;
-            put32(client, out + 4, padded(bytes) / 4);
-            memset(out + 32, 0, padded(bytes));
             memcpy(out + 32, names, bytes);
+            if (client->server->render_node[0]) {
+                memcpy(out + 32 + bytes, "\004DRI3", 5);
+                bytes += 5;
+                ++out[1];
+            }
+            put32(client, out + 4, padded(bytes) / 4);
+            memset(out + 32 + bytes, 0, padded(bytes) - bytes);
             client->output_size += padded(bytes);
             return;
         }
@@ -8914,6 +8992,10 @@ static void request(struct x11_client *client, size_t size)
             } else if (get16(client, in + 4) == 7 && !memcmp(in + 8, "Present", 7)) {
                 out[8] = 1;
                 out[9] = X11_PRESENT;
+            } else if (client->server->render_node[0] && get16(client, in + 4) == 4 &&
+                       !memcmp(in + 8, DRI3_NAME, 4)) {
+                out[8] = 1;
+                out[9] = X11_DRI3;
             } else if (get16(client, in + 4) == 3 && !memcmp(in + 8, "GLX", 3)) {
                 out[8] = 1;
                 out[9] = X11_GLX;
@@ -9302,7 +9384,10 @@ static int read_until(struct x11_client *client, size_t size)
         uint8_t *dst = client->incoming ?
             (uint8_t *)client->incoming->data + (client->input_size - X11_BIG_IMAGE_HEADER) :
             client->input + client->input_size;
-        ssize_t count = recv(client->fd, dst, limit - client->input_size, 0);
+        size_t bytes = limit - client->input_size;
+        ssize_t count = client->server->render_node[0] && client->established &&
+                (client->input_size < 4 || client->input[0] == X11_DRI3) ?
+            receive_with_fd(client, dst, bytes) : recv(client->fd, dst, bytes, 0);
         if (count > 0) {
             client->input_size += (size_t)count;
         } else if (count == 0) {
@@ -9382,6 +9467,10 @@ static int read_message(struct x11_client *client)
     } else {
         setup_failure(client);
     }
+    if (client->received_fd >= 0) {
+        close(client->received_fd);
+        client->received_fd = -1;
+    }
     client->input_size = 0;
     return 1;
 }
@@ -9391,8 +9480,9 @@ static int read_message(struct x11_client *client)
 static int drain_output(struct x11_client *client)
 {
     while (client->output_sent < client->output_size) {
-        ssize_t n = send(client->fd, client->output + client->output_sent,
-                         client->output_size - client->output_sent, MSG_NOSIGNAL);
+        ssize_t n = client->reply_fd >= 0 ? send_with_fd(client) :
+            send(client->fd, client->output + client->output_sent,
+                 client->output_size - client->output_sent, MSG_NOSIGNAL);
         if (n > 0) client->output_sent += (size_t)n;
         else if (n < 0 && errno == EINTR) continue;
         else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
@@ -9481,6 +9571,7 @@ static int listener_ready(int fd, uint32_t mask, void *data)
         }
         client->server = server;
         client->fd = client_fd;
+        client->received_fd = client->reply_fd = -1;
         client->pid = peer.pid;
         wl_list_init(&client->event_link);
         reset_output(client);
@@ -9518,6 +9609,7 @@ struct x12_x11 *x12_x11_create(struct x12_server *compositor)
     /* Keep the in-progress SYNC interface opt-in until real window managers
      * can complete their extended resize handshake without timeouts. */
     server->sync_enabled = getenv("X12_X11_SYNC") != NULL;
+    find_render_node(server);
     server->fd = server->abstract_fd = -1;
     server->display = -1;
     wl_list_init(&server->clients);
