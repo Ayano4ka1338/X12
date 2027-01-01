@@ -18,6 +18,7 @@ bool x12_export_can_confine(const struct x12_export *bridge);
 void x12_export_move(struct x12_export *bridge, uint32_t id, uint32_t time, double x, double y);
 void x12_export_confine(struct x12_export *bridge, uint32_t id);
 void x12_export_reset_input(struct x12_export *bridge);
+bool x12_export_frame(struct x12_export *bridge, uint32_t id, int width, int height, uint64_t generation);
 void x12_export_schedule(struct x12_export *bridge);
 void x12_export_destroy(struct x12_export *bridge);
 void x12_export_window(struct x12_export *bridge, uint32_t id, int width, int height,

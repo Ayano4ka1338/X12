@@ -750,6 +750,24 @@ static void schedule_draw(struct export_view *view)
     view->draw_idle = wl_event_loop_add_idle(view->bridge->loop, draw_view, view);
 }
 
+/* A complete image on a configured surface needs neither a window-list
+ * refresh nor its batching timer. Keep the existing frame callback gate. */
+bool x12_export_frame(struct x12_export *bridge, uint32_t id, int width, int height, uint64_t generation)
+{
+    if (!x12_export_ready(bridge)) return false;
+    struct export_view *view;
+    wl_list_for_each(view, &bridge->views, link) {
+        if (view->id != id) continue;
+        if (!view->drawn || view->configure_pending ||
+            view->pending_width != width || view->pending_height != height)
+            return false;
+        view->pending_generation = generation;
+        schedule_draw(view);
+        return true;
+    }
+    return false;
+}
+
 void x12_export_window(struct x12_export *bridge, uint32_t id, int width, int height,
                        const char *title, const char *app_id, uint64_t generation,
                        uint32_t parent_id, int x, int y)

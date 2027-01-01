@@ -218,7 +218,7 @@ struct x11_window {
     struct wl_list link, properties, children, sibling;
     struct wlr_scene_buffer *background, *border;
     struct wlr_scene_buffer *content;
-    struct x12_pixels *pixels, *previous;
+    struct x12_pixels *pixels, *previous, *spare;
     unsigned upload_rows, observed_rows;
     struct wl_list pending_link;
     struct wlr_box damage;
@@ -378,13 +378,19 @@ static const uint32_t propagating_events = KeyPressMask | KeyReleaseMask |
     Button1MotionMask | Button2MotionMask | Button3MotionMask |
     Button4MotionMask | Button5MotionMask;
 
+static void drop_page(struct x11_window *window, struct x12_pixels **page)
+{
+    if (!*page) return;
+    struct wlr_buffer *buffer = &(*page)->buffer;
+    window->owner->server->backing_pixels -= (size_t)buffer->width * buffer->height;
+    x12_pixels_unref(*page);
+    *page = NULL;
+}
+
 static void drop_previous(struct x11_window *window)
 {
-    if (!window->previous) return;
-    struct wlr_buffer *buffer = &window->previous->buffer;
-    window->owner->server->backing_pixels -= (size_t)buffer->width * buffer->height;
-    x12_pixels_unref(window->previous);
-    window->previous = NULL;
+    drop_page(window, &window->spare);
+    drop_page(window, &window->previous);
     window->upload_rows = window->observed_rows = 0;
 }
 
@@ -2949,9 +2955,10 @@ static void window_request(struct x11_client *client, uint8_t opcode, uint32_t i
         place_menu(window);
         window->mapped = true;
         initialize_window_background(window);
-        bool nested_popup = !window->parent && window->override_redirect &&
-                            x12_export_ready(client->server->export);
-        wlr_scene_node_set_enabled(&window->view.tree->node, !nested_popup);
+        /* Export runs at idle. A mapped toplevel must never briefly take
+         * the parent compositor's pointer or cover its output. */
+        bool nested = !window->parent && !window->wayland && x12_export_ready(client->server->export);
+        wlr_scene_node_set_enabled(&window->view.tree->node, !nested);
         structure_event(window, MapNotify);
         position_client_frame(window);
         if (window_viewable(window))
@@ -3718,6 +3725,7 @@ static bool resize_window_pixels(struct x11_window *window, uint16_t width, uint
     size_t old_count = (size_t)old_width * old_height;
     size_t budget = X11_MAX_BACKING_PIXELS - window->owner->server->backing_pixels + old_count;
     if (window->previous) budget += old_count;
+    if (window->spare) budget += old_count;
     if ((size_t)width * height > budget)
         return false;
 
@@ -3946,6 +3954,11 @@ static void begin_image(struct x11_client *client, size_t size)
         window->previous = NULL;
         return;
     }
+    if (!client->incoming && window->spare && x12_pixels_writable(window->spare)) {
+        client->incoming = window->spare;
+        window->spare = NULL;
+        return;
+    }
     if (!client->incoming && available)
         client->incoming = x12_pixels_create(w, h);
     if (client->incoming) client->server->backing_pixels += count;
@@ -4027,11 +4040,26 @@ static void put_image(struct x11_client *client, size_t size, struct x11_segment
                      rect.height == bounds.height;
     if (client->incoming && window && window->pixels && overwrite &&
         width == dest_width && height == window->height) {
-        drop_previous(window);
+        /* A display transfer can outlive the next upload. Keep one such
+         * page in the backing budget so its Vulkan import can be reused. */
+        if (window->previous && !window->spare && !window->exported &&
+            window->previous->private_mapping && client->server->compositor->direct) {
+            window->spare = window->previous;
+            window->previous = NULL;
+        }
+        drop_page(window, &window->previous);
+        window->upload_rows = window->observed_rows = 0;
         window->previous = window->pixels;
         window->pixels = client->incoming;
         client->incoming = NULL;
         window->pixels_pending = true;
+        if (direct_export(window) && x12_export_frame(client->server->export, window->id,
+                width, height, window->export_generation + 1)) {
+            window->export_generation++;
+            window->awaiting_repaint = false;
+            window->damage = rect;
+            return;
+        }
         publish_region(window, window->pixels, rect);
         return;
     }
@@ -5904,8 +5932,12 @@ static void set_input_focus(struct x11_client *client)
     }
     struct x11_window *root = window;
     while (root->parent) root = root->parent;
-    if (root->exported) {
-        if (client->server->export_focus) x12_x11_export_focus(client->server, window->id);
+    /* MapWindow and SetInputFocus can arrive in the same dispatch, before
+     * the first export. Only the nested seat can focus a new toplevel. */
+    if (root->exported || (!root->wayland && x12_export_ready(client->server->export))) {
+        struct x11_window *focused = find_window(client->server, client->server->export_focus);
+        if (window_descends_from(focused, root))
+            x12_x11_export_focus(client->server, window->id);
         return;
     }
     struct x11_client *wm = redirect_manager(client->server, NULL);
