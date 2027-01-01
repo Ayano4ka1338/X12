@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "frame.h"
 #include "../core/geometry.h"
 #include "../server/server.h"
 #include "../x11/server.h"
@@ -113,7 +114,7 @@ void x12_output_repaint(struct wlr_output *output)
     struct x12_output *view = output->data;
     if (view)
         x12_scene_damage_all(view->scene);
-    wlr_output_schedule_frame(output);
+    x12_output_schedule_frame(output);
 }
 
 static void session_active(struct wl_listener *listener, void *data)
@@ -226,10 +227,10 @@ uint32_t *x12_output_capture(struct x12_server *server, struct wlr_box area)
             continue;
         if (x12_scene_capture(view->scene, pixels, &area, &part)) continue;
         struct wlr_output_state state;
-        wlr_output_state_init(&state);
+        x12_output_state_init(&state);
         bool ok = x12_capture_clean_frame(entry->output, &state) &&
             read_capture(state.buffer, entry->output, pixels, area, part, bounds);
-        wlr_output_state_finish(&state);
+        x12_output_state_finish(&state);
         if (!ok) {
             free(pixels);
             return NULL;
@@ -339,10 +340,10 @@ static bool commit_mode(struct wlr_output *out, struct wlr_output_mode *fixed,
                         struct x12_mode timing)
 {
     struct wlr_output_state state;
-    wlr_output_state_init(&state);
+    x12_output_state_init(&state);
     x12_mode_state(&state, fixed, timing);
     bool ok = wlr_output_commit_state(out, &state);
-    wlr_output_state_finish(&state);
+    x12_output_state_finish(&state);
     if (ok) x12_output_repaint(out);
     return ok;
 }
@@ -360,7 +361,7 @@ static void new_output(struct wl_listener *listener, void *data)
         goto fail;
 
     struct wlr_output_state state;
-    wlr_output_state_init(&state);
+    x12_output_state_init(&state);
     state.committed |= WLR_OUTPUT_STATE_ENABLED;
     state.allow_reconfiguration = true;
     state.enabled = true;
@@ -384,7 +385,7 @@ static void new_output(struct wl_listener *listener, void *data)
             }
         }
     }
-    wlr_output_state_finish(&state);
+    x12_output_state_finish(&state);
     if (!enabled)
         goto fail;
 
@@ -509,7 +510,7 @@ bool x12_configure_outputs(struct x12_server *server, const struct x12_head_stat
     while (prepared < count && ok) {
         size_t i = prepared++;
         states[i].output = heads[i].output;
-        wlr_output_state_init(&states[i].base);
+        x12_output_state_init(&states[i].base);
         ok = plan_head(&heads[i], &states[i].base);
     }
     if (ok) ok = wlr_backend_test(server->backend, states, count);
@@ -518,7 +519,7 @@ bool x12_configure_outputs(struct x12_server *server, const struct x12_head_stat
         ok = wlr_backend_commit(server->backend, states, count);
         server->layout.configuring = false;
     }
-    for (size_t i = 0; i < prepared; i++) wlr_output_state_finish(&states[i].base);
+    for (size_t i = 0; i < prepared; i++) x12_output_state_finish(&states[i].base);
     free(states);
     if (ok && apply) {
         for (size_t i = 0; i < count; i++) {

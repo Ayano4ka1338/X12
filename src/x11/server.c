@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "../output/frame.h"
 #include "../core/geometry.h"
 #include "../output/scene.h"
 #include "server.h"
@@ -733,7 +734,7 @@ static bool begin_outline(struct x11_client *client)
     o->pending = true;
     struct x12_monitor *entry;
     wl_list_for_each(entry, &server->compositor->layout.outputs, link)
-        wlr_output_schedule_frame(entry->output);
+        x12_output_schedule_frame(entry->output);
     return true;
 fail:
     clear_outline(server);
@@ -3540,7 +3541,7 @@ static void schedule_pixels(struct x11_window *window)
     if (wl_list_empty(&server->pending_pixels)) {
         struct x12_monitor *entry;
         wl_list_for_each(entry, &server->compositor->layout.outputs, link)
-            wlr_output_schedule_frame(entry->output);
+            x12_output_schedule_frame(entry->output);
     }
     wl_list_insert(&server->pending_pixels, &window->pending_link);
 }

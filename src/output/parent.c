@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "frame.h"
 #include "parent.h"
 #include "../core/pixels.h"
 #include "../core/geometry.h"
@@ -91,7 +92,7 @@ void x12_parent_frame(struct x12_parent *parent, bool presented)
     if (!out) return;
     x12_virtual_complete(out, presented);
     apply_size(parent);
-    if (!parent->waiting) wlr_output_send_frame(out);
+    if (!parent->waiting) x12_output_frame_ready(out);
 }
 
 bool x12_parent_submit(struct x12_parent *parent, const struct wlr_output_state *state)

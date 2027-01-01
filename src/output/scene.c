@@ -1,3 +1,4 @@
+#include "frame.h"
 #include "scene.h"
 #include "screencopy.h"
 #include "../core/geometry.h"
@@ -481,7 +482,7 @@ static bool submit_native(struct wlr_scene_output *scene)
         .clip = {0, 0, swap ? out->height : out->width, swap ? out->width : out->height},
     };
     struct wlr_output_state state;
-    wlr_output_state_init(&state);
+    x12_output_state_init(&state);
     bool ok = collect(&frame, &scene->scene->tree, -scene->x, -scene->y) &&
         cursor_layer(&frame, out) && render_frame(&frame, scene, &state);
     if (ok) {
@@ -505,7 +506,7 @@ static bool submit_native(struct wlr_scene_output *scene)
         if (state.committed & WLR_OUTPUT_STATE_DAMAGE)
             x12_scene_damage_all(scene);
     }
-    wlr_output_state_finish(&state);
+    x12_output_state_finish(&state);
     return ok;
 }
 
@@ -523,10 +524,10 @@ bool x12_scene_commit(struct wlr_scene_output *scene)
     if (!sprite->backend) x12_scene_damage_all(scene);
     if (!x12_sprite_renderer(sprite, false)) return false;
     struct wlr_output_state state;
-    wlr_output_state_init(&state);
+    x12_output_state_init(&state);
     bool ok = wlr_scene_output_build_state(scene, &state, NULL) &&
               wlr_output_commit_state(out, &state);
-    wlr_output_state_finish(&state);
+    x12_output_state_finish(&state);
     if (!ok) x12_scene_damage_all(scene);
     return ok;
 }

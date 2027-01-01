@@ -1,3 +1,4 @@
+#include "../output/frame.h"
 #include "../core/geometry.h"
 #include "cursor.h"
 #include "../output/scene.h"
@@ -193,7 +194,7 @@ static void damage_sprite(struct x12_sprite *sprite)
     pixman_region32_t *damage = &ring->current;
     if (!pixman_region32_union_rect(damage, damage, image.x, image.y, image.width, image.height))
         x12_scene_damage_all(sprite->scene);
-    wlr_output_schedule_frame(output);
+    x12_output_schedule_frame(output);
 }
 
 static void sync_sprite(struct x12_sprite *sprite, bool update_image)
@@ -254,7 +255,7 @@ static void sync_outputs(struct x12_server *server, bool update_image)
             if (sprite->visible) {
                 if (!visible || update_image) wlr_surface_send_enter(surface, entry->output);
                 if (update_image && !wl_list_empty(&surface->current.frame_callback_list))
-                    wlr_output_schedule_frame(entry->output);
+                    x12_output_schedule_frame(entry->output);
             } else if (visible) {
                 wlr_surface_send_leave(surface, entry->output);
             }

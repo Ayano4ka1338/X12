@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "frame.h"
 #include "screencopy.h"
 #include "compose.h"
 #include "screencopy-server.h"
@@ -302,9 +303,9 @@ static void redraw(struct wl_listener *listener, void *data)
     (void)data;
     struct frame *f = wl_container_of(listener, f, redraw);
     struct wlr_output_state state;
-    wlr_output_state_init(&state);
+    x12_output_state_init(&state);
     bool ok = x12_capture_clean_frame(f->history->output, &state) && copy_frame(f, state.buffer);
-    wlr_output_state_finish(&state);
+    x12_output_state_finish(&state);
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     if (ok) complete(f, &now);
@@ -337,7 +338,7 @@ static void committed(struct wl_listener *listener, void *data)
              (!sprite->backend || out->hardware_cursor != sprite->backend)) {
         f->redraw.notify = redraw;
         wl_signal_add(&out->events.frame, &f->redraw);
-        wlr_output_schedule_frame(out);
+        x12_output_schedule_frame(out);
         return;
     } else ok = copy_frame(f, source);
     if (ok) complete(f, event->when);
@@ -376,7 +377,7 @@ static void request_copy(struct wl_resource *res, struct wl_resource *buffer, bo
     wlr_output_lock_attach_render(out, true);
     if (f->overlay) wlr_output_lock_software_cursors(out, true);
     else if (!f->dma) wl_list_insert(&x12_output_copies(out)->clean, &f->clean_link);
-    if (!damage || dirty(f)) wlr_output_schedule_frame(out);
+    if (!damage || dirty(f)) x12_output_schedule_frame(out);
 }
 
 static void copy(struct wl_client *client, struct wl_resource *res, struct wl_resource *buffer)

@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
+#include "frame.h"
 #include "virtual.h"
 #include "modes.h"
 #include "parent.h"
 #include <stdlib.h>
+#include <string.h>
 #include "../core/pixels.h"
 #include <sys/timerfd.h>
 #include <time.h>
@@ -95,11 +97,12 @@ void x12_virtual_complete(struct wlr_output *output, bool presented)
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         struct wlr_output_event_present event = {
-            .commit_seq = out->sequence, .presented = presented, .when = presented ? &now : NULL,
+            .output = output, .commit_seq = out->sequence, .presented = presented,
+            .when = presented ? &now : NULL,
             .refresh = out->parent ? 0 : 1000000000000ULL / out->base.refresh,
         };
         out->pending = false;
-        wlr_output_send_present(&out->base, &event);
+        wl_signal_emit_mutable(&output->events.present, &event);
     }
 }
 
@@ -110,7 +113,7 @@ static int next_frame(int fd, uint32_t mask, void *data)
     uint64_t ticks;
     if (read(fd, &ticks, sizeof(ticks)) != sizeof(ticks)) return 0;
     x12_virtual_complete(&out->base, true);
-    wlr_output_send_frame(&out->base);
+    x12_output_frame_ready(&out->base);
     return 0;
 }
 
@@ -135,7 +138,7 @@ static void configuration_ready(void *data)
     struct memory_output *out = data;
     out->reconfigure = NULL;
     if (out->base.frame_pending && !out->pending && !(out->parent && out->parent->waiting))
-        wlr_output_send_frame(&out->base);
+        x12_output_frame_ready(&out->base);
 }
 
 static bool submit(struct wlr_output *output, const struct wlr_output_state *s)
@@ -204,7 +207,7 @@ static void destroy_backend(struct wlr_backend *base)
 {
     struct memory_backend *backend = wl_container_of(base, backend, base);
     if (backend->output) wlr_output_destroy(backend->output);
-    wlr_backend_finish(base);
+    wl_signal_emit_mutable(&base->events.destroy, base);
     free(backend);
 }
 
@@ -223,7 +226,10 @@ struct wlr_backend *x12_virtual_create(struct wl_event_loop *loop)
     struct memory_backend *backend = calloc(1, sizeof(*backend));
     if (!backend) return NULL;
     backend->loop = loop;
-    wlr_backend_init(&backend->base, &backend_impl);
+    backend->base.impl = &backend_impl;
+    wl_signal_init(&backend->base.events.destroy);
+    wl_signal_init(&backend->base.events.new_input);
+    wl_signal_init(&backend->base.events.new_output);
     return &backend->base;
 }
 
@@ -247,17 +253,23 @@ static struct wlr_output *add_output(struct wlr_backend *base, int width, int he
     }
     for (unsigned i = 0; i < 2; ++i) pixman_region32_init(&out->stale[i]);
     struct wlr_output_state initial;
-    wlr_output_state_init(&initial);
+    x12_output_state_init(&initial);
     x12_mode_state(&initial, NULL, (struct x12_mode){width, height, 60000});
     initial.committed |= WLR_OUTPUT_STATE_ENABLED;
     initial.enabled = true;
     wlr_output_init(&out->base, base, &output_impl, backend->loop, &initial);
-    wlr_output_state_finish(&initial);
-    wlr_output_set_name(&out->base, !parent ? "HEADLESS-1" : parent->wayland ? "WL-1" : "X11-1");
-    wlr_output_set_description(&out->base, "X12 virtual display");
+    x12_output_state_finish(&initial);
+    /* Set immutable metadata before publishing the connector. The
+     * output lifecycle owns both strings from this point on. */
+    out->base.name = strdup(!parent ? "HEADLESS-1" : parent->wayland ? "WL-1" : "X11-1");
+    out->base.description = strdup("X12 virtual display");
+    if (!out->base.name || !out->base.description) {
+        wlr_output_destroy(&out->base);
+        return NULL;
+    }
     backend->output = &out->base;
     wl_signal_emit_mutable(&base->events.new_output, backend->output);
-    if (backend->output) wlr_output_schedule_frame(backend->output);
+    if (backend->output) x12_output_schedule_frame(backend->output);
     return backend->output;
 }
 

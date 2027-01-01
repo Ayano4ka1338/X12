@@ -150,10 +150,14 @@ Only pointer presses on the toplevel or its mapped subsurfaces can start a
 client-requested move or resize.
 X12 tracks changes per buffer and composites the software cursor on native
 virtual frames. Moving the cursor repaints its previous and current bounds.
-X12 skips idle outputs and submits frames to the output backend. On native
-frames it transfers the damage region directly, transforming rectangles
-only for rotated or flipped outputs. Buffers outside the target or entirely
-covered by opaque layers do not force a switch to the fallback renderer.
+X12 coalesces repaint requests into one callback per output. If a frame
+is already in flight, the next repaint waits for backend completion.
+Headless outputs wake on the frame timer and nested outputs wake when
+the parent is ready. X12 tracks damage and buffer ownership for each
+submission. On native frames it transfers the damage region directly,
+transforming rectangles only for rotated or flipped outputs. Buffers
+outside the target or entirely covered by opaque layers do not force a
+switch to the fallback renderer.
 The first frame back on that renderer repaints the whole output.
 
 X12 maintains its own X11 window hierarchy and stacking order. Tree queries,
