@@ -97,7 +97,10 @@ creation fails. X12 reports the Vulkan error and exits in that case.
 
 The NVIDIA backend starts at the highest refresh rate reported for the
 native resolution. A worker uploads the latest complete frame to Vulkan
-while the main thread processes input. Presentation uses MAILBOX when
+while the main thread processes input. X12 uses a separate transfer queue
+when available and tracks changes for each swapchain image. After the first
+full upload, only the rectangle covering changes since that image was last
+used needs to be transferred. Presentation uses MAILBOX when
 available and FIFO otherwise. If acquisition times out, the worker retries
 unless a newer frame is ready. Display refresh and application frame rates
 can differ.

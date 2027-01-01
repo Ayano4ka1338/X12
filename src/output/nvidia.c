@@ -12,13 +12,19 @@ struct x12_upload {
     VkDeviceMemory memory;
 };
 
+struct display_image {
+    VkSemaphore uploaded;
+    pixman_box32_t dirty;
+    bool initialized;
+};
+
 struct x12_nvidia {
     struct x12_modes *modes;
     VkInstance instance;
     VkPhysicalDevice gpu;
     VkSurfaceKHR surface;
     VkDevice device;
-    VkQueue queue;
+    VkQueue queue, present_queue;
     VkSwapchainKHR chain;
     VkCommandPool pool;
     VkCommandBuffer cmd;
@@ -26,7 +32,8 @@ struct x12_nvidia {
     VkDeviceMemory memory;
     void *mapped;
     VkFence ready;
-    VkSemaphore acquired, *uploaded;
+    VkSemaphore acquired;
+    struct display_image *state;
     bool in_flight, staging_stale;
     VkDeviceSize alignment;
     PFN_vkGetMemoryHostPointerPropertiesEXT host_properties;
@@ -53,9 +60,9 @@ void x12_nvidia_close(struct x12_nvidia *nv)
         VkDevice d = nv->device;
         vkDeviceWaitIdle(d);
         vkDestroySemaphore(d, nv->acquired, NULL);
-        if (nv->uploaded)
+        if (nv->state)
             for (uint32_t i = 0; i < nv->count; i++)
-                vkDestroySemaphore(d, nv->uploaded[i], NULL);
+                vkDestroySemaphore(d, nv->state[i].uploaded, NULL);
         vkDestroyFence(d, nv->ready, NULL);
         vkDestroyCommandPool(d, nv->pool, NULL);
         if (nv->mapped)
@@ -69,7 +76,7 @@ void x12_nvidia_close(struct x12_nvidia *nv)
         vkDestroySurfaceKHR(nv->instance, nv->surface, NULL);
     if (nv->instance)
         vkDestroyInstance(nv->instance, NULL);
-    free(nv->uploaded);
+    free(nv->state);
     free(nv->images);
     free(nv);
 }
@@ -343,13 +350,42 @@ static bool prepare_images(struct x12_nvidia *nv)
     TRY(vkGetSwapchainImagesKHR(nv->device, nv->chain, &nv->count, nv->images));
     /* Presentation can still be waiting after the upload fence signals.
      * Reacquiring that same image makes its semaphore safe to reuse. */
-    nv->uploaded = calloc(nv->count, sizeof(*nv->uploaded));
-    if (!nv->uploaded) return false;
+    nv->state = calloc(nv->count, sizeof(*nv->state));
+    if (!nv->state) return false;
     VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     TRY(vkCreateSemaphore(nv->device, &info, NULL, &nv->acquired));
     for (uint32_t i = 0; i < nv->count; i++)
-        TRY(vkCreateSemaphore(nv->device, &info, NULL, &nv->uploaded[i]));
+        TRY(vkCreateSemaphore(nv->device, &info, NULL, &nv->state[i].uploaded));
     return true;
+}
+
+/* A transfer-only queue can upload frames while the graphics engine
+ * renders. Partial copies need pixel granularity on every axis. */
+static uint32_t upload_family(const VkQueueFamilyProperties *queues,
+                              uint32_t count, uint32_t graphics)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        VkQueueFlags flags = queues[i].queueFlags;
+        VkExtent3D unit = queues[i].minImageTransferGranularity;
+        if ((flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT))
+                == VK_QUEUE_TRANSFER_BIT && unit.width == 1 && unit.height == 1 && unit.depth == 1)
+            return i;
+    }
+    return graphics;
+}
+
+static VkResult create_chain(struct x12_nvidia *nv, VkSwapchainCreateInfoKHR chain,
+                             uint32_t minimum)
+{
+    VkSwapchainKHR handle;
+    VkResult result = vkCreateSwapchainKHR(nv->device, &chain, NULL, &handle);
+    if (result != VK_SUCCESS && chain.presentMode == VK_PRESENT_MODE_MAILBOX_KHR) {
+        chain.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        chain.minImageCount = minimum;
+        result = vkCreateSwapchainKHR(nv->device, &chain, NULL, &handle);
+    }
+    if (result == VK_SUCCESS) nv->chain = handle;
+    return result;
 }
 
 static bool initialize(struct x12_nvidia *nv, bool probe)
@@ -388,10 +424,14 @@ static bool initialize(struct x12_nvidia *nv, bool probe)
     if (family == count)
         return false;
     float priority = 1;
-    VkDeviceQueueCreateInfo queue = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority,
-    };
+    uint32_t families[] = {family, upload_family(queues, count, family)};
+    VkDeviceQueueCreateInfo requests[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        requests[i] = (VkDeviceQueueCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = families[i], .queueCount = 1, .pQueuePriorities = &priority,
+        };
+    }
     const char *extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME,
                                 VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
     VkPhysicalDeviceProperties props;
@@ -401,22 +441,29 @@ static bool initialize(struct x12_nvidia *nv, bool probe)
         host_import_available(nv);
     VkDeviceCreateInfo device = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue,
+        .queueCreateInfoCount = families[1] == family ? 1 : 2, .pQueueCreateInfos = requests,
         .enabledExtensionCount = host ? 2 : 1, .ppEnabledExtensionNames = extensions,
     };
-    if (host && vkCreateDevice(gpu, &device, NULL, &nv->device) == VK_SUCCESS) {
+    VkResult result = vkCreateDevice(gpu, &device, NULL, &nv->device);
+    if (result != VK_SUCCESS && device.queueCreateInfoCount == 2) {
+        families[1] = family;
+        device.queueCreateInfoCount = 1;
+        result = vkCreateDevice(gpu, &device, NULL, &nv->device);
+    }
+    if (result != VK_SUCCESS && host) {
+        device.enabledExtensionCount = 1;
+        result = vkCreateDevice(gpu, &device, NULL, &nv->device);
+    }
+    if (!check(result, "vkCreateDevice")) {
+        nv->device = VK_NULL_HANDLE;
+        return false;
+    }
+    if (device.enabledExtensionCount == 2)
         nv->host_properties = (PFN_vkGetMemoryHostPointerPropertiesEXT)
             vkGetDeviceProcAddr(nv->device, "vkGetMemoryHostPointerPropertiesEXT");
-    } else {
-        device.enabledExtensionCount = 1;
-        TRY(vkCreateDevice(gpu, &device, NULL, &nv->device));
-    }
-    vkGetDeviceQueue(nv->device, family, 0, &nv->queue);
-    if (!prepare_upload(nv, family))
-        return false;
-    // Creating a display swapchain can take ownership of the monitor.
-    if (probe)
-        return true;
+    vkGetDeviceQueue(nv->device, family, 0, &nv->present_queue);
+    /* Creating a display swapchain can take ownership of the monitor. */
+    if (probe) return prepare_upload(nv, families[1]);
     VkSwapchainCreateInfoKHR chain = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
         .surface = nv->surface, .minImageCount = caps.minImageCount,
@@ -425,7 +472,8 @@ static bool initialize(struct x12_nvidia *nv, bool probe)
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-        .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE,
+        /* Unchanged pixels must survive presentation and reacquisition. */
+        .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_FALSE,
     };
     /* Prefer replacing a queued frame over building up a FIFO of old input. */
     uint32_t mode_count = 0;
@@ -440,17 +488,27 @@ static bool initialize(struct x12_nvidia *nv, bool probe)
         }
         free(modes);
     }
-    if (chain.presentMode == VK_PRESENT_MODE_MAILBOX_KHR) {
-        if (!caps.maxImageCount || chain.minImageCount < caps.maxImageCount)
-            chain.minImageCount++;
-        if (vkCreateSwapchainKHR(nv->device, &chain, NULL, &nv->chain) != VK_SUCCESS) {
-            chain.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-            chain.minImageCount = caps.minImageCount;
-        }
+    if (chain.presentMode == VK_PRESENT_MODE_MAILBOX_KHR &&
+        (!caps.maxImageCount || chain.minImageCount < caps.maxImageCount))
+        chain.minImageCount++;
+    if (families[1] != family) {
+        chain.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+        chain.queueFamilyIndexCount = 2;
+        chain.pQueueFamilyIndices = families;
     }
-    if (chain.presentMode == VK_PRESENT_MODE_FIFO_KHR)
-        TRY(vkCreateSwapchainKHR(nv->device, &chain, NULL, &nv->chain));
-    return prepare_images(nv);
+    result = create_chain(nv, chain, caps.minImageCount);
+    if (result != VK_SUCCESS && families[1] != family) {
+        families[1] = family;
+        chain.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        chain.queueFamilyIndexCount = 0;
+        chain.pQueueFamilyIndices = NULL;
+        result = create_chain(nv, chain, caps.minImageCount);
+    }
+    if (!check(result, "vkCreateSwapchainKHR")) return false;
+    fprintf(stderr, "X12 NVIDIA: upload queue family %u, presentation family %u\n",
+            families[1], family);
+    vkGetDeviceQueue(nv->device, families[1], 0, &nv->queue);
+    return prepare_upload(nv, families[1]) && prepare_images(nv);
 }
 
 struct x12_nvidia *x12_nvidia_open(bool probe, struct x12_modes *modes)
@@ -495,10 +553,47 @@ static VkBuffer upload_source(struct x12_nvidia *nv, const void *pixels, size_t 
     return nv->staging;
 }
 
+/* Each swapchain image may miss a different set of frames. Keep one
+ * bounding box per image, including changes received during timeouts. */
+static void damage_images(struct x12_nvidia *nv, const pixman_region32_t *damage)
+{
+    if (!damage || !pixman_region32_not_empty(damage)) return;
+    const pixman_box32_t *box = pixman_region32_extents(damage);
+    for (uint32_t i = 0; i < nv->count; ++i) {
+        pixman_box32_t *area = &nv->state[i].dirty;
+        if (!area->x2) {
+            *area = *box;
+            continue;
+        }
+        if (box->x1 < area->x1) area->x1 = box->x1;
+        if (box->y1 < area->y1) area->y1 = box->y1;
+        if (box->x2 > area->x2) area->x2 = box->x2;
+        if (box->y2 > area->y2) area->y2 = box->y2;
+    }
+}
+
+static void copy_image(struct x12_nvidia *nv, uint32_t index, VkBuffer source)
+{
+    struct display_image *state = &nv->state[index];
+    pixman_box32_t box = state->initialized ? state->dirty :
+        (pixman_box32_t){0, 0, nv->extent.width, nv->extent.height};
+    if (!box.x2) return;
+    VkBufferImageCopy copy = {
+        .bufferOffset = ((VkDeviceSize)box.y1 * nv->extent.width + box.x1) * 4,
+        .bufferRowLength = nv->extent.width,
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .imageOffset = {box.x1, box.y1, 0},
+        .imageExtent = {box.x2 - box.x1, box.y2 - box.y1, 1},
+    };
+    vkCmdCopyBufferToImage(nv->cmd, source, nv->images[index],
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+}
+
 enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
                         const pixman_region32_t *damage, const struct x12_upload *upload)
 {
     if (!finish_upload(nv)) return X12_PRESENT_FAILED;
+    damage_images(nv, damage);
     VkBuffer source = upload_source(nv, pixels, stride, damage, upload);
     uint32_t index;
     VkResult r = vkAcquireNextImageKHR(nv->device, nv->chain, 50000000,
@@ -515,7 +610,8 @@ enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pi
     TRY(vkBeginCommandBuffer(cmd, &begin));
     VkImageMemoryBarrier barrier = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .oldLayout = nv->state[index].initialized ?
+            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED,
         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -525,11 +621,7 @@ enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pi
     };
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 0, NULL, 0, NULL, 1, &barrier);
-    VkBufferImageCopy copy = {
-        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-        .imageExtent = {nv->extent.width, nv->extent.height, 1},
-    };
-    vkCmdCopyBufferToImage(cmd, source, barrier.image, barrier.newLayout, 1, &copy);
+    copy_image(nv, index, source);
     barrier.oldLayout = barrier.newLayout;
     barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -543,16 +635,18 @@ enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pi
         .waitSemaphoreCount = 1, .pWaitSemaphores = &nv->acquired,
         .pWaitDstStageMask = &stage,
         .commandBufferCount = 1, .pCommandBuffers = &cmd,
-        .signalSemaphoreCount = 1, .pSignalSemaphores = &nv->uploaded[index],
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &nv->state[index].uploaded,
     };
     TRY(vkQueueSubmit(nv->queue, 1, &submit, nv->ready));
     nv->in_flight = true;
+    nv->state[index].initialized = true;
+    nv->state[index].dirty = (pixman_box32_t){0};
     VkPresentInfoKHR present = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &nv->uploaded[index],
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &nv->state[index].uploaded,
         .swapchainCount = 1, .pSwapchains = &nv->chain, .pImageIndices = &index,
     };
-    r = vkQueuePresentKHR(nv->queue, &present);
+    r = vkQueuePresentKHR(nv->present_queue, &present);
     /* The worker returns the page to the compositor immediately after
      * this call. Finish GPU reads before it can be reused or unmapped. */
     if (upload && !finish_upload(nv)) return X12_PRESENT_FAILED;
