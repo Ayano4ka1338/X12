@@ -120,7 +120,6 @@ static void xdg_scene_destroy(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_xdg_scene *scene = wl_container_of(listener, scene, destroy);
-    scene->surface->data = NULL;
     wl_list_remove(&scene->destroy.link);
     wl_list_remove(&scene->popup_destroy.link);
     wl_list_remove(&scene->unmap.link);
@@ -273,6 +272,15 @@ static void scene_commit(struct wl_listener *listener, void *data)
     }
 }
 
+/* A live scene owns exactly one commit listener on its wl_surface.
+ * Destroying the scene removes the association, even if the surface lives on. */
+static struct x12_xdg_scene *scene_for_surface(struct wlr_surface *surface)
+{
+    struct wl_listener *listener = wl_signal_get(&surface->events.commit, scene_commit);
+    struct x12_xdg_scene *scene;
+    return listener ? wl_container_of(listener, scene, commit) : NULL;
+}
+
 static bool attach_xdg_scene(struct x12_server *server, struct wlr_scene_tree *parent,
                              struct wlr_xdg_surface *surface)
 {
@@ -290,7 +298,6 @@ static bool attach_xdg_scene(struct x12_server *server, struct wlr_scene_tree *p
 
     scene->server = server;
     scene->surface = surface;
-    surface->data = scene;
     scene->destroy.notify = xdg_scene_destroy;
     wl_signal_add(&scene->tree->node.events.destroy, &scene->destroy);
     wlr_scene_node_set_enabled(&scene->tree->node, false);
@@ -315,7 +322,8 @@ static bool attach_xdg_scene(struct x12_server *server, struct wlr_scene_tree *p
 bool x12_wayland_attach_popup(struct x12_server *server, struct wlr_scene_tree *parent,
                               struct wlr_xdg_popup *popup)
 {
-    return popup->base->data || attach_xdg_scene(server, parent, popup->base);
+    return scene_for_surface(popup->base->surface) ||
+        attach_xdg_scene(server, parent, popup->base);
 }
 
 static void new_popup(struct wl_listener *listener, void *data)
@@ -323,10 +331,9 @@ static void new_popup(struct wl_listener *listener, void *data)
     (void)listener;
     struct wlr_xdg_popup *popup = data;
     /* Layer-shell clients assign the parent after xdg_surface.get_popup. */
-    if (!popup->parent || popup->base->data)
+    if (!popup->parent || scene_for_surface(popup->base->surface))
         return;
-    struct wlr_xdg_surface *parent = wlr_xdg_surface_try_from_wlr_surface(popup->parent);
-    struct x12_xdg_scene *parent_scene = parent ? parent->data : NULL;
+    struct x12_xdg_scene *parent_scene = scene_for_surface(popup->parent);
     if (!parent_scene) {
         wl_resource_post_error(popup->base->client->resource,
             XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT, "Popup has no managed parent");
@@ -488,7 +495,7 @@ static void map(struct wl_listener *listener, void *data)
 
 static void update_bridge_surface(struct x12_toplevel *view, bool fit)
 {
-    struct x12_xdg_scene *scene = view->xdg->base->data;
+    struct x12_xdg_scene *scene = scene_for_surface(view->window.surface);
     if (!scene)
         return;
     if (!fit) {

@@ -123,7 +123,7 @@ static void get_decoration(struct wl_client *client, struct wl_resource *manager
     static const struct zxdg_toplevel_decoration_v1_interface impl = {
         .destroy = release, .set_mode = set_mode, .unset_mode = request_configure,
     };
-    struct wlr_xdg_toplevel *top = wlr_xdg_toplevel_from_resource(target);
+    struct wlr_xdg_toplevel *top = wl_resource_get_user_data(target);
     struct wl_resource *res = wl_resource_create(client, &zxdg_toplevel_decoration_v1_interface, 1, id);
     if (!res) {
         wl_client_post_no_memory(client);

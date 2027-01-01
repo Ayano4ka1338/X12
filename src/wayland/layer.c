@@ -474,7 +474,7 @@ static void get_popup(struct wl_client *client, struct wl_resource *resource,
 {
     (void)client;
     struct x12_layer *layer = wl_resource_get_user_data(resource);
-    struct wlr_xdg_popup *popup = wlr_xdg_popup_from_resource(popup_resource);
+    struct wlr_xdg_popup *popup = wl_resource_get_user_data(popup_resource);
     if (!layer || !popup)
         return;
     if (popup->parent || popup->base->initialized) {
