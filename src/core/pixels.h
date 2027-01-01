@@ -18,6 +18,9 @@ bool x12_pixels_read(struct wlr_buffer *buffer, struct x12_pixel_map *map);
 bool x12_pixels_write(struct wlr_buffer *buffer, struct x12_pixel_map *map);
 void x12_pixels_end(struct wlr_buffer *buffer);
 
+/* Release one consumer lock on a submitted frame or capture target. */
+void x12_buffer_unlock(struct wlr_buffer *buffer);
+
 struct x12_pixels {
     struct wlr_buffer buffer;
     unsigned owners;

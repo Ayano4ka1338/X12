@@ -1,7 +1,7 @@
 #include "frame.h"
+#include "../core/pixels.h"
 #include <assert.h>
 #include <stdlib.h>
-#include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output.h>
 
 /* Captures may overlap or run on a permanently composited framebuffer.
@@ -56,5 +56,5 @@ void x12_output_state_finish(struct wlr_output_state *state)
      * damage region, gamma table and one reader lock on the frame. */
     pixman_region32_fini(&state->damage);
     free(state->gamma_lut);
-    if (state->buffer) wlr_buffer_unlock(state->buffer);
+    if (state->buffer) x12_buffer_unlock(state->buffer);
 }

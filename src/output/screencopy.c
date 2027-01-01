@@ -116,7 +116,7 @@ static void finish(struct frame *f)
         if (f->overlay) wlr_output_lock_software_cursors(out, false);
         x12_output_release_composition(out);
     }
-    if (f->target) wlr_buffer_unlock(f->target);
+    if (f->target) x12_buffer_unlock(f->target);
     wl_resource_set_user_data(f->resource, NULL);
     unref(f->reader);
     free(f);

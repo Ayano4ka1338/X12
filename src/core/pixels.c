@@ -1,6 +1,7 @@
 #include "pixels.h"
 #include "format.h"
 
+#include <assert.h>
 #include <drm_fourcc.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -93,16 +94,55 @@ bool x12_pixels_write(struct wlr_buffer *buffer, struct x12_pixel_map *map)
     return map_pixels(buffer, WLR_BUFFER_DATA_PTR_ACCESS_WRITE, map);
 }
 
+/* A foreign producer can destroy its buffer from a release handler. */
+static void released_buffer_destroyed(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    wl_list_remove(&listener->link);
+    wl_list_init(&listener->link);
+}
+
+static void finish_buffer(struct wlr_buffer *buffer)
+{
+    if (!buffer->dropped || buffer->n_locks) return;
+    /* A handler can acquire and return the same buffer synchronously.
+     * Only the outermost release may tear down the signal being emitted. */
+    if (wl_signal_get(&buffer->events.destroy, released_buffer_destroyed)) return;
+    assert(!buffer->accessing_data_ptr);
+    wl_signal_emit_mutable(&buffer->events.destroy, NULL);
+    wlr_addon_set_finish(&buffer->addons);
+    buffer->impl->destroy(buffer);
+}
+
+void x12_buffer_unlock(struct wlr_buffer *buffer)
+{
+    assert(buffer->n_locks > 0);
+    if (--buffer->n_locks) return;
+
+    if (!wl_list_empty(&buffer->events.release.listener_list)) {
+        struct wl_listener destroy = {.notify = released_buffer_destroyed};
+        wl_signal_add(&buffer->events.destroy, &destroy);
+        wl_signal_emit_mutable(&buffer->events.release, NULL);
+        if (wl_list_empty(&destroy.link)) return;
+        wl_list_remove(&destroy.link);
+    }
+    finish_buffer(buffer);
+}
+
 struct x12_pixels *x12_pixels_ref(struct x12_pixels *pixels)
 {
+    assert(pixels->owners > 0);
     pixels->owners++;
     return pixels;
 }
 
 void x12_pixels_unref(struct x12_pixels *pixels)
 {
-    if (--pixels->owners == 0)
-        wlr_buffer_drop(&pixels->buffer);
+    assert(pixels->owners > 0);
+    if (--pixels->owners) return;
+    struct wlr_buffer *buffer = &pixels->buffer;
+    buffer->dropped = true;
+    finish_buffer(buffer);
 }
 
 bool x12_pixels_writable(const struct x12_pixels *pixels)
@@ -132,7 +172,13 @@ static struct x12_pixels *allocate(int width, int height, int fd)
     }
     pixels->owners = 1;
     pixels->format = DRM_FORMAT_XRGB8888;
-    wlr_buffer_init(&pixels->buffer, &impl, width, height);
+    struct wlr_buffer *buffer = &pixels->buffer;
+    buffer->impl = &impl;
+    buffer->width = width;
+    buffer->height = height;
+    wl_signal_init(&buffer->events.release);
+    wl_signal_init(&buffer->events.destroy);
+    wlr_addon_set_init(&buffer->addons);
     return pixels;
 }
 
