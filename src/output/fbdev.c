@@ -58,7 +58,9 @@ struct x12_fbdev {
     uint32_t *shadow;
     pixman_image_t *pending_frame, *worker_frame;
     struct x12_pixels *pending_page, *worker_page;
-    struct page_import imports[4], *pending_import;
+    /* Composed pages stay allocated while a fullscreen drawable cycles
+     * through its own pages. Keep room for both sets across transitions. */
+    struct page_import imports[2 * X12_OUTPUT_PAGES], *pending_import;
     bool reading_page;
     pixman_region32_t pending_damage, worker_damage;
     pthread_mutex_t lock;

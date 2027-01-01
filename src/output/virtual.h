@@ -7,6 +7,9 @@ struct wl_event_loop;
 struct wlr_backend;
 struct wlr_output;
 struct x12_parent;
+
+/* One page each for rendering, queued presentation and GPU access. */
+enum { X12_OUTPUT_PAGES = 3 };
 struct wlr_output *x12_virtual_nested(struct wlr_backend *backend, struct x12_parent *parent);
 void x12_virtual_complete(struct wlr_output *output, bool presented);
 

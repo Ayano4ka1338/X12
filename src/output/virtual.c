@@ -29,19 +29,19 @@ struct memory_output {
     uint64_t deadline;
     uint32_t sequence;
     bool pending;
-    struct x12_pixels *pages[2];
-    pixman_region32_t stale[2];
-    unsigned next_page;
+    struct x12_pixels *pages[X12_OUTPUT_PAGES];
+    pixman_region32_t stale[X12_OUTPUT_PAGES];
+    unsigned latest;
 };
 
 /* A fallback render can change pixels without writing either X12 page. */
 void x12_virtual_invalidate(struct wlr_output *output)
 {
     struct memory_output *out = wl_container_of(output, out, base);
-    for (unsigned i = 0; i < 2; ++i) {
-        pixman_region32_clear(&out->stale[i]);
-        pixman_region32_union_rect(&out->stale[i], &out->stale[i], 0, 0,
-                                   output->width, output->height);
+    for (unsigned i = 0; i < X12_OUTPUT_PAGES; ++i) {
+        if (!out->pages[i]) continue;
+        pixman_region32_reset(&out->stale[i],
+            &(pixman_box32_t){0, 0, output->width, output->height});
     }
 }
 
@@ -56,31 +56,44 @@ struct x12_pixels *x12_virtual_acquire(struct wlr_output *output,
         if (out->parent->waiting) return NULL;
         struct x12_pixels *shared = out->parent->acquire(out->parent, w, h, changed, repaint);
         if (shared) {
-            if (out->pages[0] || out->pages[1]) x12_virtual_invalidate(output);
+            x12_virtual_invalidate(output);
             return shared;
         }
     }
-    for (unsigned i = 0; i < 2; i++) {
-        unsigned index = out->next_page ^ i;
-        struct x12_pixels *page = out->pages[index];
-        if (!page || page->buffer.width != w || page->buffer.height != h) {
-            page = x12_pixels_create(w, h);
-            if (!page) return NULL;
-            if (out->pages[index]) x12_pixels_unref(out->pages[index]);
-            out->pages[index] = page;
-            pixman_region32_clear(&out->stale[index]);
-            pixman_region32_union_rect(&out->stale[index], &out->stale[index], 0, 0, w, h);
+    /* The latest page needs only this frame's damage. Prefer any idle
+     * page over allocating another one, including after a mode change. */
+    unsigned index = X12_OUTPUT_PAGES, vacant = X12_OUTPUT_PAGES;
+    for (unsigned i = 0; i < X12_OUTPUT_PAGES; ++i) {
+        unsigned slot = (out->latest + X12_OUTPUT_PAGES - i) % X12_OUTPUT_PAGES;
+        struct x12_pixels *page = out->pages[slot];
+        if (page && (page->buffer.width != w || page->buffer.height != h)) {
+            x12_pixels_unref(page);
+            out->pages[slot] = NULL;
+            page = NULL;
         }
-        if (!x12_pixels_writable(page)) continue;
-        /* The other page may skip arbitrary frames while a reader holds it. */
-        pixman_region32_t *other = &out->stale[index ^ 1];
-        if (!pixman_region32_union(repaint, &out->stale[index], changed) ||
-            !pixman_region32_union(other, other, changed)) return NULL;
-        pixman_region32_clear(&out->stale[index]);
-        out->next_page = index ^ 1;
-        return page;
+        if (!page) {
+            if (vacant == X12_OUTPUT_PAGES) vacant = slot;
+        } else if (index == X12_OUTPUT_PAGES && x12_pixels_writable(page)) {
+            index = slot;
+        }
     }
-    return NULL;
+    if (index == X12_OUTPUT_PAGES) {
+        if (vacant == X12_OUTPUT_PAGES) return NULL;
+        index = vacant;
+        out->pages[index] = x12_pixels_create(w, h);
+        if (!out->pages[index]) return NULL;
+        pixman_region32_reset(&out->stale[index], &(pixman_box32_t){0, 0, w, h});
+    }
+    if (!pixman_region32_union(repaint, &out->stale[index], changed)) return NULL;
+    for (unsigned i = 0; i < X12_OUTPUT_PAGES; ++i) {
+        if (i == index || !out->pages[i]) continue;
+        if (!pixman_region32_union(&out->stale[i], &out->stale[i], changed) ||
+            pixman_region32_n_rects(&out->stale[i]) > 64)
+            pixman_region32_reset(&out->stale[i], &(pixman_box32_t){0, 0, w, h});
+    }
+    pixman_region32_clear(&out->stale[index]);
+    out->latest = index;
+    return out->pages[index];
 }
 
 static uint64_t now_ns(void)
@@ -182,7 +195,7 @@ static void destroy_output(struct wlr_output *output)
     struct memory_output *out = wl_container_of(output, out, base);
     struct memory_backend *backend = wl_container_of(output->backend, backend, base);
     backend->output = NULL;
-    for (unsigned i = 0; i < 2; i++) {
+    for (unsigned i = 0; i < X12_OUTPUT_PAGES; i++) {
         if (out->pages[i]) x12_pixels_unref(out->pages[i]);
         pixman_region32_fini(&out->stale[i]);
     }
@@ -251,7 +264,7 @@ static struct wlr_output *add_output(struct wlr_backend *base, int width, int he
             return NULL;
         }
     }
-    for (unsigned i = 0; i < 2; ++i) pixman_region32_init(&out->stale[i]);
+    for (unsigned i = 0; i < X12_OUTPUT_PAGES; ++i) pixman_region32_init(&out->stale[i]);
     struct wlr_output_state initial;
     x12_output_state_init(&initial);
     x12_mode_state(&initial, NULL, (struct x12_mode){width, height, 60000});
