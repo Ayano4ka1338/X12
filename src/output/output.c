@@ -133,6 +133,7 @@ static void frame(struct wl_listener *listener, void *data)
     if (output->server->session && !output->server->session->active) {
         return;
     }
+    x12_fbdev_recycle(output->server->direct);
     bool deferred = output->server->x11 && x12_x11_flush_pixels(output->server->x11, true);
     if (output->server->screen_saver)
         x12_scene_stack(&output->server->screen_saver->node, NULL, X12_ABOVE);

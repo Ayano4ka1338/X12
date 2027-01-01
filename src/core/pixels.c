@@ -45,6 +45,13 @@ const struct x12_pixels *x12_pixels_from_buffer(struct wlr_buffer *buffer)
     return pixels;
 }
 
+struct x12_pixels *x12_pixels_retain_buffer(struct wlr_buffer *buffer)
+{
+    if (!buffer || buffer->impl != &impl || buffer->dropped) return NULL;
+    struct x12_pixels *pixels = wl_container_of(buffer, pixels, buffer);
+    return x12_pixels_ref(pixels);
+}
+
 bool x12_pixels_shm(struct wlr_buffer *buffer, struct wlr_shm_attributes *attrs)
 {
     return buffer && buffer->impl->get_shm && buffer->impl->get_shm(buffer, attrs);

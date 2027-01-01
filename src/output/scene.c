@@ -450,6 +450,22 @@ static struct x12_pixels *render_frame(struct frame *frame, struct wlr_scene_out
                                        pixman_region32_t *changed)
 {
     struct wlr_output *out = scene->output;
+    /* An opaque, untransformed X12 image covering the output already is
+     * the final frame. A visible cursor or overlay adds another layer. */
+    if (frame->count && out->transform == WL_OUTPUT_TRANSFORM_NORMAL && out->scale == 1) {
+        const struct x12_layer_image *top = &frame->layers[frame->count - 1];
+        const struct wlr_scene_buffer *node = top->source;
+        if (node && node->buffer && !top->buffer_width && !top->offset &&
+            !top->x && !top->y && top->width == out->width && top->height == out->height &&
+            node->buffer->width == out->width && node->buffer->height == out->height &&
+            top->format.code == DRM_FORMAT_XRGB8888) {
+            struct x12_pixels *image = x12_pixels_retain_buffer(node->buffer);
+            if (image) {
+                x12_virtual_invalidate(out);
+                return image;
+            }
+        }
+    }
     if (out->transform != WL_OUTPUT_TRANSFORM_NORMAL)
         orient_frame(frame, out);
     pixman_region32_t damage;

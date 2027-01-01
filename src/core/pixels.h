@@ -30,6 +30,9 @@ struct x12_pixels {
 
 const struct x12_pixels *x12_pixels_from_buffer(struct wlr_buffer *buffer);
 
+/* Retain an owned X12 image without borrowing a protocol buffer lock. */
+struct x12_pixels *x12_pixels_retain_buffer(struct wlr_buffer *buffer);
+
 /* Drawable owners may share a snapshot. Scene readers hold buffer locks. */
 struct x12_pixels *x12_pixels_ref(struct x12_pixels *pixels);
 void x12_pixels_unref(struct x12_pixels *pixels);

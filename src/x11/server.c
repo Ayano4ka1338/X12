@@ -214,7 +214,8 @@ struct x11_window {
     struct wl_list link, properties, children, sibling;
     struct wlr_scene_buffer *background, *border;
     struct wlr_scene_buffer *content;
-    struct x12_pixels *pixels;
+    struct x12_pixels *pixels, *previous;
+    unsigned upload_rows, observed_rows;
     struct wl_list pending_link;
     struct wlr_box damage;
     struct x11_pixmap *background_tile;
@@ -370,8 +371,19 @@ static const uint32_t propagating_events = KeyPressMask | KeyReleaseMask |
     Button1MotionMask | Button2MotionMask | Button3MotionMask |
     Button4MotionMask | Button5MotionMask;
 
+static void drop_previous(struct x11_window *window)
+{
+    if (!window->previous) return;
+    struct wlr_buffer *buffer = &window->previous->buffer;
+    window->owner->server->backing_pixels -= (size_t)buffer->width * buffer->height;
+    x12_pixels_unref(window->previous);
+    window->previous = NULL;
+    window->upload_rows = window->observed_rows = 0;
+}
+
 static void clear_window_pixels(struct x11_window *window)
 {
+    drop_previous(window);
     if (window->pending_link.next) {
         wl_list_remove(&window->pending_link);
         wl_list_init(&window->pending_link);
@@ -3463,8 +3475,46 @@ static uint32_t *writable_pixmap(struct x11_pixmap *pixmap, bool preserve)
     return pixmap->pixels->data;
 }
 
+/* A large ZPixmap arrives as consecutive full-width requests. The rows
+ * below the received prefix still belong to the previous image. Materialize
+ * them only if a reader or a different drawing operation needs them. */
+static void finish_upload(struct x11_window *window)
+{
+    if (!window->upload_rows) return;
+    size_t start = (size_t)window->upload_rows * window->width;
+    size_t count = (size_t)window->width * window->height - start;
+    memcpy(window->pixels->data + start, window->previous->data + start, count * 4);
+    window->upload_rows = window->observed_rows = 0;
+}
+
+static struct x12_pixels *upload_rows(struct x11_window *window, const struct wlr_box *rect)
+{
+    if (!window->pixels || rect->width != window->width || rect->y != (int)window->upload_rows)
+        return NULL;
+    if (!rect->y) {
+        struct x12_x11 *server = window->owner->server;
+        size_t count = (size_t)window->width * window->height;
+        if (!window->previous) {
+            if (count > X11_MAX_BACKING_PIXELS - server->backing_pixels) return NULL;
+            window->previous = x12_pixels_create(window->width, window->height);
+            if (!window->previous) return NULL;
+            server->backing_pixels += count;
+        }
+        if (!x12_pixels_writable(window->previous)) return NULL;
+        struct x12_pixels *next = window->previous;
+        window->previous = window->pixels;
+        window->pixels = next;
+    }
+    window->upload_rows += rect->height;
+    if (window->upload_rows == window->height)
+        window->upload_rows = window->observed_rows = 0;
+    window->pixels_pending = true;
+    return window->pixels;
+}
+
 static struct x12_pixels *writable_window(struct x11_window *window, bool preserve)
 {
+    finish_upload(window);
     /* A pending snapshot may still be shared with a pixmap or another window. */
     if (window->pixels_pending && x12_pixels_writable(window->pixels))
         return window->pixels;
@@ -3489,6 +3539,7 @@ static struct x12_pixels *writable_window(struct x11_window *window, bool preser
 static void replace_window_pixels(struct x11_window *window, struct x12_pixels *pixels)
 {
     struct x12_x11 *server = window->owner->server;
+    drop_previous(window);
     if (window->pixels) {
         server->backing_pixels -=
             (size_t)window->pixels->buffer.width * window->pixels->buffer.height;
@@ -3496,6 +3547,26 @@ static void replace_window_pixels(struct x11_window *window, struct x12_pixels *
     }
     server->backing_pixels += (size_t)pixels->buffer.width * pixels->buffer.height;
     window->pixels = pixels;
+}
+
+static void flush_window_pixels(struct x11_window *window)
+{
+    wl_list_remove(&window->pending_link);
+    wl_list_init(&window->pending_link);
+    struct x11_window *root = window;
+    while (root->parent)
+        root = root->parent;
+    if (root->exported)
+        return;
+    window->pixels_pending = false;
+    struct wlr_box box = window->damage;
+    pixman_region32_t damage;
+    pixman_region32_init_rect(&damage, box.x, box.y, box.width, box.height);
+    wlr_scene_buffer_set_buffer_with_damage(window->content, &window->pixels->buffer,
+        window->content->buffer && !x12_box_empty(&box) ? &damage : NULL);
+    pixman_region32_fini(&damage);
+    window->damage = (struct wlr_box){0};
+    clip_window_scene(window, false);
 }
 
 /* A single X11 repaint can span dozens of PutImage requests. Keep the
@@ -3513,28 +3584,20 @@ bool x12_x11_flush_pixels(struct x12_x11 *server, bool allow_defer)
     }
     struct x11_window *window, *next;
     wl_list_for_each_safe(window, next, &server->pending_pixels, pending_link) {
+        /* Leave a progressing upload off screen. A partial update that
+         * stops growing is published on the following refresh. */
+        if (allow_defer && window->upload_rows != window->observed_rows) {
+            window->observed_rows = window->upload_rows;
+            continue;
+        }
+        finish_upload(window);
         /* Keep the last complete image for one refresh while the client
          * handles Expose. Synchronous captures must see current pixels. */
         if (window->awaiting_repaint) {
             window->awaiting_repaint = false;
             if (allow_defer && window->mapped) continue;
         }
-        wl_list_remove(&window->pending_link);
-        wl_list_init(&window->pending_link);
-        struct x11_window *root = window;
-        while (root->parent)
-            root = root->parent;
-        if (root->exported)
-            continue;
-        window->pixels_pending = false;
-        struct wlr_box box = window->damage;
-        pixman_region32_t damage;
-        pixman_region32_init_rect(&damage, box.x, box.y, box.width, box.height);
-        wlr_scene_buffer_set_buffer_with_damage(window->content, &window->pixels->buffer,
-            window->content->buffer && !x12_box_empty(&box) ? &damage : NULL);
-        pixman_region32_fini(&damage);
-        window->damage = (struct wlr_box){0};
-        clip_window_scene(window, false);
+        flush_window_pixels(window);
     }
     return !wl_list_empty(&server->pending_pixels);
 }
@@ -3587,8 +3650,10 @@ static bool publish_region(struct x11_window *window, struct x12_pixels *pixels,
     window->awaiting_repaint = false;
     x12_box_extend(&window->damage, &rect);
     export_damage(window);
-    if (pixels == window->pixels)
+    if (pixels == window->pixels) {
+        schedule_pixels(window);
         return true;
+    }
     if (!window->content) {
         window->content = wlr_scene_buffer_create(window->view.tree, NULL);
         if (!window->content)
@@ -3625,6 +3690,7 @@ static uint64_t monotonic_ms(void)
 static bool resize_window_pixels(struct x11_window *window, uint16_t width, uint16_t height,
                                  int dx, int dy, struct wlr_box *preserved)
 {
+    finish_upload(window);
     struct x12_pixels *old = window->pixels;
     if (!old)
         return true;
@@ -3632,6 +3698,7 @@ static bool resize_window_pixels(struct x11_window *window, uint16_t width, uint
     int old_width = old->buffer.width, old_height = old->buffer.height;
     size_t old_count = (size_t)old_width * old_height;
     size_t budget = X11_MAX_BACKING_PIXELS - window->owner->server->backing_pixels + old_count;
+    if (window->previous) budget += old_count;
     if ((size_t)width * height > budget)
         return false;
 
@@ -3874,7 +3941,17 @@ static void put_image(struct x11_client *client, size_t size, struct x11_segment
         (gc->plane_mask & 0xffffffu) == 0xffffffu;
     bool overwrite = copy_rgb && simple && rect.width == bounds.width &&
                      rect.height == bounds.height;
-    struct x12_pixels *pixels = window ? writable_window(window, !overwrite) : NULL;
+    struct x12_pixels *pixels = NULL;
+    if (window && simple && copy_rgb && !segment && rect.width == bounds.width &&
+        (size_t)window->width * window->height > (X11_MAX_REQUEST - 24) / 4) {
+        /* Publish the completed image before recycling its predecessor,
+         * even when a new frame starts before the next refresh. */
+        if (!rect.y && window->pixels_pending && !window->upload_rows &&
+            window->damage.width == window->width && window->damage.height == window->height)
+            flush_window_pixels(window);
+        pixels = upload_rows(window, &rect);
+    }
+    if (window && !pixels) pixels = writable_window(window, !overwrite);
     uint32_t *target = pixmap ? writable_pixmap(pixmap, !overwrite) :
                                pixels ? pixels->data : NULL;
     if (!target) {
@@ -3966,6 +4043,7 @@ static const uint32_t *target_data(struct x11_raster_target target)
 {
     if (target.pixmap)
         return target.pixmap->pixels->data;
+    finish_upload(target.window);
     return target.window->pixels ? target.window->pixels->data : NULL;
 }
 
@@ -9612,6 +9690,7 @@ static void export_draw_window(struct x11_window *window, uint32_t *data, int st
     if (!window->mapped || window->input_only) return;
     struct wlr_box area = {x, y, window->width, window->height}, visible;
     if (!x12_box_intersection(&visible, clip, &area)) return;
+    finish_upload(window);
     for (int row = visible.y; row < visible.y + visible.height; ++row) {
         uint32_t *dest = data + (size_t)row * stride;
         if (window->pixels) {

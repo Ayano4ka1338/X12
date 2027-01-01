@@ -46,6 +46,8 @@ struct x12_fbdev {
     pixman_image_t *back_image;
     uint32_t *shadow;
     pixman_image_t *pending_frame, *worker_frame;
+    struct x12_pixels *pending_page, *worker_page;
+    bool reading_page;
     pixman_region32_t pending_damage, worker_damage;
     pthread_mutex_t lock;
     pthread_cond_t ready;
@@ -142,12 +144,15 @@ static void present_frame(struct x12_fbdev *fbdev, uint64_t generation,
     if (!frame_is_current(fbdev, generation))
         return;
     if (fbdev->nvidia) {
+        const struct x12_pixels *page = fbdev->worker_page;
+        const void *data = page ? page->data : pixman_image_get_data(source);
+        size_t stride = page ? (size_t)page->buffer.width * 4 : (size_t)pixman_image_get_stride(source);
         /* A timeout must not lose the last frame of an idle desktop.
          * Staging already contains its changes. Prefer a newer complete
          * snapshot when one arrived while waiting for the swapchain. */
         for (;;) {
             enum x12_present_result result = x12_nvidia_present(fbdev->nv,
-                pixman_image_get_data(source), pixman_image_get_stride(source), upload);
+                data, stride, upload);
             if (result == X12_PRESENT_FAILED) eventfd_write(fbdev->error_fd, 1);
             if (result != X12_PRESENT_BUSY) break;
             pthread_mutex_lock(&fbdev->lock);
@@ -199,18 +204,27 @@ static void *present_frames(void *data)
             pthread_cond_wait(&fbdev->ready, &fbdev->lock);
             continue;
         }
-        /* The staging buffer matches the last worker snapshot. Keep its
-         * damage stable while new commits update both snapshot regions. */
+        /* Only the compositor thread changes reference counts. Return
+         * the previous page through the vacant pending slot. */
+        struct x12_pixels *old = fbdev->worker_page;
+        fbdev->worker_page = fbdev->pending_page;
+        fbdev->pending_page = old;
+        fbdev->reading_page = fbdev->worker_page != NULL;
         pixman_region32_t upload;
         pixman_region32_init(&upload);
-        if (fbdev->nvidia)
-            pixman_region32_copy(&upload, &fbdev->worker_damage);
+        if (fbdev->nvidia) {
+            /* Accumulate all changes since the last staging upload, even
+             * when a newer frame replaces a queued frame. */
+            upload = fbdev->pending_damage;
+            pixman_region32_init(&fbdev->pending_damage);
+        } else {
+            pixman_region32_t damage = fbdev->pending_damage;
+            fbdev->pending_damage = fbdev->worker_damage;
+            fbdev->worker_damage = damage;
+        }
         pixman_image_t *next = fbdev->pending_frame;
         fbdev->pending_frame = fbdev->worker_frame;
         fbdev->worker_frame = next;
-        pixman_region32_t damage = fbdev->pending_damage;
-        fbdev->pending_damage = fbdev->worker_damage;
-        fbdev->worker_damage = damage;
         fbdev->pending = false;
         uint64_t generation = fbdev->session_generation;
         pthread_mutex_unlock(&fbdev->lock);
@@ -222,6 +236,7 @@ static void *present_frames(void *data)
         pixman_region32_fini(&upload);
 
         pthread_mutex_lock(&fbdev->lock);
+        fbdev->reading_page = false;
     }
     pthread_mutex_unlock(&fbdev->lock);
     return NULL;
@@ -250,6 +265,19 @@ static void display_failed(struct x12_fbdev *fbdev)
 
 static bool start_presenter(struct x12_fbdev *fbdev);
 
+void x12_fbdev_recycle(struct x12_fbdev *fbdev)
+{
+    if (!fbdev || !fbdev->nvidia || !fbdev->worker_started) return;
+    pthread_mutex_lock(&fbdev->lock);
+    struct x12_pixels *done = fbdev->reading_page ? NULL : fbdev->worker_page;
+    struct x12_pixels *old = fbdev->pending ? NULL : fbdev->pending_page;
+    if (done) fbdev->worker_page = NULL;
+    if (old) fbdev->pending_page = NULL;
+    pthread_mutex_unlock(&fbdev->lock);
+    if (done) x12_pixels_unref(done);
+    if (old) x12_pixels_unref(old);
+}
+
 static void stop_presenter(struct x12_fbdev *fbdev)
 {
     if (fbdev->worker_started) {
@@ -263,6 +291,9 @@ static void stop_presenter(struct x12_fbdev *fbdev)
         pthread_cond_destroy(&fbdev->ready);
         pthread_mutex_destroy(&fbdev->lock);
     }
+    if (fbdev->pending_page) x12_pixels_unref(fbdev->pending_page);
+    if (fbdev->worker_page) x12_pixels_unref(fbdev->worker_page);
+    fbdev->pending_page = fbdev->worker_page = NULL;
     if (fbdev->pending_frame)
         pixman_image_unref(fbdev->pending_frame);
     if (fbdev->worker_frame)
@@ -401,12 +432,14 @@ static void commit(struct wl_listener *listener, void *data)
     size_t row_bytes = (size_t)fbdev->mode.xres * sizeof(uint32_t);
     if ((map.format == DRM_FORMAT_XRGB8888 || map.format == DRM_FORMAT_ARGB8888) &&
             buffer->width == (int)fbdev->mode.xres && buffer->height == (int)fbdev->mode.yres) {
-        /* Copy into owned RAM. wlroots buffers stay on the compositor thread. */
+        /* X12 pages stay immutable until the presenter returns them.
+         * Foreign buffers must be copied before their mapping expires. */
+        struct x12_pixels *page = fbdev->nvidia ? x12_pixels_retain_buffer(buffer) : NULL;
         pthread_mutex_lock(&fbdev->lock);
         uint8_t *target = (uint8_t *)pixman_image_get_data(fbdev->pending_frame);
         /* Each snapshot may skip different commits while presentation blocks. */
         pixman_region32_t *regions[] = {&fbdev->pending_damage, &fbdev->worker_damage};
-        for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned i = 0; i < (fbdev->nvidia ? 1u : 2u); ++i) {
             if (event->state->committed & WLR_OUTPUT_STATE_DAMAGE) {
                 pixman_region32_union(regions[i], regions[i], &event->state->damage);
                 pixman_region32_intersect_rect(regions[i], regions[i], 0, 0,
@@ -416,11 +449,19 @@ static void commit(struct wl_listener *listener, void *data)
                                            buffer->width, buffer->height);
             }
         }
-        x12_copy_damage(target, row_bytes, map.data, map.stride, &fbdev->pending_damage);
-        pixman_region32_clear(&fbdev->pending_damage);
+        struct x12_pixels *old = fbdev->pending_page;
+        fbdev->pending_page = page;
+        if (!fbdev->nvidia) {
+            x12_copy_damage(target, row_bytes, map.data, map.stride, &fbdev->pending_damage);
+            pixman_region32_clear(&fbdev->pending_damage);
+        } else if (!page) {
+            for (int y = 0; y < buffer->height; y++)
+                memcpy(target + y * row_bytes, (const uint8_t *)map.data + y * map.stride, row_bytes);
+        }
         fbdev->pending = true;
         pthread_cond_signal(&fbdev->ready);
         pthread_mutex_unlock(&fbdev->lock);
+        if (old) x12_pixels_unref(old);
     }
     x12_pixels_end(buffer);
 }
