@@ -1,5 +1,44 @@
 #include "compose.h"
 #include <string.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+
+/* Large opaque updates replace entire cache lines. Stream their interiors
+ * to avoid reading the old output page into cache before overwriting it. */
+static void stream_rect(uint8_t *dst, size_t stride, const uint8_t *src,
+                        size_t pitch, size_t bytes, int rows)
+{
+    for (int y = 0; y < rows; ++y) {
+        uint8_t *d = dst + y * stride;
+        const uint8_t *s = src + y * pitch;
+        size_t x = (-(uintptr_t)d) & 63;
+        if (x) memcpy(d, s, x);
+        for (; x + 64 <= bytes; x += 64) {
+            const __m128i_u *in = (const __m128i_u *)(s + x);
+            __m128i *out = (__m128i *)(d + x);
+            _mm_stream_si128(out, _mm_loadu_si128(in));
+            _mm_stream_si128(out + 1, _mm_loadu_si128(in + 1));
+            _mm_stream_si128(out + 2, _mm_loadu_si128(in + 2));
+            _mm_stream_si128(out + 3, _mm_loadu_si128(in + 3));
+        }
+        if (x < bytes) memcpy(d + x, s + x, bytes - x);
+    }
+    _mm_sfence();
+}
+#endif
+
+static void copy_rect(uint8_t *dst, size_t stride, const uint8_t *src,
+                      size_t pitch, size_t bytes, int rows)
+{
+#ifdef __SSE2__
+    if (bytes >= 1024 && bytes * rows >= 6 * 1024 * 1024) {
+        stream_rect(dst, stride, src, pitch, bytes, rows);
+        return;
+    }
+#endif
+    for (int y = 0; y < rows; ++y)
+        memcpy(dst + y * stride, src + y * pitch, bytes);
+}
 
 /* Multiply two eight-bit channels in parallel by coverage / 255, rounded. */
 static inline uint32_t attenuate(uint32_t pair, unsigned coverage)
@@ -75,6 +114,14 @@ static void paint(uint32_t *pixels, size_t stride, const struct x12_layer_image 
     for (int i = 0; i < n; i++) {
         const pixman_box32_t *b = &boxes[i];
         int length = b->x2 - b->x1;
+        if (layer && layer->pixels && !layer->buffer_width &&
+            layer->format.code == DRM_FORMAT_XRGB8888) {
+            const uint8_t *src = (const uint8_t *)layer->pixels + layer->offset +
+                (size_t)(b->y1 - layer->y) * layer->stride + (size_t)(b->x1 - layer->x) * 4;
+            copy_rect((uint8_t *)pixels + b->y1 * stride + (size_t)b->x1 * 4,
+                      stride, src, layer->stride, (size_t)length * 4, b->y2 - b->y1);
+            continue;
+        }
         for (int y = b->y1; y < b->y2; y++) {
             uint32_t *dst = pixels + (size_t)y * (stride / 4) + b->x1;
             if (!layer) {
@@ -98,9 +145,7 @@ static void paint(uint32_t *pixels, size_t stride, const struct x12_layer_image 
                 struct x12_format format = layer->format;
                 const uint8_t *src = (const uint8_t *)layer->pixels + layer->offset +
                     (size_t)(y - layer->y) * layer->stride + (size_t)(b->x1 - layer->x) * format.bytes;
-                if (format.code == DRM_FORMAT_XRGB8888) {
-                    memcpy(dst, src, (size_t)length * 4);
-                } else if (format.code == DRM_FORMAT_ARGB8888) {
+                if (format.code == DRM_FORMAT_ARGB8888) {
                     for (int x = 0; x < length; x++, src += 4)
                         dst[x] = over(x12_read_pixel(src, x12_format(DRM_FORMAT_ARGB8888)), dst[x]);
                 } else {

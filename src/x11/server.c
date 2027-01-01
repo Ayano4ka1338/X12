@@ -292,6 +292,7 @@ struct x11_client {
     struct x12_x11 *server;
     struct wl_event_source *source;
     struct wl_list link, event_link;
+    uint32_t interest;
     int fd;
     unsigned slot;
     pid_t pid;
@@ -780,10 +781,11 @@ static bool client_requests_allowed(const struct x11_client *client)
 
 static void update_client_interest(struct x11_client *client)
 {
-    if (client->source)
-        wl_event_source_fd_update(client->source,
-            client->output_sent < client->output_size ? WL_EVENT_WRITABLE :
-            client_requests_allowed(client) ? WL_EVENT_READABLE : 0);
+    uint32_t mask = client->output_sent < client->output_size ? WL_EVENT_WRITABLE :
+        client_requests_allowed(client) ? WL_EVENT_READABLE : 0;
+    if (client->source && mask != client->interest &&
+        wl_event_source_fd_update(client->source, mask) == 0)
+        client->interest = mask;
 }
 
 static void set_server_grab(struct x12_x11 *server, struct x11_client *owner)
@@ -1179,7 +1181,7 @@ static uint8_t *queue_sized_event(struct x11_client *client, uint8_t type, size_
     put16(client, out + 2, client->sequence);
     if (wl_list_empty(&client->event_link)) {
         wl_list_insert(&client->server->event_clients, &client->event_link);
-        wl_event_source_fd_update(client->source, WL_EVENT_WRITABLE);
+        update_client_interest(client);
     }
     return out;
 }
@@ -9489,8 +9491,9 @@ static int listener_ready(int fd, uint32_t mask, void *data)
             free(client);
             continue;
         }
+        client->interest = client_requests_allowed(client) ? WL_EVENT_READABLE : 0;
         client->source = wl_event_loop_add_fd(server->loop, client_fd,
-            client_requests_allowed(client) ? WL_EVENT_READABLE : 0, client_ready, client);
+            client->interest, client_ready, client);
         if (!client->source) {
             close(client_fd);
             free(client);
