@@ -128,7 +128,11 @@ guarantee synchronization with scanout. In both sessions the parent controls
 presentation timing. The reported virtual refresh rate is nominal.
 
 X12 implements `wp_presentation` and tracks feedback by surface commit and
-output frame. Nested Wayland sessions request host feedback on demand when
+output frame. X12 queues feedback, pointer constraint changes and layer
+settings by commit number. Changes on synchronized subsurfaces wait until
+the parent applies the corresponding commit.
+
+Nested Wayland sessions request host feedback on demand when
 the parent uses the monotonic clock. Otherwise nested sessions estimate
 presentation time from frame completion and report an unknown refresh
 interval. Headless sessions use the configured virtual frame period.

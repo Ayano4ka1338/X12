@@ -1,5 +1,6 @@
 #include "../core/geometry.h"
 #include "pointer.h"
+#include "surface.h"
 #include "../input/seat.h"
 #include "../server/server.h"
 #include "pointer-constraints-unstable-v1-protocol.h"
@@ -108,48 +109,64 @@ struct state {
     double x, y;
 };
 
+struct constraint_change {
+    struct wl_list link;
+    uint32_t sequence;
+    struct state state;
+};
+
 struct x12_constraint {
     struct x12_server *server;
     struct wl_list link;
     struct wl_resource *resource;
-    struct wlr_surface_synced synced;
-    struct state pending, current;
+    struct wlr_surface *surface;
+    struct wl_list changes;
+    struct state current;
     struct wl_listener commit, destroy;
     pixman_region32_t region;
     bool locked, persistent;
 };
 
-static void init_state(void *data)
+/* Requests in the same commit share a delta. Do not copy regions or
+ * allocate state for the common case of commits without any changes. */
+static struct state *pending_state(struct x12_constraint *c)
 {
-    struct state *s = data;
-    *s = (struct state){0};
-    pixman_region32_init(&s->area);
+    struct constraint_change *change;
+    uint32_t seq = c->surface->pending.seq;
+    if (!wl_list_empty(&c->changes)) {
+        change = wl_container_of(c->changes.prev, change, link);
+        if (change->sequence == seq) return &change->state;
+    }
+    change = calloc(1, sizeof(*change));
+    if (!change) {
+        wl_resource_post_no_memory(c->resource);
+        return NULL;
+    }
+    change->sequence = seq;
+    pixman_region32_init(&change->state.area);
+    wl_list_insert(c->changes.prev, &change->link);
+    return &change->state;
 }
 
-static void finish_state(void *data)
+static void drop_change(struct constraint_change *change)
 {
-    struct state *s = data;
-    pixman_region32_fini(&s->area);
+    wl_list_remove(&change->link);
+    pixman_region32_fini(&change->state.area);
+    free(change);
 }
 
-/* Surface commits can be cached for synchronized subsurfaces. Move only
- * fields explicitly changed by the client, preserving earlier hints. */
-static void move_state(void *to, void *from)
+static void apply_change(struct state *dst, struct state *src)
 {
-    struct state *dst = to, *src = from;
     if (src->area_changed) {
         pixman_region32_t old = dst->area;
         dst->area = src->area;
         src->area = old;
         dst->limited = src->limited;
-        dst->area_changed = true;
-        src->area_changed = false;
     }
     if (src->hint_changed) {
         dst->x = src->x;
         dst->y = src->y;
         dst->hint_changed = true;
-        src->hint_changed = false;
     }
 }
 
@@ -157,7 +174,7 @@ static struct x12_constraint *lookup(struct x12_server *server, struct wlr_surfa
 {
     struct x12_constraint *c;
     wl_list_for_each(c, &server->constraints, link)
-        if (c->synced.surface == surface) return c;
+        if (c->surface == surface) return c;
     return NULL;
 }
 
@@ -168,7 +185,9 @@ static void retire(struct x12_constraint *c)
     wl_list_remove(&c->link);
     wl_list_remove(&c->commit.link);
     wl_list_remove(&c->destroy.link);
-    wlr_surface_synced_finish(&c->synced);
+    struct constraint_change *change, *tmp;
+    wl_list_for_each_safe(change, tmp, &c->changes, link) drop_change(change);
+    pixman_region32_fini(&c->current.area);
     pixman_region32_fini(&c->region);
     free(c);
 }
@@ -188,10 +207,10 @@ static void constraint_destroyed(struct wl_resource *resource)
     struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
     double x = c->current.x, y = c->current.y;
     if (server->constraint == c && c->locked && c->current.hint_changed &&
-        pointer->focused_surface == c->synced.surface &&
-        x >= 0 && y >= 0 && x < c->synced.surface->current.width &&
-        y < c->synced.surface->current.height &&
-        pixman_region32_contains_point(&c->synced.surface->input_region, x, y, NULL)) {
+        pointer->focused_surface == c->surface &&
+        x >= 0 && y >= 0 && x < c->surface->current.width &&
+        y < c->surface->current.height &&
+        pixman_region32_contains_point(&c->surface->input_region, x, y, NULL)) {
         x12_cursor_move_focused(server, x - pointer->sx, y - pointer->sy);
     }
     retire(c);
@@ -239,7 +258,13 @@ static void committed(struct wl_listener *listener, void *data)
 {
     (void)data;
     struct x12_constraint *c = wl_container_of(listener, c, commit);
-    const pixman_region32_t *input = &c->synced.surface->input_region;
+    struct constraint_change *change, *tmp;
+    wl_list_for_each_safe(change, tmp, &c->changes, link) {
+        if (!x12_surface_update_due(change->sequence, c->surface->current.seq)) break;
+        apply_change(&c->current, &change->state);
+        drop_change(change);
+    }
+    const pixman_region32_t *input = &c->surface->input_region;
     if (c->current.limited) pixman_region32_intersect(&c->region, input, &c->current.area);
     else pixman_region32_copy(&c->region, input);
     x12_constraint_update(c->server);
@@ -250,9 +275,11 @@ static void set_region(struct wl_client *client, struct wl_resource *resource,
 {
     struct x12_constraint *c = wl_resource_get_user_data(resource);
     if (!c) return;
-    c->pending.area_changed = true;
-    c->pending.limited = region != NULL;
-    if (region && !pixman_region32_copy(&c->pending.area, wlr_region_from_resource(region)))
+    struct state *pending = pending_state(c);
+    if (!pending) return;
+    pending->area_changed = true;
+    pending->limited = region != NULL;
+    if (region && !pixman_region32_copy(&pending->area, wlr_region_from_resource(region)))
         wl_client_post_no_memory(client);
 }
 
@@ -261,9 +288,11 @@ static void hint(struct wl_client *client, struct wl_resource *resource, wl_fixe
     (void)client;
     struct x12_constraint *c = wl_resource_get_user_data(resource);
     if (!c) return;
-    c->pending.hint_changed = true;
-    c->pending.x = wl_fixed_to_double(x);
-    c->pending.y = wl_fixed_to_double(y);
+    struct state *pending = pending_state(c);
+    if (!pending) return;
+    pending->hint_changed = true;
+    pending->x = wl_fixed_to_double(x);
+    pending->y = wl_fixed_to_double(y);
 }
 
 static void constrain(struct wl_client *client, struct wl_resource *manager, uint32_t id,
@@ -275,10 +304,6 @@ static void constrain(struct wl_client *client, struct wl_resource *manager, uin
     };
     static const struct zwp_confined_pointer_v1_interface confine_impl = {
         .destroy = release, .set_region = set_region,
-    };
-    static const struct wlr_surface_synced_impl sync = {
-        .state_size = sizeof(struct state), .init_state = init_state,
-        .finish_state = finish_state, .move_state = move_state,
     };
     struct x12_server *server = wl_resource_get_user_data(manager);
     struct wlr_surface *target = wl_resource_get_user_data(surface);
@@ -297,12 +322,14 @@ static void constrain(struct wl_client *client, struct wl_resource *manager, uin
                                    NULL, constraint_destroyed);
     if (!active_pointer(server->seat, client, pointer)) return;
     struct x12_constraint *c = calloc(1, sizeof(*c));
-    if (!c || !wlr_surface_synced_init(&c->synced, target, &sync, &c->pending, &c->current)) {
-        free(c);
+    if (!c) {
         wl_client_post_no_memory(client);
         return;
     }
     c->server = server;
+    c->surface = target;
+    wl_list_init(&c->changes);
+    pixman_region32_init(&c->current.area);
     c->resource = res;
     c->locked = locked;
     c->persistent = lifetime == ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT;
@@ -313,8 +340,12 @@ static void constrain(struct wl_client *client, struct wl_resource *manager, uin
     c->commit.notify = committed;
     wl_signal_add(&target->events.destroy, &c->destroy);
     wl_signal_add(&target->events.commit, &c->commit);
-    set_region(client, res, region);
-    move_state(&c->current, &c->pending);
+    /* The creation region takes effect immediately, unlike set_region. */
+    c->current.limited = region != NULL;
+    if (region && !pixman_region32_copy(&c->current.area, wlr_region_from_resource(region))) {
+        wl_client_post_no_memory(client);
+        return;
+    }
     committed(&c->commit, target);
 }
 

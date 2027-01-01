@@ -17,6 +17,12 @@ struct layer_state {
     } margin;
 };
 
+struct layer_change {
+    struct wl_list link;
+    uint32_t sequence;
+    struct layer_state state;
+};
+
 struct layer_configure {
     struct wl_list link;
     uint32_t serial;
@@ -27,8 +33,8 @@ struct x12_layer {
     struct wlr_scene_tree *popup_tree;
     struct wl_resource *resource;
     struct wlr_output *output;
-    struct wlr_surface_synced synced;
-    struct layer_state pending, current, applied;
+    struct wl_list changes;
+    struct layer_state pending, current;
     struct wl_list link, configures, popups;
     struct wl_listener output_destroy;
     uint32_t initial_layer;
@@ -191,6 +197,42 @@ static void dismiss_popups(struct x12_layer *layer)
     }
 }
 
+static void queue_layer_state(struct x12_layer *layer, uint32_t sequence)
+{
+    const struct layer_state *state = &layer->pending;
+    /* Preserve the client state for deferred commits. Ordinary redraws
+     * only need a comparison with the last requested geometry. */
+    const struct layer_state *last = &layer->current;
+    struct layer_change *change;
+    if (!wl_list_empty(&layer->changes)) {
+        change = wl_container_of(layer->changes.prev, change, link);
+        last = &change->state;
+    }
+    if (!memcmp(last, state, sizeof(*state))) return;
+    change = malloc(sizeof(*change));
+    if (!change) {
+        wl_resource_post_no_memory(layer->resource);
+        return;
+    }
+    change->sequence = sequence;
+    change->state = *state;
+    wl_list_insert(layer->changes.prev, &change->link);
+}
+
+static bool apply_layer_state(struct x12_layer *layer, uint32_t sequence)
+{
+    bool changed = false;
+    struct layer_change *change, *tmp;
+    wl_list_for_each_safe(change, tmp, &layer->changes, link) {
+        if (!x12_surface_update_due(change->sequence, sequence)) break;
+        layer->current = change->state;
+        changed = true;
+        wl_list_remove(&change->link);
+        free(change);
+    }
+    return changed;
+}
+
 static void layer_validate_commit(struct wlr_surface *surface)
 {
     struct x12_layer *layer = wl_resource_get_user_data(surface->role_resource);
@@ -206,9 +248,22 @@ static void layer_validate_commit(struct wlr_surface *surface)
     const uint32_t horizontal = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
     const uint32_t vertical = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
     if ((!state->desired_width && (state->anchor & horizontal) != horizontal) ||
-        (!state->desired_height && (state->anchor & vertical) != vertical))
+        (!state->desired_height && (state->anchor & vertical) != vertical)) {
         wl_resource_post_error(layer->resource, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SIZE,
                                "zero size requires opposite anchors");
+        return;
+    }
+
+    queue_layer_state(layer, surface->pending.seq);
+}
+
+static void clear_changes(struct x12_layer *layer)
+{
+    struct layer_change *change, *tmp;
+    wl_list_for_each_safe(change, tmp, &layer->changes, link) {
+        wl_list_remove(&change->link);
+        free(change);
+    }
 }
 
 static void layer_commit(struct wlr_surface *surface)
@@ -216,6 +271,7 @@ static void layer_commit(struct wlr_surface *surface)
     struct x12_layer *layer = wl_resource_get_user_data(surface->role_resource);
     if (!layer)
         return;
+    bool changed = apply_layer_state(layer, surface->current.seq);
     bool was_mapped = layer->window.tree->node.enabled;
     if (layer->reset_on_unmap || (!surface->buffer && surface->mapped)) {
         x12_surface_set_mapped(surface, false);
@@ -227,12 +283,10 @@ static void layer_commit(struct wlr_surface *surface)
     int width = surface->mapped ? surface->current.width : 0;
     int height = surface->mapped ? surface->current.height : 0;
     bool arrange = !layer->initialized || surface->mapped != was_mapped ||
-        width != layer->buffer_width || height != layer->buffer_height ||
-        memcmp(&layer->current, &layer->applied, sizeof(layer->current)) != 0;
+        width != layer->buffer_width || height != layer->buffer_height || changed;
     if (!arrange)
         return;
     layer->initialized = true;
-    layer->applied = layer->current;
     layer->buffer_width = width;
     layer->buffer_height = height;
 
@@ -257,6 +311,7 @@ static void layer_unmap(struct wlr_surface *surface)
     layer->reset_on_unmap = true;
     layer->initialized = false;
     layer->configured = false;
+    clear_changes(layer);
     layer->current = layer->pending = (struct layer_state){.layer = layer->initial_layer};
     layer->width = layer->height = 0;
     layer->buffer_width = layer->buffer_height = 0;
@@ -275,7 +330,7 @@ static void detach_layer(struct x12_layer *layer)
     wl_resource_set_user_data(layer->resource, NULL);
     wl_list_remove(&layer->link);
     wl_list_remove(&layer->output_destroy.link);
-    wlr_surface_synced_finish(&layer->synced);
+    clear_changes(layer);
     clear_configures(layer);
     dismiss_popups(layer);
     wlr_scene_node_set_enabled(&layer->window.tree->node, false);
@@ -468,10 +523,6 @@ static const struct zwlr_layer_surface_v1_interface layer_surface_impl = {
     .set_layer = set_layer,
 };
 
-static const struct wlr_surface_synced_impl layer_state_impl = {
-    .state_size = sizeof(struct layer_state),
-};
-
 static void get_layer_surface(struct wl_client *client, struct wl_resource *shell, uint32_t id,
                               struct wl_resource *surface_resource, struct wl_resource *output_resource,
                               uint32_t level, const char *namespace)
@@ -514,9 +565,7 @@ static void get_layer_surface(struct wl_client *client, struct wl_resource *shel
 
     struct x12_layer *layer = calloc(1, sizeof(*layer));
     struct wlr_scene_tree *tree = wlr_scene_tree_create(server->layers[level]);
-    if (!layer || !tree || !wlr_scene_subsurface_tree_create(tree, surface) ||
-        !wlr_surface_synced_init(&layer->synced, surface, &layer_state_impl,
-                                 &layer->pending, &layer->current)) {
+    if (!layer || !tree || !wlr_scene_subsurface_tree_create(tree, surface)) {
         if (tree)
             wlr_scene_node_destroy(&tree->node);
         free(layer);
@@ -530,6 +579,7 @@ static void get_layer_surface(struct wl_client *client, struct wl_resource *shel
     tree->node.data = &layer->window;
     wlr_scene_node_set_enabled(&tree->node, false);
     wl_list_init(&layer->configures);
+    wl_list_init(&layer->changes);
     wl_list_init(&layer->popups);
     wl_list_insert(server->layer_surfaces.prev, &layer->link);
     layer->output_destroy.notify = layer_output_destroy;

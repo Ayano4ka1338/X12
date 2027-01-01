@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "presentation.h"
+#include "surface.h"
 #include "../server/server.h"
 #include "presentation-server.h"
 #include <stdlib.h>
@@ -18,8 +19,7 @@ struct feedback {
 };
 
 struct surface_timing {
-    struct wlr_surface_synced synced;
-    struct wl_listener destroy;
+    struct wl_listener commit, destroy;
     struct wl_list pending, current;
 };
 
@@ -40,23 +40,24 @@ static void discard(struct wl_list *list)
     }
 }
 
-static void init_state(void *state)
+/* A synchronized child can have several commits waiting for its parent.
+ * Only feedback for the state actually applied can reach the output. */
+static void surface_committed(struct wl_listener *listener, void *data)
 {
-    wl_list_init(state);
-}
-
-static void finish_state(void *state)
-{
-    discard(state);
-}
-
-static void move_state(void *to, void *from)
-{
-    struct wl_list *dst = to, *src = from;
-    /* This also covers commits cached by synchronized subsurfaces. */
-    discard(dst);
-    wl_list_insert_list(dst, src);
-    wl_list_init(src);
+    struct surface_timing *t = wl_container_of(listener, t, commit);
+    struct wlr_surface *surface = data;
+    discard(&t->current);
+    struct feedback *f, *tmp;
+    wl_list_for_each_safe(f, tmp, &t->pending, link) {
+        if (!x12_surface_update_due(f->sequence, surface->current.seq)) break;
+        if (f->sequence != surface->current.seq) {
+            wp_presentation_feedback_send_discarded(f->resource);
+            wl_resource_destroy(f->resource);
+            continue;
+        }
+        wl_list_remove(&f->link);
+        wl_list_insert(t->current.prev, &f->link);
+    }
 }
 
 static void surface_destroy(struct wl_listener *listener, void *data)
@@ -64,7 +65,9 @@ static void surface_destroy(struct wl_listener *listener, void *data)
     (void)data;
     struct surface_timing *t = wl_container_of(listener, t, destroy);
     wl_list_remove(&t->destroy.link);
-    wlr_surface_synced_finish(&t->synced);
+    wl_list_remove(&t->commit.link);
+    discard(&t->pending);
+    discard(&t->current);
     free(t);
 }
 
@@ -78,19 +81,18 @@ static struct surface_timing *lookup(struct wlr_surface *surface)
 static void request_feedback(struct wl_client *client, struct wl_resource *manager,
                              struct wl_resource *target, uint32_t id)
 {
-    static const struct wlr_surface_synced_impl impl = {
-        .state_size = sizeof(struct wl_list), .init_state = init_state,
-        .finish_state = finish_state, .move_state = move_state,
-    };
     struct wlr_surface *surface = wl_resource_get_user_data(target);
     struct surface_timing *t = lookup(surface);
     if (!t) {
         t = calloc(1, sizeof(*t));
-        if (!t || !wlr_surface_synced_init(&t->synced, surface, &impl, &t->pending, &t->current)) {
-            free(t);
+        if (!t) {
             wl_client_post_no_memory(client);
             return;
         }
+        wl_list_init(&t->pending);
+        wl_list_init(&t->current);
+        t->commit.notify = surface_committed;
+        wl_signal_add(&surface->events.commit, &t->commit);
         t->destroy.notify = surface_destroy;
         wl_signal_add(&surface->events.destroy, &t->destroy);
     }
@@ -102,6 +104,7 @@ static void request_feedback(struct wl_client *client, struct wl_resource *manag
         wl_client_post_no_memory(client);
         return;
     }
+    f->sequence = surface->pending.seq;
     f->server = wl_resource_get_user_data(manager);
     f->server->presentation_requests++;
     wl_list_insert(t->pending.prev, &f->link);
