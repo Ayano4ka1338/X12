@@ -106,7 +106,10 @@ Headless, NVIDIA and fbdev sessions share X12's virtual output, monotonic
 frame clock and two memory buffers. X12 composites visible, changed regions
 directly from packed shared-memory buffers. It supports RGB565 and BGR565,
 the eight 8888 layouts and the four 2101010 layouts. The compositor converts
-10-bit channels to 8 bits for the destination page. X12 implements
+10-bit channels to 8 bits for the destination page. X12 checks the mapped
+format and row stride before accessing pixels and rejects overlapping CPU
+access to the same buffer. Client buffer providers still handle mapping
+and synchronization. X12 implements
 `wp_viewporter` for client cropping and scaling. Source rectangles are checked
 on surface commit after applying the buffer transform and scale. The software
 compositor samples rotated and mirrored buffers with nearest or bilinear

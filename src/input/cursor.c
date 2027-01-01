@@ -87,17 +87,12 @@ static struct x12_pixels *surface_image(struct wlr_surface *surface, int w, int 
     x12_viewport_source(&surface->current, &box);
     enum wl_output_transform transform = surface->current.transform;
     struct wlr_shm_attributes shm;
-    if (buffer && !buffer->accessing_data_ptr && wlr_buffer_get_shm(buffer, &shm)) {
-        void *data;
-        size_t stride;
-        uint32_t code;
-        if (wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
-                                             &data, &code, &stride)) {
-            struct x12_pixels *image = sample_image(data, stride, code,
-                buffer->width, buffer->height, &box, transform, w, h);
-            wlr_buffer_end_data_ptr_access(buffer);
-            if (image) return image;
-        }
+    struct x12_pixel_map map;
+    if (x12_pixels_shm(buffer, &shm) && x12_pixels_read(buffer, &map)) {
+        struct x12_pixels *image = sample_image(map.data, map.stride, map.format,
+            buffer->width, buffer->height, &box, transform, w, h);
+        x12_pixels_end(buffer);
+        if (image) return image;
     }
 
     /* GPU-only buffers and released sources may have just a texture. */

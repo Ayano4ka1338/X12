@@ -99,21 +99,18 @@ bool x12_parent_submit(struct x12_parent *parent, const struct wlr_output_state 
 {
     if (parent->waiting) return false;
     struct wlr_buffer *buffer = state->buffer;
-    void *data;
-    uint32_t format;
-    size_t stride;
-    if (!wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
-                                          &data, &format, &stride)) return false;
+    struct x12_pixel_map map;
+    if (!x12_pixels_read(buffer, &map)) return false;
     pixman_region32_t changed;
     pixman_region32_init_rect(&changed, 0, 0, buffer->width, buffer->height);
     if (state->committed & WLR_OUTPUT_STATE_DAMAGE)
         pixman_region32_intersect(&changed, &changed, &state->damage);
     parent->request_timing = parent->timing && parent->server->presentation_requests;
     parent->host_timing = false;
-    bool ok = (format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_ARGB8888) &&
-        parent->present(parent, data, stride, buffer->width, buffer->height, &changed);
+    bool ok = (map.format == DRM_FORMAT_XRGB8888 || map.format == DRM_FORMAT_ARGB8888) &&
+        parent->present(parent, map.data, map.stride, buffer->width, buffer->height, &changed);
     pixman_region32_fini(&changed);
-    wlr_buffer_end_data_ptr_access(buffer);
+    x12_pixels_end(buffer);
     parent->waiting = ok;
     return ok;
 }

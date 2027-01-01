@@ -150,20 +150,15 @@ bool x12_read_frame(struct wlr_renderer *renderer, struct wlr_buffer *source,
         box->x > source->width - box->width || box->y > source->height - box->height ||
         stride / 4 < (size_t)box->width || source->accessing_data_ptr) return false;
 
-    void *data;
-    uint32_t code;
-    size_t pitch;
+    struct x12_pixel_map map;
     struct wlr_dmabuf_attributes dma;
-    if (!wlr_buffer_get_dmabuf(source, &dma) &&
-        wlr_buffer_begin_data_ptr_access(source, WLR_BUFFER_DATA_PTR_ACCESS_READ,
-                                         &data, &code, &pitch)) {
-        struct x12_format format = x12_format(code);
-        bool ok = format.bytes && pitch / format.bytes >= (size_t)source->width;
-        for (int y = 0; ok && y < box->height; y++) {
-            const uint8_t *src = (const uint8_t *)data + (box->y + y) * pitch +
+    if (!x12_pixels_dmabuf(source, &dma) && x12_pixels_read(source, &map)) {
+        struct x12_format format = x12_format(map.format);
+        for (int y = 0; y < box->height; y++) {
+            const uint8_t *src = (const uint8_t *)map.data + (box->y + y) * map.stride +
                 (size_t)box->x * format.bytes;
             uint8_t *row = (uint8_t *)dst + y * stride;
-            if (code == DRM_FORMAT_XRGB8888 || code == DRM_FORMAT_ARGB8888) {
+            if (map.format == DRM_FORMAT_XRGB8888 || map.format == DRM_FORMAT_ARGB8888) {
                 memcpy(row, src, (size_t)box->width * 4);
             } else {
                 for (int x = 0; x < box->width; x++, src += format.bytes) {
@@ -172,8 +167,8 @@ bool x12_read_frame(struct wlr_renderer *renderer, struct wlr_buffer *source,
                 }
             }
         }
-        wlr_buffer_end_data_ptr_access(source);
-        if (ok) return true;
+        x12_pixels_end(source);
+        return true;
     }
 
     struct wlr_texture *texture = wlr_texture_from_buffer(renderer, source);
@@ -189,14 +184,10 @@ static bool copy_frame(struct frame *f, struct wlr_buffer *source)
 {
     struct wlr_renderer *renderer = f->reader->server->renderer;
     if (!f->dma) {
-        void *ptr;
-        uint32_t format;
-        size_t stride;
-        if (!wlr_buffer_begin_data_ptr_access(f->target, WLR_BUFFER_DATA_PTR_ACCESS_WRITE,
-                                              &ptr, &format, &stride)) return false;
-        bool ok = format == DRM_FORMAT_XRGB8888 &&
-            x12_read_frame(renderer, source, &f->box, ptr, stride);
-        wlr_buffer_end_data_ptr_access(f->target);
+        struct x12_pixel_map map;
+        if (!x12_pixels_write(f->target, &map)) return false;
+        bool ok = x12_read_frame(renderer, source, &f->box, map.data, map.stride);
+        x12_pixels_end(f->target);
         return ok;
     }
 
@@ -271,15 +262,12 @@ static bool native_copy(struct frame *f, const struct x12_pixels *page,
         if (x12_box_intersection(&part, &saved, &b) && !patch->pixels) return false;
     }
 
-    void *ptr;
-    uint32_t format;
-    size_t stride;
-    if (!wlr_buffer_begin_data_ptr_access(f->target, WLR_BUFFER_DATA_PTR_ACCESS_WRITE,
-                                          &ptr, &format, &stride)) return false;
+    struct x12_pixel_map map;
+    if (!x12_pixels_write(f->target, &map)) return false;
     size_t pitch = page->buffer.width;
     const uint32_t *src = page->data + b.y * pitch + b.x;
     for (int y = 0; y < b.height; y++) {
-        uint8_t *row = (uint8_t *)ptr + y * stride;
+        uint8_t *row = (uint8_t *)map.data + y * map.stride;
         const uint32_t *line = src + y * pitch;
         int py = b.y + y - part.y;
         if (py < 0 || py >= part.height) {
@@ -293,7 +281,7 @@ static bool native_copy(struct frame *f, const struct x12_pixels *page,
         memcpy(row + left * 4, clean, (size_t)part.width * 4);
         memcpy(row + right * 4, line + right, (size_t)(b.width - right) * 4);
     }
-    wlr_buffer_end_data_ptr_access(f->target);
+    x12_pixels_end(f->target);
     return true;
 }
 
@@ -359,13 +347,13 @@ static void request_copy(struct wl_resource *res, struct wl_resource *buffer, bo
     struct wlr_shm_attributes shm;
     struct wlr_dmabuf_attributes dma;
     bool valid = f->target && f->target->width == f->box.width && f->target->height == f->box.height;
-    if (valid && wlr_buffer_get_shm(f->target, &shm))
+    if (valid && x12_pixels_shm(f->target, &shm))
         valid = shm.format == DRM_FORMAT_XRGB8888 && shm.stride == f->box.width * 4;
     else if (valid) {
         f->dma = true;
         valid = wl_resource_get_version(res) >= 3 &&
             (f->reader->server->renderer->render_buffer_caps & WLR_BUFFER_CAP_DMABUF) &&
-            wlr_buffer_get_dmabuf(f->target, &dma) && dma.format == DRM_FORMAT_XRGB8888;
+            x12_pixels_dmabuf(f->target, &dma) && dma.format == DRM_FORMAT_XRGB8888;
     }
     if (!valid) {
         wl_resource_post_error(res, ZWLR_SCREENCOPY_FRAME_V1_ERROR_INVALID_BUFFER,

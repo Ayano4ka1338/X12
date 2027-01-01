@@ -132,22 +132,19 @@ static struct wlr_buffer *source_buffer(struct wlr_scene_buffer *node)
 static bool map_client(struct x12_layer_image *layer)
 {
     struct wlr_buffer *buffer = source_buffer(layer->source);
-    void *pixels;
-    uint32_t format;
-    size_t stride;
-    if (!wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
-                                          &pixels, &format, &stride)) return false;
-    if (stride != layer->stride || format != layer->format.code) {
-        wlr_buffer_end_data_ptr_access(buffer);
+    struct x12_pixel_map map;
+    if (!x12_pixels_read(buffer, &map)) return false;
+    if (map.stride != layer->stride || map.format != layer->format.code) {
+        x12_pixels_end(buffer);
         return false;
     }
-    layer->pixels = pixels;
+    layer->pixels = map.data;
     return true;
 }
 
 static void unmap_client(struct x12_layer_image *layer)
 {
-    wlr_buffer_end_data_ptr_access(source_buffer(layer->source));
+    x12_pixels_end(source_buffer(layer->source));
     layer->pixels = NULL;
 }
 
@@ -235,7 +232,7 @@ static bool prepare_buffer(struct x12_layer_image *layer, struct wlr_scene_buffe
         format = local->format;
     } else {
         struct wlr_shm_attributes shm;
-        if (!wlr_buffer_get_shm(src, &shm) || shm.stride <= 0) return false;
+        if (!x12_pixels_shm(src, &shm) || shm.stride <= 0) return false;
         layer->stride = shm.stride;
         format = shm.format;
         layer->map = map_client;

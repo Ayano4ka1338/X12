@@ -4,6 +4,20 @@
 #include <stdint.h>
 #include <wlr/types/wlr_buffer.h>
 
+struct x12_pixel_map {
+    void *data;
+    size_t stride;
+    uint32_t format;
+};
+
+bool x12_pixels_shm(struct wlr_buffer *buffer, struct wlr_shm_attributes *attrs);
+bool x12_pixels_dmabuf(struct wlr_buffer *buffer, struct wlr_dmabuf_attributes *attrs);
+/* Borrow a packed image until x12_pixels_end(). Writes are restricted to
+ * XRGB8888 capture targets. A failed request never leaves an open map. */
+bool x12_pixels_read(struct wlr_buffer *buffer, struct x12_pixel_map *map);
+bool x12_pixels_write(struct wlr_buffer *buffer, struct x12_pixel_map *map);
+void x12_pixels_end(struct wlr_buffer *buffer);
+
 struct x12_pixels {
     struct wlr_buffer buffer;
     unsigned owners;

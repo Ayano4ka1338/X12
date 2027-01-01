@@ -1,4 +1,5 @@
 #include "pixels.h"
+#include "format.h"
 
 #include <drm_fourcc.h>
 #include <stdlib.h>
@@ -41,6 +42,55 @@ const struct x12_pixels *x12_pixels_from_buffer(struct wlr_buffer *buffer)
     if (!buffer || buffer->impl != &impl) return NULL;
     struct x12_pixels *pixels = wl_container_of(buffer, pixels, buffer);
     return pixels;
+}
+
+bool x12_pixels_shm(struct wlr_buffer *buffer, struct wlr_shm_attributes *attrs)
+{
+    return buffer && buffer->impl->get_shm && buffer->impl->get_shm(buffer, attrs);
+}
+
+bool x12_pixels_dmabuf(struct wlr_buffer *buffer, struct wlr_dmabuf_attributes *attrs)
+{
+    return buffer && buffer->impl->get_dmabuf && buffer->impl->get_dmabuf(buffer, attrs);
+}
+
+void x12_pixels_end(struct wlr_buffer *buffer)
+{
+    buffer->impl->end_data_ptr_access(buffer);
+    buffer->accessing_data_ptr = false;
+}
+
+static bool map_pixels(struct wlr_buffer *buffer, uint32_t access, struct x12_pixel_map *map)
+{
+    if (!buffer || buffer->accessing_data_ptr || buffer->width <= 0 || buffer->height <= 0)
+        return false;
+    /* The producer controls mapping and synchronization. X12 pages use
+     * the read-only provider above, client pools may also allow writes. */
+    const struct wlr_buffer_impl *provider = buffer->impl;
+    struct x12_pixel_map view = {0};
+    if (!provider->begin_data_ptr_access || !provider->end_data_ptr_access ||
+        !provider->begin_data_ptr_access(buffer, access, &view.data, &view.format, &view.stride))
+        return false;
+    buffer->accessing_data_ptr = true;
+    unsigned bytes = x12_format(view.format).bytes;
+    if (!view.data || !bytes || view.stride / bytes < (size_t)buffer->width ||
+        view.stride > SIZE_MAX / (size_t)buffer->height ||
+        (access == WLR_BUFFER_DATA_PTR_ACCESS_WRITE && view.format != DRM_FORMAT_XRGB8888)) {
+        x12_pixels_end(buffer);
+        return false;
+    }
+    *map = view;
+    return true;
+}
+
+bool x12_pixels_read(struct wlr_buffer *buffer, struct x12_pixel_map *map)
+{
+    return map_pixels(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ, map);
+}
+
+bool x12_pixels_write(struct wlr_buffer *buffer, struct x12_pixel_map *map)
+{
+    return map_pixels(buffer, WLR_BUFFER_DATA_PTR_ACCESS_WRITE, map);
 }
 
 struct x12_pixels *x12_pixels_ref(struct x12_pixels *pixels)

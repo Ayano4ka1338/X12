@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fbdev.h"
+#include "../core/pixels.h"
 #include "damage.h"
 #include "nvidia.h"
 #include "virtual.h"
@@ -394,20 +395,14 @@ static void commit(struct wl_listener *listener, void *data)
     if (!fbdev->worker_started || !fbdev->server->session->active || !(event->state->committed & WLR_OUTPUT_STATE_BUFFER))
         return;
     struct wlr_buffer *buffer = event->state->buffer;
-    void *pixels;
-    uint32_t format;
-    size_t stride;
-    if (!wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
-                                         &pixels, &format, &stride))
-        return;
+    struct x12_pixel_map map;
+    if (!x12_pixels_read(buffer, &map)) return;
     size_t row_bytes = (size_t)fbdev->mode.xres * sizeof(uint32_t);
-    if ((format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_ARGB8888) &&
-            stride >= row_bytes && buffer->width == (int)fbdev->mode.xres &&
-            buffer->height == (int)fbdev->mode.yres) {
+    if ((map.format == DRM_FORMAT_XRGB8888 || map.format == DRM_FORMAT_ARGB8888) &&
+            buffer->width == (int)fbdev->mode.xres && buffer->height == (int)fbdev->mode.yres) {
         /* Copy into owned RAM. wlroots buffers stay on the compositor thread. */
         pthread_mutex_lock(&fbdev->lock);
         uint8_t *target = (uint8_t *)pixman_image_get_data(fbdev->pending_frame);
-        const uint8_t *source = pixels;
         /* Each snapshot may skip different commits while presentation blocks. */
         pixman_region32_t *regions[] = {&fbdev->pending_damage, &fbdev->worker_damage};
         for (unsigned i = 0; i < 2; ++i) {
@@ -420,13 +415,13 @@ static void commit(struct wl_listener *listener, void *data)
                                            buffer->width, buffer->height);
             }
         }
-        x12_copy_damage(target, row_bytes, source, stride, &fbdev->pending_damage);
+        x12_copy_damage(target, row_bytes, map.data, map.stride, &fbdev->pending_damage);
         pixman_region32_clear(&fbdev->pending_damage);
         fbdev->pending = true;
         pthread_cond_signal(&fbdev->ready);
         pthread_mutex_unlock(&fbdev->lock);
     }
-    wlr_buffer_end_data_ptr_access(buffer);
+    x12_pixels_end(buffer);
 }
 
 static bool start_presenter(struct x12_fbdev *fbdev)
