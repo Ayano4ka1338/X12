@@ -49,6 +49,8 @@ bool x12_x11_owner_events(struct x12_window *view);
 void x12_x11_crossing(struct x12_window *from, struct x12_window *to,
                       uint32_t time, uint32_t modifiers);
 bool x12_x11_flush_pixels(struct x12_x11 *server, bool allow_defer);
+bool x12_x11_export_motion(struct x12_x11 *server, uint32_t time, double dx, double dy,
+                           double raw_x, double raw_y);
 void x12_x11_relative_motion(struct x12_x11 *server, uint32_t time, double dx, double dy,
                              double raw_x, double raw_y);
 void x12_x11_constrain_pointer(struct x12_server *server);

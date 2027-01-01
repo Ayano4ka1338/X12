@@ -3901,7 +3901,16 @@ static void copy_z24(uint32_t *dst, const uint8_t *src, size_t count)
     }
 }
 
-/* Reserve a private page for a whole-window ZPixmap. No window or GC
+static bool direct_export(const struct x11_window *window)
+{
+    if (!window->exported || window->parent) return false;
+    const struct x11_window *child;
+    wl_list_for_each(child, &window->children, sibling)
+        if (child->mapped && !child->input_only) return false;
+    return true;
+}
+
+/* Reserve an idle page for a whole-window ZPixmap. No window or GC
  * pointer survives a short read. put_image validates the current drawable
  * and clipping again once the request is complete. */
 static void begin_image(struct x11_client *client, size_t size)
@@ -3921,15 +3930,25 @@ static void begin_image(struct x11_client *client, size_t size)
         (gc->plane_mask & 0xffffffu) != 0xffffffu) return;
 
     if (window->pixels_pending) flush_window_pixels(window);
-    if (window->previous && !x12_pixels_writable(window->previous))
-        x12_fbdev_recycle(client->server->compositor->direct);
-    if (window->previous && x12_pixels_writable(window->previous)) {
+    bool shared = direct_export(window);
+    if (window->previous && !x12_pixels_writable(window->previous)) {
+        if (shared)
+            drop_previous(window); /* Return the drawable reference to the export pool. */
+        else
+            x12_fbdev_recycle(client->server->compositor->direct);
+    }
+    size_t count = (size_t)w * h;
+    bool available = count <= X11_MAX_BACKING_PIXELS - client->server->backing_pixels;
+    if (shared && available)
+        client->incoming = x12_export_acquire_page(client->server->export, window->id, w, h);
+    if (!client->incoming && window->previous && x12_pixels_writable(window->previous)) {
         client->incoming = window->previous;
         window->previous = NULL;
-    } else if ((size_t)w * h <= X11_MAX_BACKING_PIXELS - client->server->backing_pixels) {
-        client->incoming = x12_pixels_create(w, h);
-        if (client->incoming) client->server->backing_pixels += (size_t)w * h;
+        return;
     }
+    if (!client->incoming && available)
+        client->incoming = x12_pixels_create(w, h);
+    if (client->incoming) client->server->backing_pixels += count;
 }
 
 static void put_image(struct x11_client *client, size_t size, struct x11_segment *segment)
@@ -5655,6 +5674,42 @@ static void key_grab_request(struct x11_client *client, uint8_t opcode)
     if (error) request_error(client, opcode, error, error == BadAccess ? window : 0);
 }
 
+static struct x11_window *export_capture(struct x12_x11 *server)
+{
+    struct x11_window *grab = server->export_pointer_grab;
+    if (!grab || !grab->exported || !grab->view.explicit_pointer_grab ||
+        !window_descends_from(find_window(server, server->export_hover), grab) ||
+        !window_descends_from(find_window(server, server->export_focus), grab))
+        return NULL;
+    const char *name = grab->view.grab_cursor_name ?
+        grab->view.grab_cursor_name : grab->view.cursor_name;
+    return name && !strcmp(name, "none") ? grab : NULL;
+}
+
+static void move_export_capture(struct x11_window *grab, uint32_t time, double x, double y)
+{
+    int ox = 0, oy = 0;
+    window_origin(grab, &ox, &oy);
+    x12_export_move(grab->owner->server->export, grab->id, time, x - ox, y - oy);
+}
+
+bool x12_x11_export_motion(struct x12_x11 *server, uint32_t time, double dx, double dy,
+                           double raw_x, double raw_y)
+{
+    if (!server || !server->export_hover || !server->export_focus) return false;
+    struct x11_window *grab = export_capture(server);
+    if (!grab) {
+        x12_x11_relative_motion(server, time, dx, dy, raw_x, raw_y);
+        return false;
+    }
+    raw_x *= server->compositor->capture_scale;
+    raw_y *= server->compositor->capture_scale;
+    x12_x11_relative_motion(server, time, raw_x, raw_y, raw_x, raw_y);
+    move_export_capture(grab, time, server->export_pointer_x + raw_x,
+                        server->export_pointer_y + raw_y);
+    return true;
+}
+
 static void warp_pointer(struct x11_client *client)
 {
     const uint8_t *in = client->input;
@@ -5672,7 +5727,9 @@ static void warp_pointer(struct x11_client *client)
     struct x12_server *server = client->server->compositor;
     if (server->constraint)
         return;
-    struct x12_cursor *cursor = &server->cursor;
+    struct x11_window *grab = export_capture(client->server);
+    double current_x = grab ? client->server->export_pointer_x : server->cursor.x;
+    double current_y = grab ? client->server->export_pointer_y : server->cursor.y;
     if (src_id != None) {
         if (src && !window_viewable(src))
             return;
@@ -5684,7 +5741,7 @@ static void warp_pointer(struct x11_client *client)
         double left = xi ? (int32_t)get32(client, in + 12) / 65536.0 : (int16_t)get16(client, in + 12);
         double top = xi ? (int32_t)get32(client, in + 16) / 65536.0 : (int16_t)get16(client, in + 14);
         int w = get16(client, in + (xi ? 20 : 16)), h = get16(client, in + (xi ? 22 : 18));
-        double x = cursor->x - sx, y = cursor->y - sy;
+        double x = current_x - sx, y = current_y - sy;
         if (x < 0 || y < 0 || x >= width || y >= height ||
             x < left || y < top || (w && x >= left + w) || (h && y >= top + h))
             return;
@@ -5693,12 +5750,16 @@ static void warp_pointer(struct x11_client *client)
     int dx = 0, dy = 0;
     if (dst)
         window_origin(dst, &dx, &dy);
-    double x = (dst_id == None ? cursor->x : dx) +
+    double x = (dst_id == None ? current_x : dx) +
         (xi ? (int32_t)get32(client, in + 24) / 65536.0 : (int16_t)get16(client, in + 20));
-    double y = (dst_id == None ? cursor->y : dy) +
+    double y = (dst_id == None ? current_y : dy) +
         (xi ? (int32_t)get32(client, in + 28) / 65536.0 : (int16_t)get16(client, in + 22));
-    if (cursor->x == x && cursor->y == y)
+    if (current_x == x && current_y == y)
         return;
+    if (grab) {
+        move_export_capture(grab, monotonic_ms(), x, y);
+        return;
+    }
     x12_cursor_warp(server, x, y);
 
     struct timespec now = {0};
@@ -9846,6 +9907,15 @@ static void export_draw_window(struct x11_window *window, uint32_t *data, int st
     wl_list_for_each(child, &window->children, sibling)
         export_draw_window(child, data, stride, x + child->x + child->border_width,
                            y + child->y + child->border_width, &visible);
+}
+
+const struct x12_pixels *x12_x11_export_page(struct x12_x11 *server, uint32_t id, int width, int height)
+{
+    struct x11_window *window = find_window(server, id);
+    if (!window || !window->mapped || window->width != width || window->height != height ||
+        window->upload_rows || !direct_export(window))
+        return NULL;
+    return window->pixels;
 }
 
 bool x12_x11_export_draw(struct x12_x11 *server, uint32_t id, uint32_t *data, int width, int height)

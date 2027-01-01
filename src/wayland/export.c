@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "export.h"
+#include "../core/pixels.h"
 #include "pointer-constraints-client.h"
 #include "../server/server.h"
 #include "../core/i3_ipc.h"
@@ -101,6 +102,7 @@ struct export_buffer {
     struct wl_buffer *buffer;
     struct wl_shm_pool *pool;
     struct export_view *view;
+    struct x12_pixels *page;
     void *pixels;
     size_t capacity;
     int width, height;
@@ -115,7 +117,10 @@ static void destroy_buffer(struct export_buffer *item)
     if (item->buffer)
         wl_buffer_destroy(item->buffer);
     wl_shm_pool_destroy(item->pool);
-    munmap(item->pixels, item->capacity);
+    if (item->page)
+        x12_pixels_unref(item->page);
+    else
+        munmap(item->pixels, item->capacity);
     wl_list_remove(&item->link);
     free(item);
 }
@@ -235,6 +240,16 @@ static void input(struct x12_export *bridge, struct export_view *view, enum x12_
         x12_x11_flush_input(bridge->x11);
     }
 }
+
+void x12_export_move(struct x12_export *bridge, uint32_t id, uint32_t time, double x, double y)
+{
+    struct export_view *view = bridge->pointer_view;
+    if (!view || view->id != id || view->width <= 0 || view->height <= 0) return;
+    bridge->x = x < 0 ? 0 : x >= view->width ? view->width - 1 : x;
+    bridge->y = y < 0 ? 0 : y >= view->height ? view->height - 1 : y;
+    input(bridge, view, X12_POINTER_MOTION, time, 0, false);
+}
+
 static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial,
                           struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y)
 {
@@ -560,27 +575,34 @@ static void view_destroy(struct export_view *view)
 }
 
 static struct export_buffer *acquire_buffer(struct export_view *view, int width, int height,
-                                           bool resize)
+                                           bool resize, bool upload)
 {
     struct x12_export *bridge = view->bridge;
     size_t size = (size_t)width * height * 4;
-    unsigned busy = 0;
+    unsigned busy = 0, retained = 0;
     struct export_buffer *buffer, *next;
     wl_list_for_each_safe(buffer, next, &view->buffers, link) {
         if (buffer->busy) {
             ++busy;
             continue;
         }
-        if (buffer->capacity >= size)
+        if (buffer->page && !x12_pixels_writable(buffer->page)) {
+            ++retained;
+            continue;
+        }
+        if ((!upload && buffer->capacity >= size) ||
+            (buffer->page && buffer->page->buffer.width == width && buffer->page->buffer.height == height))
             goto configure;
         destroy_buffer(buffer);
     }
     // Sway may retain the old frame for its resize transaction while another
     // buffer is still in use. Reserve one slot for the transaction's new size.
-    if (busy >= (resize ? 3u : 2u))
+    if (busy >= (resize ? 3u : 2u) || (upload && busy + retained >= 3))
         return NULL;
 
-    size_t capacity = 4096;
+    /* Keep spare capacity for interactive resize. Direct uploads need
+     * an exact drawable geometry for X11 readback and partial updates. */
+    size_t capacity = upload ? size : 4096;
     while (capacity < size)
         capacity *= 2;
     int fd = memfd_create("x12-export", MFD_CLOEXEC);
@@ -590,27 +612,32 @@ static struct export_buffer *acquire_buffer(struct export_view *view, int width,
         close(fd);
         return NULL;
     }
-    void *pixels = mmap(NULL, capacity, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (pixels == MAP_FAILED) {
+    buffer = calloc(1, sizeof(*buffer));
+    if (!buffer) {
         close(fd);
         return NULL;
     }
-    buffer = calloc(1, sizeof(*buffer));
-    if (!buffer) {
-        munmap(pixels, capacity);
+    buffer->capacity = capacity;
+    if (upload) {
+        buffer->page = x12_pixels_map(width, height, fd);
+        buffer->pixels = buffer->page ? buffer->page->data : MAP_FAILED;
+    } else {
+        buffer->pixels = mmap(NULL, capacity, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    }
+    if (buffer->pixels == MAP_FAILED) {
         close(fd);
+        free(buffer);
         return NULL;
     }
     buffer->pool = wl_shm_create_pool(bridge->shm, fd, capacity);
     close(fd);
     if (!buffer->pool) {
-        munmap(pixels, capacity);
+        if (buffer->page) x12_pixels_unref(buffer->page);
+        else munmap(buffer->pixels, capacity);
         free(buffer);
         return NULL;
     }
     buffer->view = view;
-    buffer->pixels = pixels;
-    buffer->capacity = capacity;
     wl_list_insert(&view->buffers, &buffer->link);
 
 configure:
@@ -628,6 +655,24 @@ configure:
         buffer->height = height;
     }
     return buffer;
+}
+
+/* The socket writer, X11 drawable and compositor must never write the
+ * same page concurrently. The pool keeps one owner, X11 retains another
+ * until replacement, and wl_buffer.release clears the reader's busy flag. */
+struct x12_pixels *x12_export_acquire_page(struct x12_export *bridge, uint32_t id, int width, int height)
+{
+    if (!x12_export_ready(bridge) || (uint64_t)width * height > 8u * 1024 * 1024)
+        return NULL;
+    struct export_view *view;
+    wl_list_for_each(view, &bridge->views, link) {
+        if (view->id != id) continue;
+        if (!view->drawn || view->width != width || view->height != height)
+            return NULL;
+        struct export_buffer *buffer = acquire_buffer(view, width, height, false, true);
+        return buffer ? x12_pixels_ref(buffer->page) : NULL;
+    }
+    return NULL;
 }
 
 static void draw_view(void *data)
@@ -655,10 +700,22 @@ static void draw_view(void *data)
     if (view->frame_callback && same_size)
         return;
     if (width <= 0 || height <= 0 || (uint64_t)width * height > 8u * 1024 * 1024) return;
-    struct export_buffer *buffer = acquire_buffer(view, width, height,
-        view->drawn && view->configure_ack_pending && !same_size);
-    if (!buffer || !x12_x11_export_draw(bridge->x11, view->id, buffer->pixels, width, height))
-        return;
+    const struct x12_pixels *page = x12_x11_export_page(bridge->x11, view->id, width, height);
+    struct export_buffer *buffer = NULL, *candidate;
+    if (page) {
+        wl_list_for_each(candidate, &view->buffers, link) {
+            if (candidate->page == page && !candidate->busy) {
+                buffer = candidate;
+                break;
+            }
+        }
+    }
+    if (!buffer) {
+        buffer = acquire_buffer(view, width, height,
+            view->drawn && view->configure_ack_pending && !same_size, false);
+        if (!buffer || !x12_x11_export_draw(bridge->x11, view->id, buffer->pixels, width, height))
+            return;
+    }
     buffer->busy = true;
     if (view->configure_ack_pending) {
         xdg_surface_ack_configure(view->xdg, view->configure_serial);

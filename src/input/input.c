@@ -348,6 +348,14 @@ static void move_pointer(struct x12_server *server, const void *device,
     double rel_x = server->absolute_device == device ? raw_x : dx;
     double rel_y = server->absolute_device == device ? raw_y : dy;
     if (pointer->focused_surface && !server->pointer_grab) {
+        /* Sway reports surface positions back to our X11 bridge, which
+         * cannot recover device counts from clipped absolute coordinates. */
+        if (server->focused && server->focused->nested_output &&
+            server->focused->surface == pointer->focused_surface && !server->constraint &&
+            x12_x11_export_motion(server->x11, time, rel_x, rel_y, raw_x, raw_y)) {
+            x12_screen_saver_set(server, false);
+            return;
+        }
         bool nested = nested_relative_pointer(server);
         /* The child compositor owns the game's lock. It hides the host
          * cursor by detaching its buffer, without locking our wl_pointer.
