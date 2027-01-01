@@ -234,9 +234,10 @@ X12 implements direct GLX with single- and double-buffered 24-bit
 TrueColor visuals and offscreen pbuffers. On NVIDIA, the GLVND vendor
 list also includes Mesa so clients in a sandbox can use an available
 driver. Pixels travel through core X11 or MIT-SHM image requests. Clients
-can enable BIG-REQUESTS to send up to 2 MiB per request, reducing the
-number of PutImage strips needed for a frame. X12 assembles consecutive
-full-width strips in reusable buffers. On virtual outputs, an opaque X12 buffer covering the
+can enable BIG-REQUESTS to send up to 32 MiB per request. X12 can receive
+a full-window 24-bit ZPixmap directly into a reusable buffer. The previous
+frame stays visible until the complete request arrives. X12 also assembles
+consecutive full-width strips. On virtual outputs, an opaque X12 buffer covering the
 screen at native size can bypass composition when no cursor or overlay
 covers it. The NVIDIA presenter can read that buffer directly for upload.
 GPU readback and transfer through the X11 socket still cost time.

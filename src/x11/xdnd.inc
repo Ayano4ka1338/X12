@@ -104,7 +104,7 @@ void x12_xdnd_motion(struct x12_x11 *s, struct x12_drag *drag,
             if (count == X11_MAX_ATOMS) break;
         }
         if (!count) return;
-        if (count > 3 && x11_property_change(&proxy->properties, server_atom(s, "XdndTypeList"),
+        if (count > 3 && x11_property_change(&s->property_bytes, &proxy->properties, server_atom(s, "XdndTypeList"),
                 XA_ATOM, 32, PropModeReplace, (const uint8_t *)types, count * 4) != Success) return;
         *d = (struct xdnd){.source = proxy, .target = target, .drag = drag, .version = version};
         d->exported = source;

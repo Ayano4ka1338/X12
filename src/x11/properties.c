@@ -17,6 +17,7 @@ struct x11_property *x11_property_find(struct wl_list *properties, uint32_t atom
 void x11_property_remove(struct x11_property *property)
 {
     wl_list_remove(&property->link);
+    *property->usage -= property->size;
     free(property);
 }
 
@@ -27,7 +28,7 @@ void x11_properties_clear(struct wl_list *properties)
         x11_property_remove(property);
 }
 
-int x11_property_change(struct wl_list *properties, uint32_t atom, uint32_t type,
+int x11_property_change(size_t *usage, struct wl_list *properties, uint32_t atom, uint32_t type,
                         uint8_t format, uint8_t mode, const uint8_t *value, size_t size)
 {
     struct x11_property *old = x11_property_find(properties, atom);
@@ -45,7 +46,8 @@ int x11_property_change(struct wl_list *properties, uint32_t atom, uint32_t type
     wl_list_for_each(entry, properties, link)
         if (entry != old)
             total += entry->size;
-    if (total > X11_MAX_WINDOW_PROPERTY_BYTES)
+    size_t retained = *usage - (old ? old->size : 0);
+    if (total > X11_MAX_WINDOW_PROPERTY_BYTES || retained + old_size + size > 128 * 1024 * 1024)
         return BadAlloc;
     struct x11_property *property = malloc(sizeof(*property) + old_size + size);
     if (!property)
@@ -54,6 +56,8 @@ int x11_property_change(struct wl_list *properties, uint32_t atom, uint32_t type
     property->type = type;
     property->format = format;
     property->size = old_size + size;
+    property->usage = usage;
+    *usage += property->size;
     if (mode == PropModeAppend) {
         if (old_size)
             memcpy(property->value, old->value, old_size);

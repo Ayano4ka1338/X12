@@ -293,7 +293,7 @@ static bool clip_put(struct conversion *t, uint32_t type, uint8_t format,
 {
     struct x12_x11 *s = t->clip->server;
     struct x11_window *w = find_window(s, t->window);
-    if (!w || x11_property_change(&w->properties, t->property, type, format,
+    if (!w || x11_property_change(&s->property_bytes, &w->properties, t->property, type, format,
             PropModeReplace, value, size) != Success) return false;
     property_notify(s, w, t->property, PropertyNewValue);
     return true;

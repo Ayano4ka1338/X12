@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "../output/frame.h"
+#include "../output/fbdev.h"
 #include "../core/geometry.h"
 #include "../output/scene.h"
 #include "server.h"
@@ -86,7 +87,8 @@ enum {
     X11_COLORMAP = 0x101,
     X11_VISUAL = 0x102,
     X11_MAX_REQUEST = 65535 * 4,
-    X11_MAX_BIG_REQUEST = 2 * 1024 * 1024,
+    X11_MAX_BIG_REQUEST = 32 * 1024 * 1024,
+    X11_BIG_IMAGE_HEADER = 28,
     X11_MAX_CLIENTS = 128,
     X11_MAX_GCS = 64,
     X11_MAX_FONTS = 32,
@@ -185,7 +187,7 @@ struct x12_x11 {
     unsigned window_count, pixmap_count;
     bool debug;
     bool sync_enabled;
-    size_t backing_pixels, image_reply_bytes;
+    size_t backing_pixels, reply_bytes, input_bytes, property_bytes;
     unsigned client_count;
     bool slots[X11_MAX_CLIENTS];
     int fd, abstract_fd, display;
@@ -320,6 +322,7 @@ struct x11_client {
     struct x11_cursor_resource *cursors;
     size_t cursor_capacity;
     bool big_requests;
+    struct x12_pixels *incoming;
     size_t input_size, input_capacity;
     uint8_t *input;
     size_t output_size, output_sent;
@@ -796,7 +799,7 @@ static void reset_output(struct x11_client *client)
         wl_list_init(&client->event_link);
     }
     if (client->output && client->output != client->initial_output) {
-        client->server->image_reply_bytes -= client->output_capacity;
+        client->server->reply_bytes -= client->output_capacity;
         free(client->output);
     }
     client->output = client->initial_output;
@@ -812,6 +815,15 @@ static void release_client_buttons(struct x11_window *window, struct x11_client 
     }
     if (window->active_grab.client == client)
         release_pointer_grab(window);
+}
+
+static void discard_incoming(struct x11_client *client)
+{
+    if (!client->incoming) return;
+    struct wlr_buffer *buffer = &client->incoming->buffer;
+    client->server->backing_pixels -= (size_t)buffer->width * buffer->height;
+    x12_pixels_unref(client->incoming);
+    client->incoming = NULL;
 }
 
 static void client_destroy(struct x11_client *client)
@@ -894,6 +906,8 @@ static void client_destroy(struct x11_client *client)
     close(client->fd);
     reset_output(client);
     free(client->cursors);
+    discard_incoming(client);
+    client->server->input_bytes -= client->input_capacity;
     free(client->input);
     free(client);
 }
@@ -3875,7 +3889,7 @@ static uint32_t draw_pixel(const struct x11_gc *gc, uint32_t source, uint32_t ta
 /* Keep the unused byte clear for subsequent raster operations. Fixed-size
  * blocks let the compiler vectorize unaligned wire data without reading
  * beyond the end of a clipped row. */
-static void copy_z24(uint32_t *restrict dst, const uint8_t *restrict src, size_t count)
+static void copy_z24(uint32_t *dst, const uint8_t *src, size_t count)
 {
     while (count >= 4) {
         uint32_t pixels[4];
@@ -3890,6 +3904,37 @@ static void copy_z24(uint32_t *restrict dst, const uint8_t *restrict src, size_t
         uint32_t pixel;
         memcpy(&pixel, src + i * 4, sizeof(pixel));
         dst[i] = le32toh(pixel) & 0xffffffu;
+    }
+}
+
+/* Reserve a private page for a whole-window ZPixmap. No window or GC
+ * pointer survives a short read. put_image validates the current drawable
+ * and clipping again once the request is complete. */
+static void begin_image(struct x11_client *client, size_t size)
+{
+    /* The fallback raster path must still see little-endian wire pixels
+     * if the drawable changes during receipt. */
+    if (le32toh(1) != 1) return;
+    const uint8_t *in = client->input + 4;
+    unsigned w = get16(client, in + 12), h = get16(client, in + 14);
+    if (in[20] || in[21] != 24 || get32(client, in + 16) ||
+        (uint64_t)w * h * 4 != size - X11_BIG_IMAGE_HEADER) return;
+    struct x11_window *window = find_window(client->server, get32(client, in + 4));
+    if (!window || !window->pixels || window->width != w || window->height != h ||
+        window->upload_rows) return;
+    struct x11_gc *gc = find_gc(client, get32(client, in + 8));
+    if (!gc || gc->clip_enabled || gc->function != GXcopy ||
+        (gc->plane_mask & 0xffffffu) != 0xffffffu) return;
+
+    if (window->pixels_pending) flush_window_pixels(window);
+    if (window->previous && !x12_pixels_writable(window->previous))
+        x12_fbdev_recycle(client->server->compositor->direct);
+    if (window->previous && x12_pixels_writable(window->previous)) {
+        client->incoming = window->previous;
+        window->previous = NULL;
+    } else if ((size_t)w * h <= X11_MAX_BACKING_PIXELS - client->server->backing_pixels) {
+        client->incoming = x12_pixels_create(w, h);
+        if (client->incoming) client->server->backing_pixels += (size_t)w * h;
     }
 }
 
@@ -3920,7 +3965,7 @@ static void put_image(struct x11_client *client, size_t size, struct x11_segment
     unsigned width = total_width, height = total_height;
     size_t stride = bitmap ? ((width + left_pad + 31) / 32) * 4 : depth == 8 ? padded(width) : width * 4;
     int x = (int16_t)get16(client, in + 16), y = (int16_t)get16(client, in + 18);
-    const uint8_t *data = in + 24;
+    const uint8_t *data = client->incoming ? (const uint8_t *)client->incoming->data : in + 24;
     if (segment) {
         unsigned sx = get16(client, in + 16), sy = get16(client, in + 18);
         width = get16(client, in + 20);
@@ -3967,6 +4012,16 @@ static void put_image(struct x11_client *client, size_t size, struct x11_segment
         (gc->plane_mask & 0xffffffu) == 0xffffffu;
     bool overwrite = copy_rgb && simple && rect.width == bounds.width &&
                      rect.height == bounds.height;
+    if (client->incoming && window && window->pixels && overwrite &&
+        width == dest_width && height == window->height) {
+        drop_previous(window);
+        window->previous = window->pixels;
+        window->pixels = client->incoming;
+        client->incoming = NULL;
+        window->pixels_pending = true;
+        publish_region(window, window->pixels, rect);
+        return;
+    }
     struct x12_pixels *pixels = NULL;
     if (window && simple && copy_rgb && !segment && rect.width == bounds.width &&
         (size_t)window->width * window->height > (X11_MAX_REQUEST - 24) / 4) {
@@ -4274,20 +4329,20 @@ static void outline_rectangles(struct x11_client *client, size_t size)
         target_finish(client, X_PolyRectangle, target, pixels);
 }
 
-static bool reserve_image_reply(struct x11_client *client, size_t bytes)
+static bool reserve_reply(struct x11_client *client, size_t bytes)
 {
     if (bytes <= client->output_capacity - 32)
         return true;
     /* Leave room for asynchronous events while sending a large reply. */
     size_t capacity = 32 + bytes + 65536;
-    if (capacity > 128 * 1024 * 1024 - client->server->image_reply_bytes)
+    if (capacity > 128 * 1024 * 1024 - client->server->reply_bytes)
         return false;
     uint8_t *output = malloc(capacity);
     if (!output)
         return false;
     client->output = output;
     client->output_capacity = capacity;
-    client->server->image_reply_bytes += capacity;
+    client->server->reply_bytes += capacity;
     return true;
 }
 
@@ -4316,7 +4371,7 @@ static void get_image(struct x11_client *client, struct x11_segment *segment)
     size_t stride = bitmap ? ((size_t)width + 31) / 32 * 4 : target.depth == 8 ? padded(width) : (size_t)width * 4;
     size_t bytes = (format == XYPixmap && !include_plane) ? 0 : stride * height;
     size_t count = (size_t)width * height;
-    if (count > X11_MAX_DRAW_PIXELS || (!segment && !reserve_image_reply(client, bytes))) {
+    if (count > X11_MAX_DRAW_PIXELS || (!segment && !reserve_reply(client, bytes))) {
         request_error(client, in[0], BadAlloc, 0);
         return;
     }
@@ -5357,7 +5412,8 @@ static void property_request(struct x11_client *client, uint8_t opcode, size_t s
             x11_property_copy(swapped, value, bytes, format, true);
             value = swapped;
         }
-        int error = x11_property_change(properties, atom, type, format, mode, value, bytes);
+        int error = x11_property_change(&client->server->property_bytes, properties,
+                                        atom, type, format, mode, value, bytes);
         free(swapped);
         if (error != Success) {
             if (error == BadAlloc && client->server->debug) {
@@ -5402,8 +5458,10 @@ static void property_request(struct x11_client *client, uint8_t opcode, size_t s
     if (length > limit)
         length = limit;
     size_t remaining = property->size - offset - length;
-    _Static_assert(X11_MAX_PROPERTY_BYTES <= sizeof(client->initial_output) - 32,
-                   "property replies must fit the output buffer");
+    if (!reserve_reply(client, padded(length))) {
+        request_error(client, opcode, BadAlloc, 0);
+        return;
+    }
     uint8_t *out = packet(client, 1);
     out[1] = property->format;
     put32(client, out + 4, padded(length) / 4);
@@ -9090,19 +9148,36 @@ static void request(struct x11_client *client, size_t size)
 /* Read one message at a time so pipelining cannot grow the reply queue. */
 static int read_until(struct x11_client *client, size_t size)
 {
-    if (size > client->input_capacity) {
+    if (client->input_size >= size) return 1;
+    if (!client->incoming && size > client->input_capacity) {
         size_t capacity = client->input_capacity ? client->input_capacity : 4096;
         while (capacity < size) capacity *= 2;
+        size_t extra = capacity - client->input_capacity;
+        if (extra > 256 * 1024 * 1024 - client->server->input_bytes) return -1;
         uint8_t *input = realloc(client->input, capacity);
         if (!input) return -1;
         client->input = input;
+        client->server->input_bytes += extra;
         client->input_capacity = capacity;
     }
-    while (client->input_size < size) {
-        ssize_t count = recv(client->fd, client->input + client->input_size,
-                             size - client->input_size, 0);
+    /* Leave the socket readable for the next dispatch when a large
+     * request would otherwise monopolize input processing. */
+    size_t limit = client->input_size + 512 * 1024;
+    if (limit > size) limit = size;
+    while (client->input_size < limit) {
+        uint8_t *dst = client->incoming ?
+            (uint8_t *)client->incoming->data + (client->input_size - X11_BIG_IMAGE_HEADER) :
+            client->input + client->input_size;
+        ssize_t count = recv(client->fd, dst, limit - client->input_size, 0);
         if (count > 0) {
+            size_t start = client->input_size;
             client->input_size += (size_t)count;
+            if (client->incoming) {
+                /* Normalize complete pixels while the received data is hot. */
+                uint32_t *pixels = client->incoming->data;
+                size_t first = (start - X11_BIG_IMAGE_HEADER) / 4, end = (client->input_size - X11_BIG_IMAGE_HEADER) / 4;
+                copy_z24(pixels + first, (const uint8_t *)(pixels + first), end - first);
+            }
         } else if (count == 0) {
             return -1;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -9111,7 +9186,7 @@ static int read_until(struct x11_client *client, size_t size)
             return -1;
         }
     }
-    return 1;
+    return client->input_size == size;
 }
 
 static int read_message(struct x11_client *client)
@@ -9145,6 +9220,12 @@ static int read_message(struct x11_client *client)
         client->big_endian = in[0] == 'B';
         size = 12 + padded(get16(client, in + 6)) + padded(get16(client, in + 8));
     }
+    if (extended && size > X11_MAX_REQUEST && client->input[0] == X_PutImage &&
+        client->input[1] == ZPixmap && client->input_size < X11_BIG_IMAGE_HEADER) {
+        result = read_until(client, X11_BIG_IMAGE_HEADER);
+        if (result <= 0) return result;
+        begin_image(client, size);
+    }
     result = read_until(client, size);
     if (result <= 0)
         return result;
@@ -9157,6 +9238,15 @@ static int read_message(struct x11_client *client)
         client->input += 4;
         request(client, size - 4);
         client->input -= 4;
+        discard_incoming(client);
+        /* Large ordinary requests can otherwise pin the connection's peak
+         * allocation indefinitely. Reusable image pages are separate. */
+        if (client->input_capacity > 2 * 1024 * 1024) {
+            client->server->input_bytes -= client->input_capacity;
+            free(client->input);
+            client->input = NULL;
+            client->input_capacity = 0;
+        }
     } else if (client->established) {
         request(client, size);
     } else if (get16(client, in + 2) == 11 && get16(client, in + 4) == 0) {
@@ -9216,7 +9306,7 @@ static int client_ready(int fd, uint32_t mask, void *data)
         if (client->closing)
             goto disconnect;
         int result = read_message(client);
-        if (result < 0 || (result == 0 && (mask & WL_EVENT_HANGUP)))
+        if (result < 0)
             goto disconnect;
         if (result == 0 || monotonic_ns() >= deadline)
             break;
@@ -9353,7 +9443,8 @@ struct x12_x11 *x12_x11_create(struct x12_server *compositor)
         memcpy(rules + used, value, length);
         used += length;
     }
-    if (x11_property_change(&server->root_properties, server_atom(server, "_XKB_RULES_NAMES"),
+    if (x11_property_change(&server->property_bytes, &server->root_properties,
+                            server_atom(server, "_XKB_RULES_NAMES"),
             XA_STRING, 8, PropModeReplace, (const uint8_t *)rules, used) != Success)
         goto fail;
     server->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -9444,7 +9535,7 @@ static void bridge_property(struct x11_window *window, const char *name, uint32_
     struct x12_x11 *server = window->owner->server;
     uint32_t atom;
     if (x11_atom_intern(&server->atoms, name, strlen(name), false, &atom) &&
-        x11_property_change(&window->properties, atom, type, format,
+        x11_property_change(&server->property_bytes, &window->properties, atom, type, format,
                             PropModeReplace, data, size) == Success)
         property_notify(server, window, atom, PropertyNewValue);
 }
