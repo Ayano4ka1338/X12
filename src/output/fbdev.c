@@ -30,6 +30,17 @@
 #include <wlr/types/wlr_output.h>
 #include <wlr/util/log.h>
 
+/* The compositor owns these links. Only the worker initializes an import
+ * while it holds a reference to the page. The mapping dies with the page
+ * or after the worker joins on a mode/VT change. */
+struct page_import {
+    struct wl_listener destroy;
+    struct x12_pixels *page;
+    struct x12_nvidia *nv;
+    struct x12_upload *upload;
+    bool attempted;
+};
+
 struct x12_fbdev {
     struct x12_server *server;
     struct x12_nvidia *nv;
@@ -47,6 +58,7 @@ struct x12_fbdev {
     uint32_t *shadow;
     pixman_image_t *pending_frame, *worker_frame;
     struct x12_pixels *pending_page, *worker_page;
+    struct page_import imports[4], *pending_import;
     bool reading_page;
     pixman_region32_t pending_damage, worker_damage;
     pthread_mutex_t lock;
@@ -137,8 +149,35 @@ static void wait_vblank(struct x12_fbdev *fbdev)
     }
 }
 
+static void drop_import(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    struct page_import *entry = wl_container_of(listener, entry, destroy);
+    wl_list_remove(&entry->destroy.link);
+    x12_nvidia_unimport(entry->nv, entry->upload);
+    *entry = (struct page_import){0};
+}
+
+static struct page_import *page_import(struct x12_fbdev *fbdev, struct x12_pixels *page)
+{
+    if (!page || !page->private_mapping) return NULL;
+    struct page_import *slot = NULL;
+    for (size_t i = 0; i < sizeof(fbdev->imports) / sizeof(fbdev->imports[0]); ++i) {
+        struct page_import *entry = &fbdev->imports[i];
+        if (entry->page == page) return entry;
+        if (!entry->page) slot = entry;
+    }
+    if (!slot) return NULL;
+    slot->nv = fbdev->nv;
+    slot->page = page;
+    slot->destroy.notify = drop_import;
+    wl_signal_add(&page->buffer.events.destroy, &slot->destroy);
+    /* Only pay the import cost for pages that are actually reused. */
+    return NULL;
+}
+
 static void present_frame(struct x12_fbdev *fbdev, uint64_t generation,
-                          const pixman_region32_t *upload)
+                          const pixman_region32_t *upload, struct page_import *entry)
 {
     pixman_image_t *source = fbdev->worker_frame;
     if (!frame_is_current(fbdev, generation))
@@ -147,12 +186,16 @@ static void present_frame(struct x12_fbdev *fbdev, uint64_t generation,
         const struct x12_pixels *page = fbdev->worker_page;
         const void *data = page ? page->data : pixman_image_get_data(source);
         size_t stride = page ? (size_t)page->buffer.width * 4 : (size_t)pixman_image_get_stride(source);
+        if (entry && !entry->attempted) {
+            entry->attempted = true;
+            entry->upload = x12_nvidia_import(fbdev->nv, page->data, stride * page->buffer.height);
+        }
         /* A timeout must not lose the last frame of an idle desktop.
-         * Staging already contains its changes. Prefer a newer complete
+         * Keep the page pinned across retries. Prefer a newer complete
          * snapshot when one arrived while waiting for the swapchain. */
         for (;;) {
             enum x12_present_result result = x12_nvidia_present(fbdev->nv,
-                data, stride, upload);
+                data, stride, upload, entry ? entry->upload : NULL);
             if (result == X12_PRESENT_FAILED) eventfd_write(fbdev->error_fd, 1);
             if (result != X12_PRESENT_BUSY) break;
             pthread_mutex_lock(&fbdev->lock);
@@ -225,6 +268,8 @@ static void *present_frames(void *data)
         pixman_image_t *next = fbdev->pending_frame;
         fbdev->pending_frame = fbdev->worker_frame;
         fbdev->worker_frame = next;
+        struct page_import *entry = fbdev->pending_import;
+        fbdev->pending_import = NULL;
         fbdev->pending = false;
         uint64_t generation = fbdev->session_generation;
         pthread_mutex_unlock(&fbdev->lock);
@@ -232,7 +277,7 @@ static void *present_frames(void *data)
         if (generation != previous_generation)
             fbdev->shadow_valid = false;
         previous_generation = generation;
-        present_frame(fbdev, generation, &upload);
+        present_frame(fbdev, generation, &upload, entry);
         pixman_region32_fini(&upload);
 
         pthread_mutex_lock(&fbdev->lock);
@@ -291,6 +336,9 @@ static void stop_presenter(struct x12_fbdev *fbdev)
         pthread_cond_destroy(&fbdev->ready);
         pthread_mutex_destroy(&fbdev->lock);
     }
+    fbdev->pending_import = NULL;
+    for (size_t i = 0; i < sizeof(fbdev->imports) / sizeof(fbdev->imports[0]); ++i)
+        if (fbdev->imports[i].page) drop_import(&fbdev->imports[i].destroy, NULL);
     if (fbdev->pending_page) x12_pixels_unref(fbdev->pending_page);
     if (fbdev->worker_page) x12_pixels_unref(fbdev->worker_page);
     fbdev->pending_page = fbdev->worker_page = NULL;
@@ -451,6 +499,7 @@ static void commit(struct wl_listener *listener, void *data)
         }
         struct x12_pixels *old = fbdev->pending_page;
         fbdev->pending_page = page;
+        fbdev->pending_import = page_import(fbdev, page);
         if (!fbdev->nvidia) {
             x12_copy_damage(target, row_bytes, map.data, map.stride, &fbdev->pending_damage);
             pixman_region32_clear(&fbdev->pending_damage);

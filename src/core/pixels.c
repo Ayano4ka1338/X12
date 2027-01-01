@@ -1,3 +1,4 @@
+#define _DEFAULT_SOURCE
 #include "pixels.h"
 #include "format.h"
 
@@ -165,18 +166,23 @@ static struct x12_pixels *allocate(int width, int height, int fd)
                         sizeof(uint32_t) / (size_t)height)
         return NULL;
     size_t size = (size_t)width * height * sizeof(uint32_t);
-    struct x12_pixels *pixels = calloc(1, sizeof(*pixels) + (fd < 0 ? size : 0));
+    /* Keep display-sized frames page aligned, with no allocator metadata
+     * sharing their first or last page. Small drawables stay inline. */
+    bool separate = fd >= 0 || size >= 256 * 1024;
+    struct x12_pixels *pixels = calloc(1, sizeof(*pixels) + (separate ? 0 : size));
     if (!pixels)
         return NULL;
 
     pixels->data = (uint32_t *)(pixels + 1);
-    if (fd >= 0) {
-        pixels->data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (separate) {
+        int flags = fd >= 0 ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS;
+        pixels->data = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, fd, 0);
         if (pixels->data == MAP_FAILED) {
             free(pixels);
             return NULL;
         }
     }
+    pixels->private_mapping = separate && fd < 0;
     pixels->owners = 1;
     pixels->format = DRM_FORMAT_XRGB8888;
     struct wlr_buffer *buffer = &pixels->buffer;

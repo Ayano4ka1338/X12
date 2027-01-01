@@ -7,6 +7,11 @@
 #if X12_VULKAN
 #include <vulkan/vulkan.h>
 
+struct x12_upload {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+};
+
 struct x12_nvidia {
     struct x12_modes *modes;
     VkInstance instance;
@@ -22,7 +27,9 @@ struct x12_nvidia {
     void *mapped;
     VkFence ready;
     VkSemaphore acquired, *uploaded;
-    bool in_flight;
+    bool in_flight, staging_stale;
+    VkDeviceSize alignment;
+    PFN_vkGetMemoryHostPointerPropertiesEXT host_properties;
     VkExtent2D extent;
     uint32_t count;
     VkImage *images;
@@ -151,10 +158,115 @@ static bool display_surface(struct x12_nvidia *nv, VkDisplayPropertiesKHR displa
     return false;
 }
 
+static bool host_import_available(struct x12_nvidia *nv)
+{
+    uint32_t count = 0;
+    if (vkEnumerateDeviceExtensionProperties(nv->gpu, NULL, &count, NULL) != VK_SUCCESS)
+        return false;
+    VkExtensionProperties *extensions = calloc(count, sizeof(*extensions));
+    if (!extensions) return false;
+    bool supported = false;
+    if (vkEnumerateDeviceExtensionProperties(nv->gpu, NULL, &count, extensions) == VK_SUCCESS) {
+        for (uint32_t i = 0; i < count; ++i)
+            if (!strcmp(extensions[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+                supported = true;
+    }
+    free(extensions);
+    if (!supported) return false;
+
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
+    };
+    VkPhysicalDeviceProperties2 props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &host,
+    };
+    vkGetPhysicalDeviceProperties2(nv->gpu, &props);
+    nv->alignment = host.minImportedHostPointerAlignment;
+    VkPhysicalDeviceExternalBufferInfo info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+    };
+    VkExternalBufferProperties buffer = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    vkGetPhysicalDeviceExternalBufferProperties(nv->gpu, &info, &buffer);
+    VkExternalMemoryFeatureFlags flags = buffer.externalMemoryProperties.externalMemoryFeatures;
+    return nv->alignment && (flags & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) &&
+        !(flags & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+}
+
+void x12_nvidia_unimport(struct x12_nvidia *nv, struct x12_upload *upload)
+{
+    if (!upload) return;
+    vkDestroyBuffer(nv->device, upload->buffer, NULL);
+    vkFreeMemory(nv->device, upload->memory, NULL);
+    free(upload);
+}
+
+struct x12_upload *x12_nvidia_import(struct x12_nvidia *nv, void *data, size_t bytes)
+{
+    if (!nv || !nv->host_properties || (uintptr_t)data % nv->alignment ||
+        bytes % nv->alignment || bytes != (size_t)nv->extent.width * nv->extent.height * 4)
+        return NULL;
+    VkExternalMemoryBufferCreateInfo external = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+    };
+    VkBufferCreateInfo buffer = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &external,
+        .size = bytes, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    };
+    struct x12_upload *upload = calloc(1, sizeof(*upload));
+    if (!upload) return NULL;
+    if (vkCreateBuffer(nv->device, &buffer, NULL, &upload->buffer) != VK_SUCCESS) {
+        free(upload);
+        return NULL;
+    }
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(nv->device, upload->buffer, &req);
+    VkMemoryHostPointerPropertiesEXT host = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+    };
+    if (req.size > bytes || nv->host_properties(nv->device, external.handleTypes, data, &host)
+            != VK_SUCCESS) goto fail;
+    VkPhysicalDeviceMemoryProperties memory;
+    vkGetPhysicalDeviceMemoryProperties(nv->gpu, &memory);
+    VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+        if (!(req.memoryTypeBits & host.memoryTypeBits & (1u << i)) ||
+            (memory.memoryTypes[i].propertyFlags & coherent) != coherent) continue;
+        VkImportMemoryHostPointerInfoEXT pointer = {
+            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+            .handleType = external.handleTypes, .pHostPointer = data,
+        };
+        VkMemoryAllocateInfo alloc = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &pointer,
+            .allocationSize = bytes, .memoryTypeIndex = i,
+        };
+        VkDeviceMemory allocation;
+        if (vkAllocateMemory(nv->device, &alloc, NULL, &allocation) != VK_SUCCESS) continue;
+        upload->memory = allocation;
+        if (vkBindBufferMemory(nv->device, upload->buffer, allocation, 0) == VK_SUCCESS)
+            return upload;
+        break;
+    }
+fail:
+    x12_nvidia_unimport(nv, upload);
+    return NULL;
+}
+
 static bool find_display(struct x12_nvidia *nv)
 {
     const char *extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME};
+    PFN_vkEnumerateInstanceVersion version = (PFN_vkEnumerateInstanceVersion)
+        vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion");
+    uint32_t api = VK_API_VERSION_1_0;
+    if (version && version(&api) != VK_SUCCESS) api = VK_API_VERSION_1_0;
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                             .apiVersion = api >= VK_API_VERSION_1_1 ?
+                                           VK_API_VERSION_1_1 : VK_API_VERSION_1_0};
     VkInstanceCreateInfo info = {
+        .pApplicationInfo = &app,
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .enabledExtensionCount = 2, .ppEnabledExtensionNames = extensions,
     };
@@ -280,13 +392,25 @@ static bool initialize(struct x12_nvidia *nv, bool probe)
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority,
     };
-    const char *extension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    const char *extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+                                VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(gpu, &props);
+    bool host = props.apiVersion >= VK_API_VERSION_1_1 &&
+        vkGetInstanceProcAddr(nv->instance, "vkGetPhysicalDeviceExternalBufferProperties") &&
+        host_import_available(nv);
     VkDeviceCreateInfo device = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue,
-        .enabledExtensionCount = 1, .ppEnabledExtensionNames = &extension,
+        .enabledExtensionCount = host ? 2 : 1, .ppEnabledExtensionNames = extensions,
     };
-    TRY(vkCreateDevice(gpu, &device, NULL, &nv->device));
+    if (host && vkCreateDevice(gpu, &device, NULL, &nv->device) == VK_SUCCESS) {
+        nv->host_properties = (PFN_vkGetMemoryHostPointerPropertiesEXT)
+            vkGetDeviceProcAddr(nv->device, "vkGetMemoryHostPointerPropertiesEXT");
+    } else {
+        device.enabledExtensionCount = 1;
+        TRY(vkCreateDevice(gpu, &device, NULL, &nv->device));
+    }
     vkGetDeviceQueue(nv->device, family, 0, &nv->queue);
     if (!prepare_upload(nv, family))
         return false;
@@ -343,17 +467,39 @@ struct x12_nvidia *x12_nvidia_open(bool probe, struct x12_modes *modes)
     return nv;
 }
 
-enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
-                        const pixman_region32_t *damage)
+static bool finish_upload(struct x12_nvidia *nv)
 {
-    /* Wait only when the CPU needs to overwrite the previous upload. */
-    if (nv->in_flight) {
-        TRY(vkWaitForFences(nv->device, 1, &nv->ready, VK_TRUE, UINT64_MAX));
-        TRY(vkResetFences(nv->device, 1, &nv->ready));
-        nv->in_flight = false;
-    }
+    if (!nv->in_flight) return true;
+    TRY(vkWaitForFences(nv->device, 1, &nv->ready, VK_TRUE, UINT64_MAX));
+    TRY(vkResetFences(nv->device, 1, &nv->ready));
+    nv->in_flight = false;
+    return true;
+}
+
+static VkBuffer upload_source(struct x12_nvidia *nv, const void *pixels, size_t stride,
+                              const pixman_region32_t *damage, const struct x12_upload *upload)
+{
     /* Keep staging current even when image acquisition times out. */
-    if (damage) x12_copy_damage(nv->mapped, (size_t)nv->extent.width * 4, pixels, stride, damage);
+    size_t row = (size_t)nv->extent.width * 4;
+    if (upload) {
+        nv->staging_stale = true;
+        return upload->buffer;
+    }
+    if (nv->staging_stale) {
+        for (uint32_t y = 0; y < nv->extent.height; ++y)
+            memcpy((uint8_t *)nv->mapped + row * y, (const uint8_t *)pixels + stride * y, row);
+        nv->staging_stale = false;
+    } else if (damage) {
+        x12_copy_damage(nv->mapped, row, pixels, stride, damage);
+    }
+    return nv->staging;
+}
+
+enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
+                        const pixman_region32_t *damage, const struct x12_upload *upload)
+{
+    if (!finish_upload(nv)) return X12_PRESENT_FAILED;
+    VkBuffer source = upload_source(nv, pixels, stride, damage, upload);
     uint32_t index;
     VkResult r = vkAcquireNextImageKHR(nv->device, nv->chain, 50000000,
                                         nv->acquired, VK_NULL_HANDLE, &index);
@@ -383,7 +529,7 @@ enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pi
         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
         .imageExtent = {nv->extent.width, nv->extent.height, 1},
     };
-    vkCmdCopyBufferToImage(cmd, nv->staging, barrier.image, barrier.newLayout, 1, &copy);
+    vkCmdCopyBufferToImage(cmd, source, barrier.image, barrier.newLayout, 1, &copy);
     barrier.oldLayout = barrier.newLayout;
     barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -407,10 +553,22 @@ enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pi
         .swapchainCount = 1, .pSwapchains = &nv->chain, .pImageIndices = &index,
     };
     r = vkQueuePresentKHR(nv->queue, &present);
+    /* The worker returns the page to the compositor immediately after
+     * this call. Finish GPU reads before it can be reused or unmapped. */
+    if (upload && !finish_upload(nv)) return X12_PRESENT_FAILED;
     return r == VK_SUBOPTIMAL_KHR || check(r, "vkQueuePresentKHR") ?
         X12_PRESENT_QUEUED : X12_PRESENT_FAILED;
 }
 #else
+struct x12_upload *x12_nvidia_import(struct x12_nvidia *nv, void *data, size_t bytes)
+{
+    (void)nv; (void)data; (void)bytes;
+    return NULL;
+}
+void x12_nvidia_unimport(struct x12_nvidia *nv, struct x12_upload *upload)
+{
+    (void)nv; (void)upload;
+}
 struct x12_nvidia *x12_nvidia_open(bool probe, struct x12_modes *modes)
 {
     (void)probe; (void)modes;
@@ -419,9 +577,9 @@ struct x12_nvidia *x12_nvidia_open(bool probe, struct x12_modes *modes)
 }
 void x12_nvidia_close(struct x12_nvidia *nv) { (void)nv; }
 enum x12_present_result x12_nvidia_present(struct x12_nvidia *nv, const void *pixels, size_t stride,
-                        const pixman_region32_t *damage)
+                        const pixman_region32_t *damage, const struct x12_upload *upload)
 {
-    (void)nv; (void)pixels; (void)stride; (void)damage;
+    (void)upload; (void)nv; (void)pixels; (void)stride; (void)damage;
     return X12_PRESENT_FAILED;
 }
 #endif

@@ -239,8 +239,10 @@ a full-window 24-bit ZPixmap directly into a reusable buffer. The previous
 frame stays visible until the complete request arrives. X12 also assembles
 consecutive full-width strips. On virtual outputs, an opaque X12 buffer covering the
 screen at native size can bypass composition when no cursor or overlay
-covers it. The NVIDIA presenter can read that buffer directly for upload.
-GPU readback and transfer through the X11 socket still cost time.
+covers it. On devices supporting `VK_EXT_external_memory_host`, the NVIDIA
+presenter can import aligned, reusable X12 frames as Vulkan transfer sources.
+Other frames use a staging buffer. This saves a CPU copy on output. GPU
+readback by the client and transfer through the X11 socket still cost time.
 Present supports configuration events
 only. Indirect GLX, GLX pixmaps, DRI3 and PresentPixmap are
 unsupported. The GLX flags do not enable GPU compositing in X12.

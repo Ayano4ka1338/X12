@@ -24,6 +24,7 @@ void x12_buffer_unlock(struct wlr_buffer *buffer);
 struct x12_pixels {
     struct wlr_buffer buffer;
     unsigned owners;
+    bool private_mapping;
     uint32_t format;
     uint32_t *data;
 };
